@@ -1,9 +1,7 @@
 /// Files that lie or are damaged: they may fail to open, but nothing may trap, hang, or grow without end.
 namespace slide_odp
 
-fn repeated(text: str, times: u64) -> str { std.text.repeat(text, times) }
-
-fn nested(tag: str, name: str, depth: u64) -> str { "${repeated("<$tag>", depth)}${repeated("</$name>", depth)}" }
+fn nested(tag: str, name: str, depth: u64) -> str { "${std.text.repeat("<$tag>", depth)}${std.text.repeat("</$name>", depth)}" }
 
 const PLACE: str = "svg:width=\"5cm\" svg:height=\"2cm\" svg:x=\"1cm\" svg:y=\"1cm\""
 
@@ -25,8 +23,8 @@ test "styles and masters in circles, and very many of them" {
 test "repeats of a billion" {
     let wide = "<draw:frame $PLACE><table:table><table:table-column table:number-columns-repeated=\"1000000000\"/><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\" table:number-rows-spanned=\"1000000000\" table:number-columns-spanned=\"1000000000\"><text:p>x</text:p></table:table-cell></table:table-row></table:table></draw:frame>"
     assert outcome(flat("", page(wide))) != "short"
-    assert outcome(flat("", page(repeated(wide, 50)))) != "short"
-    assert outcome(flat("", page(boxed(repeated("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100))))) == "medium"
+    assert outcome(flat("", page(std.text.repeat(wide, 50)))) != "short"
+    assert outcome(flat("", page(boxed(std.text.repeat("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100))))) == "medium"
 }
 
 test "groups, lists, spans and links without an end" {
@@ -39,14 +37,14 @@ test "groups, lists, spans and links without an end" {
 }
 
 test "very many shapes, slides, effects and comments" {
-    let many = convert(flat("", page(repeated("<draw:rect $PLACE/>", slide_files.MAX_SHAPES + 1))), TODAY)?
+    let many = convert(flat("", page(std.text.repeat("<draw:rect $PLACE/>", slide_files.MAX_SHAPES + 1))), TODAY)?
     assert many.notes.contains(Remark.Shapes.text())
-    assert outcome(flat("", repeated("<draw:page/>", 200))) == "short"
-    assert outcome(flat("", repeated("<draw:page/>", slide_files.MAX_SLIDES + 1))).contains("more than")
+    assert outcome(flat("", std.text.repeat("<draw:page/>", 200))) == "short"
+    assert outcome(flat("", std.text.repeat("<draw:page/>", slide_files.MAX_SLIDES + 1))).contains("more than")
     let step = "<anim:par smil:begin=\"next\"><anim:par><anim:par presentation:node-type=\"on-click\" presentation:preset-class=\"entrance\" presentation:preset-id=\"ooo-entrance-appear\"><anim:set smil:targetElement=\"a\" smil:attributeName=\"visibility\" smil:to=\"visible\"/></anim:par></anim:par></anim:par>"
-    let moving = "<draw:rect draw:id=\"a\" $PLACE/><anim:par><anim:seq presentation:node-type=\"main-sequence\">${repeated(step, 5000)}</anim:seq></anim:par>"
+    let moving = "<draw:rect draw:id=\"a\" $PLACE/><anim:par><anim:seq presentation:node-type=\"main-sequence\">${std.text.repeat(step, 5000)}</anim:seq></anim:par>"
     assert outcome(flat("", page(moving))) != ""
-    assert outcome(flat("", page(repeated("<office:annotation><dc:creator>x</dc:creator><text:p>y</text:p></office:annotation>", 5000)))) == "short"
+    assert outcome(flat("", page(std.text.repeat("<office:annotation><dc:creator>x</dc:creator><text:p>y</text:p></office:annotation>", 5000)))) == "short"
 }
 
 test "numbers that are none, and sizes beyond everything" {
@@ -116,10 +114,10 @@ test "control characters cannot bypass the script link filter" {
 test "large pictures, and one that is there very often" {
     let frame = "<draw:frame $PLACE><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame>"
     let big: Vec<u8> = Vec.filled(60000000, 0)
-    let made = convert(zipped(content(page(repeated(frame, 300))), "Pictures/a.png", big), TODAY)?
+    let made = convert(zipped(content(page(std.text.repeat(frame, 300))), "Pictures/a.png", big), TODAY)?
     assert made.notes.contains(Remark.BrokenPictures.text())
     let real = std.enc.base64_decode_vec_with(std.bytes.of_str(CLEAR_PNG), .Standard, .Lenient) catch { std.Malformed { .. } => [] }
-    let often = convert(zipped(content(page(repeated(frame, 1000))), "Pictures/a.png", real), TODAY)?
+    let often = convert(zipped(content(page(std.text.repeat(frame, 1000))), "Pictures/a.png", real), TODAY)?
     assert often.deck.package.has("ppt/media/image1.png") && !often.deck.package.has("ppt/media/image2.png")
     assert count_in(content_of(often.deck, "ppt/slides/slide1.xml"), "<p:pic>") == 1000
 }

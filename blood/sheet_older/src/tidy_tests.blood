@@ -2,12 +2,6 @@ namespace sheet_older
 
 fn tidied(move e: Element, sizes: ListSizes) -> str { if e.tidy(sizes) { e.to_xml() } else { "" } }
 
-fn many(text: str, count: u64) -> str {
-    let out = ""
-    for _ in 0..count { out.push(text) }
-    out
-}
-
 test "colors that Excel does not know are the usual ones" {
     assert tidied(Element.new("color").with("indexed", 81u32), ListSizes {}) == "<color indexed=\"81\"/>"
     assert tidied(Element.new("color").with("indexed", 82u32).with("tint", 0.5f64), ListSizes {}) == "<color auto=\"1\"/>"
@@ -49,7 +43,7 @@ test "styles name only what is there" {
 }
 
 test "long names stay different" {
-    let long = many("é", 300)
+    let long = std.text.repeat("é", 300)
     let (one, other) = (fit_name("${long}1"), fit_name("${long}2"))
     let count: u64 = 0
     for _ in one.chars() { count += 1 }
@@ -69,7 +63,7 @@ test "numbers of the settings stay in their limits" {
 }
 
 test "a table with a column of a long name becomes cells" {
-    let long = many("x", 256)
+    let long = std.text.repeat("x", 256)
     for (name, has_table) in [(long[..255].clone(), true), (long, false)] {
         let book = Book.new()
         let sheet = Sheet.new(.Cells)

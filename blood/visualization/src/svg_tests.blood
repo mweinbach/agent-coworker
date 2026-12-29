@@ -83,14 +83,6 @@ priv fn assert_no_failures(failures: Vec<str>) {
     assert joined == ""
 }
 
-priv fn repeat_str(s: str, count: u64) -> str {
-    let b = std.text.Builder.with_capacity(s.len() * count)
-    for _ in 0..count {
-        b.push_str(s)
-    }
-    b.finish()
-}
-
 // ---------------------------------------------------------------------------
 // Ported from `crates/cowork-visualization/src/svg.rs`
 // ---------------------------------------------------------------------------
@@ -155,7 +147,7 @@ test "dashed budget lines validate from css and attributes and reject invalid or
             failures.push("expected err for stroke-dasharray: '${inv}'")
         }
     }
-    let zigzag = repeat_str("H4000H0", 12)
+    let zigzag = std.text.repeat("H4000H0", 12)
     let zig_svg = html.replace("M0 18H60", "M0 18${zigzag}")
     match validate_err(zig_svg) {
         .Some(msg) => {
@@ -270,7 +262,7 @@ test "rejects active content unsupported css and excessive geometry" {
         .None => failures.push("expected pi err"),
     }
     // 32 overlapping 1000x1000 rects exceed the 16M paint budget.
-    let overlays = repeat_str("<rect width='1000' height='1000' fill='red'/>", 32)
+    let overlays = std.text.repeat("<rect width='1000' height='1000' fill='red'/>", 32)
     match validate_err("<svg width='1000' height='1000'>${overlays}</svg>") {
         .Some(msg) => {
             if !msg.contains("rendering work limit") {
@@ -426,8 +418,8 @@ test "rejects unsafe invalid and expensive filters" {
         many_filters_b.push_str("'><feGaussianBlur stdDeviation='1'/></filter>")
     }
     let many_filters = many_filters_b.finish()
-    let many_primitives = repeat_str("<feOffset dx='1' dy='1'/>", 17)
-    let many_merge_nodes = repeat_str("<feMergeNode in='SourceGraphic'/>", 9)
+    let many_primitives = std.text.repeat("<feOffset dx='1' dy='1'/>", 17)
+    let many_merge_nodes = std.text.repeat("<feMergeNode in='SourceGraphic'/>", 9)
 
     let cases: Vec<str> = [
         "<svg width='40' height='40'><defs><filter id='f'><feDropShadow stdDeviation='500'/></filter></defs><rect width='10' height='10' filter='url(#f)'/></svg>",
@@ -535,7 +527,7 @@ test "rejects entity obfuscation, xxe, comment interleaving, and malformed xml" 
 test "enforces size, depth, text, duplicate id, and node limits" {
     let failures: Vec<str> = []
     // Exceeds MAX_HTML_BYTES (65536).
-    let pad = repeat_str(" ", 65540)
+    let pad = std.text.repeat(" ", 65540)
     match validate_err("<svg width='1' height='1'/>${pad}") {
         .Some(msg) => {
             if msg != "Visualization markup exceeds 64 KiB" {
@@ -545,11 +537,11 @@ test "enforces size, depth, text, duplicate id, and node limits" {
         .None => failures.push("expected size limit err"),
     }
     // Nesting depth: 16 elements (svg + 15 g) succeeds; 17 (svg + 16 g) fails.
-    let ok_depth = "<svg width='1' height='1'>${repeat_str("<g>", 15)}${repeat_str("</g>", 15)}</svg>"
+    let ok_depth = "<svg width='1' height='1'>${std.text.repeat("<g>", 15)}${std.text.repeat("</g>", 15)}</svg>"
     if validate_err(ok_depth) is .Some(msg) {
         failures.push("expected depth 16 ok, got: ${msg}")
     }
-    let bad_depth = "<svg width='1' height='1'>${repeat_str("<g>", 16)}${repeat_str("</g>", 16)}</svg>"
+    let bad_depth = "<svg width='1' height='1'>${std.text.repeat("<g>", 16)}${std.text.repeat("</g>", 16)}</svg>"
     match validate_err(bad_depth) {
         .Some(msg) => {
             if msg != "SVG elements are too deeply nested" {
@@ -559,11 +551,11 @@ test "enforces size, depth, text, duplicate id, and node limits" {
         .None => failures.push("expected depth 17 err"),
     }
     // Text byte limit: 4096 ok, 4097 fails.
-    let ok_text = "<svg width='10' height='10'><text>${repeat_str("a", 4096)}</text></svg>"
+    let ok_text = "<svg width='10' height='10'><text>${std.text.repeat("a", 4096)}</text></svg>"
     if validate_err(ok_text) is .Some(msg) {
         failures.push("expected 4096 text ok, got: ${msg}")
     }
-    let bad_text = "<svg width='10' height='10'><text>${repeat_str("a", 4097)}</text></svg>"
+    let bad_text = "<svg width='10' height='10'><text>${std.text.repeat("a", 4097)}</text></svg>"
     if validate_err(bad_text) is .None {
         failures.push("expected 4097 text err")
     }
@@ -575,13 +567,13 @@ test "enforces size, depth, text, duplicate id, and node limits" {
         failures.push("expected trimmed duplicate id err")
     }
     // Nodes limit (1536): doc (1) + svg (1) + 1534 rects = 1536 ok; 1535 rects = 1537 fails.
-    let many_rects = repeat_str("<g/>", 1535)
+    let many_rects = std.text.repeat("<g/>", 1535)
     if validate_err("<svg width='10' height='10'>${many_rects}</svg>") is .None {
         failures.push("expected nodes limit err")
     }
     // Gradient stops limit: 32 ok, 33 fails.
-    let stops32 = repeat_str("<stop offset='0' stop-color='red'/>", 32)
-    let stops33 = repeat_str("<stop offset='0' stop-color='red'/>", 33)
+    let stops32 = std.text.repeat("<stop offset='0' stop-color='red'/>", 32)
+    let stops33 = std.text.repeat("<stop offset='0' stop-color='red'/>", 33)
     if validate_err("<svg width='10' height='10'><defs><linearGradient id='g'>${stops32}</linearGradient></defs></svg>") is .Some(msg) {
         failures.push("expected 32 stops ok, got: ${msg}")
     }
@@ -838,12 +830,12 @@ test "css work budget, html comment/cdata boundaries, xml decl, and static paint
         failures.push("expected NUL in outer HTML attr rejected")
     }
     // Scaled-down viewBox does not false-positive on 32 rects of 1000x1000 (each is 100x100 in canvas).
-    let overlays = repeat_str("<rect width='1000' height='1000' fill='red'/>", 32)
+    let overlays = std.text.repeat("<rect width='1000' height='1000' fill='red'/>", 32)
     if validate_err("<svg width='100' height='100' viewBox='0 0 1000 1000'>${overlays}</svg>") is .Some(msg) {
         failures.push("expected viewBox-scaled overlays ok: ${msg}")
     }
     // Dashed cubic bezier with extreme control-polygon length is rejected.
-    let cubics = repeat_str("C4000 4000 -4000 -4000 0 0", 4)
+    let cubics = std.text.repeat("C4000 4000 -4000 -4000 0 0", 4)
     if validate_err("<svg width='100' height='100'><path d='M0 0${cubics}' stroke='red' stroke-dasharray='2 2'/></svg>") is .None {
         failures.push("expected dashed huge cubic rejected")
     }
@@ -871,11 +863,11 @@ test "css work budget, html comment/cdata boundaries, xml decl, and static paint
 }
 
 test "unstroked lines are skipped by static paint budget while stroked lines are charged" {
-    let unstroked = repeat_str("<line x1='0' y1='0' x2='4000' y2='4000'/>", 4)
+    let unstroked = std.text.repeat("<line x1='0' y1='0' x2='4000' y2='4000'/>", 4)
     let ok = validate_svg("<svg width='100' height='100'>${unstroked}</svg>")?
     assert ok.width == 100 && ok.height == 100
 
-    let stroked = repeat_str("<line x1='0' y1='0' x2='4000' y2='4000' stroke='red'/>", 4)
+    let stroked = std.text.repeat("<line x1='0' y1='0' x2='4000' y2='4000' stroke='red'/>", 4)
     let .Some(msg) = validate_err("<svg width='100' height='100'>${stroked}</svg>") else {
         assert false
         return

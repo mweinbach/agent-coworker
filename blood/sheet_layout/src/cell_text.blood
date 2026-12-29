@@ -149,9 +149,7 @@ fn fit_scale(mut fonts: drawing_text.TextFonts, text: str, room: f64, style: dra
 /// As many of a text as fit, but at least one.
 fn repeated(text: str, room: f64, width: f64, most: u64) -> str {
     let count = within(room / std.f64.max(width, 0.1), 1.0, most.to_f64(), 1.0).to_u64()
-    let out = ""
-    for _ in 0..count { out.push(text) }
-    out
+    std.text.repeat(text, count)
 }
 
 /// Draws the text of a cell.

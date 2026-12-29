@@ -1,12 +1,6 @@
 /// Damaged files and files that lie. Every file can be read: nothing may trap, hang or grow without end.
 namespace doc_rtf
 
-fn repeated(text: str, times: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len() * times)
-    for _ in 0..times { out.push_str(text) }
-    out.to_str() catch { std.Malformed { .. } => "?" }
-}
-
 /// Reads a file in every way. A document that isn't too long has to be one that opens. Gives its words.
 fn try_file(bytes: [u8]) -> str {
     let _ = plain_text(bytes, 100000)
@@ -50,51 +44,51 @@ test "damaged notes, fields and shapes do no harm" {
 
 test "what repeats without end does no harm" {
     for text in [
-        repeated("{", 200000),
-        repeated(r"{\footnote x", 20000),
-        repeated(r"{\shp{\*\shpinst{\shptxt x", 20000),
-        repeated(r"{\field{\*\fldinst PAGE}{\fldrslt ", 20000),
-        repeated(r"{\header x\par}", 20000),
-        repeated(r"\cellx1", 100000),
-        repeated(r"\tx1", 100000),
-        repeated(r"\trowd\cellx-99999999999999999999\cellx99999999999\intbl a\cell b\cell\row ", 3000),
-        repeated(r"\par", 200000),
-        repeated(r"{\b a}{\i b}", 100000),
+        std.text.repeat("{", 200000),
+        std.text.repeat(r"{\footnote x", 20000),
+        std.text.repeat(r"{\shp{\*\shpinst{\shptxt x", 20000),
+        std.text.repeat(r"{\field{\*\fldinst PAGE}{\fldrslt ", 20000),
+        std.text.repeat(r"{\header x\par}", 20000),
+        std.text.repeat(r"\cellx1", 100000),
+        std.text.repeat(r"\tx1", 100000),
+        std.text.repeat(r"\trowd\cellx-99999999999999999999\cellx99999999999\intbl a\cell b\cell\row ", 3000),
+        std.text.repeat(r"\par", 200000),
+        std.text.repeat(r"{\b a}{\i b}", 100000),
     ] { let _ = try_text(text) }
 }
 
 test "lists and tables without end do no harm" {
     for text in [
-        repeated(r"\ls1{\listtext 9223372036854775807.}a\par ", 2000),
-        repeated(r"\pard{\*\pn\pnlvlbody\pnstart2}a\par\pard{\*\pn\pnlvlblt}b\par", 20000),
+        std.text.repeat(r"\ls1{\listtext 9223372036854775807.}a\par ", 2000),
+        std.text.repeat(r"\pard{\*\pn\pnlvlbody\pnstart2}a\par\pard{\*\pn\pnlvlblt}b\par", 20000),
         r"\bin99999999999 ",
-        repeated(r"\itap99999\intbl a\nestcell\nestrow ", 3000),
-        repeated(r"{\intbl\itap3 a\nestcell", 5000),
-        repeated(r"\row", 100000),
-        repeated(r"\trowd\cellx1000\intbl\row", 30000),
-        repeated(r"\cell", 100000),
-        repeated(r"\nestrow\cell\row\nestcell", 20000),
+        std.text.repeat(r"\itap99999\intbl a\nestcell\nestrow ", 3000),
+        std.text.repeat(r"{\intbl\itap3 a\nestcell", 5000),
+        std.text.repeat(r"\row", 100000),
+        std.text.repeat(r"\trowd\cellx1000\intbl\row", 30000),
+        std.text.repeat(r"\cell", 100000),
+        std.text.repeat(r"\nestrow\cell\row\nestcell", 20000),
     ] { let _ = try_text(text) }
 }
 
 test "a million groups inside each other do no harm" {
-    let open = repeated("{", 1000000)
+    let open = std.text.repeat("{", 1000000)
     // The text comes back where it was before the groups.
-    assert try_text("a$open b${repeated("}", 1000000)}c\\par}") == "a bc\n"
-    let _ = try_text(repeated("{\\b\\s1{\\i\\qc", 500000))
-    assert try_text(repeated("}", 1000000)) == "\n"
+    assert try_text("a$open b${std.text.repeat("}", 1000000)}c\\par}") == "a bc\n"
+    let _ = try_text(std.text.repeat("{\\b\\s1{\\i\\qc", 500000))
+    assert try_text(std.text.repeat("}", 1000000)) == "\n"
 }
 
 test "what begins again and again in one group does no harm" {
     for word in ["footnote", "header", "annotation", "field", "pict", "shp", "shptxt", "object", "info", "stylesheet", "fonttbl", "listtable", "nesttableprops", "bkmkstart", "pn"] {
-        let _ = try_text("{${repeated("\\$word", 50000)} x}y\\par")
-        let _ = try_text("${repeated("{\\$word", 50000)} x")
-        let _ = try_text("${repeated("{\\*\\$word x}", 20000)} y")
+        let _ = try_text("{${std.text.repeat("\\$word", 50000)} x}y\\par")
+        let _ = try_text("${std.text.repeat("{\\$word", 50000)} x")
+        let _ = try_text("${std.text.repeat("{\\*\\$word x}", 20000)} y")
     }
 }
 
 test "numbers of any length are limits, not traps" {
-    let digits = repeated("9", 100)
+    let digits = std.text.repeat("9", 100)
     let known = [
         "fs", "f", "cf", "li", "fi", "ri", "sb", "sa", "sl", "tx", "tb", "cellx", "trleft", "trgaph", "clwWidth", "trrh", "brdrw", "brsp", "expndtw", "charscalex", "up", "dn", "u", "uc", "ls", "ilvl",
         "itap", "s", "cs", "cols", "colsx", "colno", "colw", "paperw", "margl", "pgwsxn", "marglsxn", "headery", "pgnstarts", "outlinelevel", "absw", "absh", "posx", "posnegy", "dfrmtxtx", "dropcapli",
@@ -119,13 +113,13 @@ test "styles and lists that name themselves or nothing do no harm" {
 }
 
 test "merged cells, old drawings, equations and bitmaps without end do no harm" {
-    let parts = repeated(r"\dprect\dpendgroup", 30000)
+    let parts = std.text.repeat(r"\dprect\dpendgroup", 30000)
     for text in [
-        repeated(r"\trowd\cellx1\clmrg\cellx2\clmrg\cellx3\intbl a\cell b\cell c\cell\row ", 10000),
-        repeated(r"{\intbl\itap2 a\nestcell b\nestcell{\*\nesttableprops\trowd\clmrg\cellx1\clmrg\cellx2\nestrow}", 5000),
+        std.text.repeat(r"\trowd\cellx1\clmrg\cellx2\clmrg\cellx3\intbl a\cell b\cell c\cell\row ", 10000),
+        std.text.repeat(r"{\intbl\itap2 a\nestcell b\nestcell{\*\nesttableprops\trowd\clmrg\cellx1\clmrg\cellx2\nestrow}", 5000),
         "{\\do$parts}x\\par ",
-        repeated(r"{\mmath{\*\moMath{\mf{\mnum a", 10000),
-        repeated(r"{\pict\wbitmap0\picw30000\pich30000\wbmbitspixel32\wbmwidthbytes99999999999 ff}", 5000),
+        std.text.repeat(r"{\mmath{\*\moMath{\mf{\mnum a", 10000),
+        std.text.repeat(r"{\pict\wbitmap0\picw30000\pich30000\wbmbitspixel32\wbmwidthbytes99999999999 ff}", 5000),
     ] { let _ = try_text(text) }
 }
 
@@ -152,15 +146,15 @@ test "pictures that claim to be huge or come in pieces do no harm" {
 
 /// How long the parts of a text may be that is kept in memory for each group or list.
 test "names and numbers that are too long are cut" {
-    let long = repeated("y", 100000)
+    let long = std.text.repeat("y", 100000)
     let made = read(std.bytes.of_str("{\\rtf1{\\fonttbl{\\f0 $long;}}{\\*\\revtbl{$long;}}\\pard{\\*\\pn\\pnlvlbody{\\pntxtb $long}}\\revised\\revauth0 a\\par}"))?
     for level in made.parts.lists[0].levels { assert level.text.len() < 300 }
     assert made.parts.body.xml.len() < 5000
-    let _ = try_text("{\\fonttbl{\\f0 $long;}}${repeated("{\\f0\\b x", 9000)}")
+    let _ = try_text("{\\fonttbl{\\f0 $long;}}${std.text.repeat("{\\f0\\b x", 9000)}")
 }
 
 test "a document that is too long is not cut short" {
-    let text = std.bytes.of_str("{\\rtf1 ${repeated(r"{\b a}{\i b}", 150000)}")
+    let text = std.bytes.of_str("{\\rtf1 ${std.text.repeat(r"{\b a}{\i b}", 150000)}")
     // As short as in the tests of Rust, since the limit of the program takes long to reach.
     let message = ""
     let _ = read_within(text, Limits { body: 8388608 }) catch { doc_files.Error { message: found } => {

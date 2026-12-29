@@ -34,6 +34,13 @@ priv fn own_flag(request: inference.StepRequest, key: str) -> Option<bool> {
     v.as_bool()
 }
 
+/// Whether Codex may search the web in this turn. `permitted` is [[Sandbox.web_search]].
+fn searches_web(request: inference.StepRequest, permitted: bool) -> bool {
+    permitted && !has_no_tools(request) && allows(request.allowed_tools, SEARCH_TOOLS) && search_mode(request) != .Some("disabled")
+}
+
+priv fn search_mode(request: inference.StepRequest) -> Option<str> { choice(request, "webSearchMode", ["disabled", "cached", "live"]) }
+
 fn config_of(request: inference.StepRequest, web_search: bool) -> std.json.Value {
     let tools_off = has_no_tools(request)
     let list = request.allowed_tools
@@ -42,10 +49,10 @@ fn config_of(request: inference.StepRequest, web_search: bool) -> std.json.Value
     let disabled = loose.object([("enabled", loose.flag(false))])
     o.push("features", features_of(request))
     if tools_off || !allows_mcp(list) { o.push("mcp_servers", loose.object([])) }
-    if tools_off || !web_search || !allows(list, ["webSearch", "web_search"]) {
+    if tools_off || !web_search || !allows(list, SEARCH_TOOLS) {
         o.push("web_search", loose.text("disabled"))
     } else {
-        if choice(request, "webSearchMode", ["disabled", "cached", "live"]) is .Some(mode) { o.push("web_search", loose.text(mode)) }
+        if search_mode(request) is .Some(mode) { o.push("web_search", loose.text(mode)) }
         if web_search_of(request) is .Some(how) { tools.push("web_search", how) }
     }
     if tools_off || !allows(list, QUESTION_TOOLS) { tools.push("experimental_request_user_input", disabled) }

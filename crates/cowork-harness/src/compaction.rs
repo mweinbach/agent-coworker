@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_inference::{
-    CanonicalMessage, ContentBlock, MessageRole, StepBudget, StopReason, ToolResultPart, TurnUsage,
+    CanonicalMessage, ContentBlock, MediaKind, MessageRole, StepBudget, StopReason, ToolResultPart,
+    TurnUsage,
 };
 use cowork_providers::{ProviderStepRequest, ProviderStepResult, ProviderTransport};
 use tokio::task::JoinHandle;
@@ -32,6 +33,52 @@ impl Drop for Pending {
     }
 }
 
+const STALE_TOOL_IMAGE_PLACEHOLDER: &str =
+    "[image omitted from earlier turn — re-read or re-render if needed]";
+
+/// Replaces tool-result images strictly before the latest user message with a short text notice.
+/// Keeps every image from the active turn intact and never touches user-uploaded attachments.
+fn prune_stale_tool_images(messages: Cow<'_, [CanonicalMessage]>) -> Cow<'_, [CanonicalMessage]> {
+    let Some(last_user_idx) = messages.iter().rposition(|m| m.role == MessageRole::User) else {
+        return messages;
+    };
+    let has_stale = messages[..last_user_idx].iter().any(|m| {
+        m.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::ToolResult { content, .. }
+                    if content
+                        .iter()
+                        .any(|p| matches!(p, ToolResultPart::Media { kind: MediaKind::Image, .. }))
+            )
+        })
+    });
+    if !has_stale {
+        return messages;
+    }
+    let mut owned = messages.into_owned();
+    for msg in &mut owned[..last_user_idx] {
+        for block in &mut msg.content {
+            if let ContentBlock::ToolResult { content, .. } = block {
+                for part in content.iter_mut() {
+                    if matches!(
+                        part,
+                        ToolResultPart::Media {
+                            kind: MediaKind::Image,
+                            ..
+                        }
+                    ) {
+                        *part = ToolResultPart::Text {
+                            text: STALE_TOOL_IMAGE_PLACEHOLDER.to_owned(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    Cow::Owned(owned)
+}
+
 #[derive(Default)]
 pub(crate) struct Compaction {
     threshold: Option<u64>,
@@ -49,32 +96,35 @@ impl Compaction {
     }
 
     pub fn view<'a>(&self, history: &'a [CanonicalMessage]) -> Cow<'a, [CanonicalMessage]> {
-        let Some(snapshot) = &self.active else {
-            return Cow::Borrowed(history);
-        };
-        let (prefix, tail) = history.split_at(snapshot.through);
-        // Never replace a user instruction, steer, system or developer message with generated text.
-        let kept = prefix
-            .iter()
-            .filter(|m| !matches!(m.role, MessageRole::Assistant | MessageRole::Tool));
-        let tail_starts_with_thinking_assistant = tail.first().is_some_and(|m| {
-            m.role == MessageRole::Assistant
-                && m.content
+        let base = match &self.active {
+            None => Cow::Borrowed(history),
+            Some(snapshot) => {
+                let (prefix, tail) = history.split_at(snapshot.through);
+                // Never replace a user instruction, steer, system or developer message with generated text.
+                let kept = prefix
                     .iter()
-                    .any(|b| matches!(b, ContentBlock::Thinking { .. }))
-        });
-        let mut summary = snapshot.summary.clone();
-        if tail_starts_with_thinking_assistant && summary.role == MessageRole::Assistant {
-            // Avoid merging a plain-text assistant summary ahead of an assistant message holding
-            // thinking/redacted_thinking blocks (Anthropic rejects `[text, thinking, ...]`).
-            summary.role = MessageRole::User;
-        }
-        Cow::Owned(
-            kept.cloned()
-                .chain(std::iter::once(summary))
-                .chain(tail.iter().cloned())
-                .collect(),
-        )
+                    .filter(|m| !matches!(m.role, MessageRole::Assistant | MessageRole::Tool));
+                let tail_starts_with_thinking_assistant = tail.first().is_some_and(|m| {
+                    m.role == MessageRole::Assistant
+                        && m.content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::Thinking { .. }))
+                });
+                let mut summary = snapshot.summary.clone();
+                if tail_starts_with_thinking_assistant && summary.role == MessageRole::Assistant {
+                    // Avoid merging a plain-text assistant summary ahead of an assistant message holding
+                    // thinking/redacted_thinking blocks (Anthropic rejects `[text, thinking, ...]`).
+                    summary.role = MessageRole::User;
+                }
+                Cow::Owned(
+                    kept.cloned()
+                        .chain(std::iter::once(summary))
+                        .chain(tail.iter().cloned())
+                        .collect(),
+                )
+            }
+        };
+        prune_stale_tool_images(base)
     }
 
     pub fn is_compacted(&self) -> bool {
@@ -316,5 +366,62 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert!(state.pending.is_none());
         assert!(!state.is_compacted());
+    }
+
+    #[test]
+    fn view_prunes_tool_result_images_from_earlier_turns_only() {
+        use cowork_inference::{MediaSource, ProviderOpaqueMeta};
+
+        let make_tool_img = |id: &str| {
+            let mut msg = new_user_text_message("");
+            msg.id = id.to_owned();
+            msg.role = MessageRole::Tool;
+            msg.content = vec![ContentBlock::ToolResult {
+                tool_call_id: id.to_owned(),
+                tool_name: Some("html_preview".to_owned()),
+                content: vec![
+                    ToolResultPart::Text {
+                        text: "summary".to_owned(),
+                    },
+                    ToolResultPart::Media {
+                        kind: MediaKind::Image,
+                        source: MediaSource::Base64 {
+                            mime_type: "image/png".to_owned(),
+                            data: "AAAA".to_owned(),
+                        },
+                    },
+                ],
+                structured_meta: None,
+                is_error: false,
+                provider_meta: ProviderOpaqueMeta::default(),
+            }];
+            msg
+        };
+
+        let history = vec![
+            new_user_text_message("turn 1"),
+            make_tool_img("old-img"),
+            new_user_text_message("turn 2"),
+            make_tool_img("new-img"),
+        ];
+        let compaction = Compaction::default();
+        let view = compaction.view(&history);
+        let ContentBlock::ToolResult { content: old_c, .. } = &view[1].content[0] else {
+            panic!("expected tool result");
+        };
+        assert!(matches!(
+            &old_c[1],
+            ToolResultPart::Text { text } if text == STALE_TOOL_IMAGE_PLACEHOLDER
+        ));
+        let ContentBlock::ToolResult { content: new_c, .. } = &view[3].content[0] else {
+            panic!("expected tool result");
+        };
+        assert!(matches!(
+            &new_c[1],
+            ToolResultPart::Media {
+                kind: MediaKind::Image,
+                ..
+            }
+        ));
     }
 }

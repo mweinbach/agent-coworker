@@ -175,6 +175,85 @@ fn binary_media_guard_message(file_name: &str, mime: &str) -> String {
     )
 }
 
+const MAX_INLINE_IMAGE_EDGE: u32 = 1568;
+const MAX_INLINE_IMAGE_UNSCALED_BYTES: usize = 1024 * 1024;
+
+type DownscaledImage = (Vec<u8>, &'static str, Option<(u32, u32, u32, u32)>);
+
+/// Downscales oversized raster images before base64-encoding them into a tool result, keeping
+/// small images and animated GIFs untouched. Only keeps the re-encoded payload when it is smaller.
+fn downscale_image_for_model(bytes: Vec<u8>, mime: &'static str) -> DownscaledImage {
+    let format = match mime {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/webp" => image::ImageFormat::WebP,
+        _ => return (bytes, mime, None),
+    };
+    let Ok(reader) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_dimensions()
+    else {
+        return (bytes, mime, None);
+    };
+    let (orig_w, orig_h) = reader;
+    let long_edge = orig_w.max(orig_h);
+    if orig_w == 0
+        || orig_h == 0
+        || (long_edge <= MAX_INLINE_IMAGE_EDGE && bytes.len() <= MAX_INLINE_IMAGE_UNSCALED_BYTES)
+    {
+        return (bytes, mime, None);
+    }
+    let Ok(img) = image::load_from_memory_with_format(&bytes, format) else {
+        return (bytes, mime, None);
+    };
+    let target_edge = if long_edge > MAX_INLINE_IMAGE_EDGE {
+        MAX_INLINE_IMAGE_EDGE
+    } else {
+        long_edge
+    };
+    let resized = if long_edge > target_edge {
+        img.resize(
+            target_edge,
+            target_edge,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let (new_w, new_h) = (resized.width(), resized.height());
+    let mut encoded = Vec::new();
+    let (out_mime, ok) = if format == image::ImageFormat::Jpeg {
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 85);
+        (
+            "image/jpeg",
+            resized.to_rgb8().write_with_encoder(enc).is_ok(),
+        )
+    } else {
+        let enc = image::codecs::png::PngEncoder::new_with_quality(
+            &mut encoded,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        );
+        let rgba = resized.to_rgba8();
+        (
+            "image/png",
+            image::ImageEncoder::write_image(
+                enc,
+                rgba.as_raw(),
+                new_w,
+                new_h,
+                image::ExtendedColorType::Rgba8,
+            )
+            .is_ok(),
+        )
+    };
+    if ok && encoded.len() < bytes.len() {
+        let note = (new_w != orig_w || new_h != orig_h).then_some((orig_w, orig_h, new_w, new_h));
+        (encoded, out_mime, note)
+    } else {
+        (bytes, mime, None)
+    }
+}
+
 /// TS `modelSupportsImageInputSync`: resolves the session model through the bundled
 /// registry, the provider discovery cache and the custom-model store.
 pub(crate) fn model_supports_image_input(ctx: &ToolExecutionContext) -> bool {
@@ -858,14 +937,24 @@ impl BuiltinTool for ReadTool {
                         "File too large to send inline (max 25MB)".to_owned(),
                     ));
                 }
+                let (bytes, out_mime, resized_note) =
+                    tokio::task::spawn_blocking(move || downscale_image_for_model(bytes, mime))
+                        .await
+                        .map_err(|e| {
+                            ToolError::Execution(format!("Read image resize failed: {e}"))
+                        })?;
+                let label = match resized_note {
+                    Some((ow, oh, nw, nh)) => {
+                        format!("Image file: {file_name} (resized from {ow}x{oh} to {nw}x{nh})")
+                    }
+                    None => format!("Image file: {file_name}"),
+                };
                 return Ok(ToolOutput::Content(vec![
-                    ToolResultPart::Text {
-                        text: format!("Image file: {file_name}"),
-                    },
+                    ToolResultPart::Text { text: label },
                     ToolResultPart::Media {
                         kind: MediaKind::Image,
                         source: MediaSource::Base64 {
-                            mime_type: mime.to_owned(),
+                            mime_type: out_mime.to_owned(),
                             data: data_encoding::BASE64.encode(&bytes),
                         },
                     },
@@ -1327,5 +1416,44 @@ mod tests {
             fs::metadata(&file).unwrap().len(),
             MAX_EDIT_FILE_BYTES + 1024
         );
+    }
+
+    #[test]
+    fn downscale_image_shrinks_oversized_png_and_preserves_small_png() {
+        let mut small_buf = Vec::new();
+        let small = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        small
+            .write_to(
+                &mut std::io::Cursor::new(&mut small_buf),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let (out_small, mime_small, note_small) =
+            downscale_image_for_model(small_buf.clone(), "image/png");
+        assert_eq!(out_small, small_buf);
+        assert_eq!(mime_small, "image/png");
+        assert_eq!(note_small, None);
+
+        let mut big = image::RgbaImage::new(2400, 1200);
+        for (x, y, px) in big.enumerate_pixels_mut() {
+            let v = ((x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519)) >> 24) as u8;
+            *px = image::Rgba([v, v.wrapping_mul(3), v.wrapping_add(7), 255]);
+        }
+        let mut big_buf = Vec::new();
+        big.write_to(
+            &mut std::io::Cursor::new(&mut big_buf),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let orig_len = big_buf.len();
+        let (out_big, mime_big, note_big) = downscale_image_for_model(big_buf, "image/png");
+        assert_eq!(mime_big, "image/png");
+        assert!(
+            out_big.len() < orig_len,
+            "{} vs {}",
+            out_big.len(),
+            orig_len
+        );
+        assert_eq!(note_big, Some((2400, 1200, 1568, 784)));
     }
 }

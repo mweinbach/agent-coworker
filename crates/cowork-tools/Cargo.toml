@@ -25,6 +25,7 @@ data-encoding.workspace = true
 futures-util.workspace = true
 htmd.workspace = true
 ignore.workspace = true
+image = { workspace = true, features = ["png"] }
 jsonschema.workspace = true
 memchr.workspace = true
 png.workspace = true

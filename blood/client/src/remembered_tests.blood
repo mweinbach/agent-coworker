@@ -1,0 +1,24 @@
+namespace client
+
+test "a command starts with what the user allowed in the app" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let fresh = Startup.remembered(home)
+        assert fresh.providers.is_empty() && !fresh.settings && fresh.tools && fresh.mcp && fresh.downloads && fresh.memory == .Some("auto") && fresh.valid()
+        let tool = config.join(home,"claude")
+        std.sys.write_text(tool,"")?
+        std.sys.Fs.make_dir_all(config.join(home,".cowork/auth"))?
+        let allowed = loose.object([
+            ("providers",loose.list([loose.text("claude-sdk"),loose.text("codex-cli"),loose.text("baseten"),loose.text("nobody")])),
+            ("programs",loose.object([("claude-sdk",loose.text(tool)),("codex-cli",loose.text(config.join(home,"gone")))])),
+        ])
+        std.sys.write_text(config.join(home,ALLOWED_BASENAME),allowed.encode())?
+        std.sys.write_text(config.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key"},"openai":{"mode":"oauth_pending"}}}"#)?
+        std.sys.write_text(config.join(home,"desktop-preferences.json"),r#"{"tools":false,"options":{"memory":"review","yolo":true}}"#)?
+        let g = Startup.remembered(home)
+        assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.programs == [(.ClaudeSdk,tool)] && g.settings && g.valid()
+        assert !g.tools && g.memory == .Some("review")
+    }
+}

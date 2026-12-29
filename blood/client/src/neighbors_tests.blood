@@ -1,0 +1,18 @@
+namespace client
+
+test "only the server's own line opens another project, and its token stays out of a refusal" {
+    let good = r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://127.0.0.1:4100/ws","browserAccessToken":"fake-token"}"#
+    assert opened(good) is .Some(.Opened { path: "/b", url: "ws://127.0.0.1:4100/ws", token: "fake-token", error: "" })
+    assert opened(r#"{"type":"workspace_opened","path":"/b","error":"This folder is gone."}"#) is .Some(.Opened { url: "", error: "This folder is gone.", .. })
+    for bad in [r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://127.0.0.1:4100/ws"}"#,
+        r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://elsewhere:4100/ws","browserAccessToken":"fake-token"}"#] {
+        let .Some(.Opened { url, token, error, .. }) = opened(bad) else { assert false; return }
+        assert url == "" && token == "" && error != "" && !error.contains("fake")
+    }
+    for other in ["","not JSON",r#"{"type":"server_startup_progress"}"#,r#"{"type":"workspace_closed","path":"/b"}"#] { assert opened(other).is_none() }
+}
+
+test "a path of any spelling stays one line and one value" {
+    let line = order("open_workspace","/a \"b\"\n{c}")
+    assert !line.contains("\n") && loose.text_at(std.json.Value.parse(line)?,"path") == .Some("/a \"b\"\n{c}")
+}

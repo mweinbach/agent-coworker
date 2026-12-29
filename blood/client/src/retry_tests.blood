@@ -1,0 +1,12 @@
+namespace client
+
+test "tool retries need explicit server support and only typed synthetic prompts are hidden" {
+    assert !supports_tool_retry(.Null)
+    assert !supports_tool_retry(loose.object([("capabilities",loose.object([("toolRetryLineage",loose.text("true"))]))]))
+    assert supports_tool_retry(loose.object([("capabilities",loose.object([("toolRetryLineage",loose.flag(true))]))]))
+    let note = loose.object([("type",loose.text("cowork.toolRetryTurn"))])
+    assert !retry_prompt(loose.object([("type",loose.text("agentMessage")),("annotations",loose.list([note.clone()]))]))
+    assert !retry_prompt(loose.object([("type",loose.text("userMessage")),("annotations",loose.list([]))]))
+    assert retry_prompt(loose.object([("kind",loose.text("message")),("role",loose.text("user")),("annotations",loose.list([note.clone()]))]))
+    assert retry_prompt(loose.object([("type",loose.text("userMessage")),("annotations",loose.list([note.clone()]))]))
+}

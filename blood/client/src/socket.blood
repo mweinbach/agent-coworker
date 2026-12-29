@@ -189,7 +189,7 @@ pub fn attachment_path(file: str) -> str {
     move path
 }
 
-priv fn get_workspace(peer: Endpoint, path: str) -> (u16,Vec<u8>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
+fn get_workspace(peer: Endpoint, path: str) -> (u16,Vec<u8>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
     let prefix = attachment_prefix()
     let attachment = path.starts_with(prefix)
     if attachment && peer.token == "" { return (403,[]) }
@@ -215,22 +215,4 @@ priv fn get_workspace(peer: Endpoint, path: str) -> (u16,Vec<u8>) needs { std.sy
         }
         (response.status(),move body)
     }
-}
-
-test "a binary workspace selection requires a browser grant even on loopback" {
-    provide { std.sys.Host, http.LiteralLookup } {
-        let local = endpoint("ws://127.0.0.1:1/ws","")?
-        let path = attachment_path("/Example/selected file.png")
-        assert file_path(path) && !path.contains(" ") && !path.contains("Token")
-        let (code,data) = get_workspace(local,path)
-        assert code == 403 && data.is_empty()
-    }
-}
-
-test "a page gets a URL with its own key and without the token" {
-    let peer = endpoint("ws://127.0.0.1:4100/ws","a-private-browser-token")?
-    let id = "hr-0123456789abcdef0123456789abcdef-html"
-    let url = page_url(peer,id)
-    assert url == "http://127.0.0.1:4100/cowork/html-render/$id?renderToken=${config.html_render_token("a-private-browser-token",id)}"
-    assert !url.contains("private") && url != page_url(peer,"hr-fedcba9876543210fedcba9876543210-html")
 }

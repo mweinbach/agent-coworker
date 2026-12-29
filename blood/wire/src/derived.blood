@@ -310,19 +310,9 @@ pub fn tag_of(v: std.json.Value, key: str, tags: Vec<str>) -> u64 fails { Invali
     fail Invalid { path: ".$key", expected: "one of ${std.text.join(tags, ", ")}" }
 }
 
-/// One try at an untagged enum's payload.
-pub fn attempt<T: Json>(v: std.json.Value, rules: Rules) -> Option<T> {
-    try { .Some(T.decode(v, rules)?) } catch { Invalid { .. } => .None }
-}
-
 /// One try at an untagged enum's payload, keeping the error so callers decode once per variant.
 pub fn try_decode<T: Json>(v: std.json.Value, rules: Rules) -> Result<T, Invalid> {
     try { .Ok(T.decode(v, rules)?) } catch { e => .Err(e) }
-}
-
-/// Why an untagged enum's payload didn't decode.
-pub fn explain<T: Json>(v: std.json.Value, rules: Rules) -> Invalid {
-    try { let _ = T.decode(v, rules)?; Invalid { expected: "" } } catch { e => e }
 }
 
 /// The error of the payload that got furthest into the value (preferring more path segments, then
@@ -392,10 +382,6 @@ pub fn put_unless_default<T: Json>(mut w: std.json.Writer, name: str, x: T, defa
             T.encode(x, mut w)
         }
     }
-}
-
-pub fn put_rest(mut w: std.json.Writer, rest: Map<str, std.json.Value>) {
-    put_rest_except(mut w, rest, [])
 }
 
 /// Writes `rest` entries whose keys are not in `known`, so `rest` cannot emit duplicate keys.

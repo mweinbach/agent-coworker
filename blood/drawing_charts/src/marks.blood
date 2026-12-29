@@ -3,6 +3,7 @@
 namespace drawing_charts
 
 /// What stands for a point on the paper.
+@derive(Copy)
 enum MarkShape {
     /// A place with so much around it.
     Dot(f64)
@@ -67,7 +68,7 @@ pub struct ReadingRow {
 }
 
 /// A place on the chart that belongs to a [[Reading]].
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct ReadingSpot { pub at: drawing.Point, pub color: drawing.Color, pub box: Option<drawing.Rect> = .None, pub is_picked: bool = false }
 
 /// Remembers where a point is, while someone asks for that.

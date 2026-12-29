@@ -380,9 +380,9 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     let busy = !(g.drag is .None)
-    let on_chart = g.hover.is_some()
+    let follows = busy || g.hover.is_some()
     let charts = g.chart_boxes()
-    v.on_input() { move e => sheet_input(move e,busy,on_chart,charts) }
+    v.on_input() { move e => sheet_input(move e,follows,charts) }
     v.describe(0u8,"${g.page().name}, ${g.area()}")
 }
 

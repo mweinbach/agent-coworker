@@ -63,14 +63,15 @@ enum SheetDo {
 /// What only follows the pointer or ends a press.
 fn SheetAction.only_follows(a: SheetAction) -> bool { a is .Move { .. } | .Up | .Cancel }
 
-/// What an event on the grid means. `charts` is where charts are, and `on_chart` whether one says something now. The keys only arrive here until the formula bar has the focus back.
-fn sheet_input(move e: ui.InputEvent, busy: bool, on_chart: bool, charts: [ui.Rect]) -> ui.Reply<Msg> {
+/// What an event on the grid means. `charts` is where charts are, and `follows` whether each move matters, as in a
+/// drag or while a chart says something. The keys only arrive here until the formula bar has the focus back.
+fn sheet_input(move e: ui.InputEvent, follows: bool, charts: [ui.Rect]) -> ui.Reply<Msg> {
     let (x,y) = (e.x,e.y)
     let over = charts.any { r => is_within(r,x,y) }
     match move e.kind {
         .Down { button, clicks } => .Send(.Sheet(.Down { x: e.x, y: e.y, right: button == .Right, clicks, mods: e.mods }))
         // Without a drag the pointer only matters over a chart, and for its own look near the edges of the headings.
-        .Move => if busy || on_chart || e.y < HEADING+8.0 || e.x < 100.0 || over { .Send(.Sheet(.Move { x: e.x, y: e.y })) } else { .Pass }
+        .Move => if follows || e.y < HEADING+8.0 || e.x < 100.0 || over { .Send(.Sheet(.Move { x: e.x, y: e.y })) } else { .Pass }
         .Leave => .Send(.Sheet(.Move { x: -1.0, y: -1.0 }))
         .Up { .. } => .Send(.Sheet(.Up))
         .Cancel => .Send(.Sheet(.Cancel))

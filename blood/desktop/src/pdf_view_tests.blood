@@ -449,3 +449,28 @@ test "a locked PDF asks for its password, keeps its lock, and is changed only af
         assert again.s.pdf.doc[0].lock.is_some()
     }
 }
+
+test "a PDF opened for a background reload that is no longer shown is closed" {
+    provide { std.sys.Host } {
+        let t = PdfTry { s: fixture("scene") }
+        t.s.read_pdf("${t.s.root}/Visit.pdf",std.bytes.of_str(sample_report()))
+        let .Some(job) = t.s.next_pdf_job() else { assert false; return }
+        let doc = job.doc
+        let answer = provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { t.desk.answer(move job,[]) }
+        t.s.browser.again = "${t.s.root}/Visit.pdf"
+        t.s.preview.path = "${t.s.root}/Other.pdf"
+        t.s.pdf_answer(doc,move answer)
+        assert !t.s.pdf_open()
+        t.work()
+        assert t.desk.open.is_empty() && t.desk.locked.is_empty()
+        t.s.read_pdf("${t.s.root}/Plans.pdf",std.enc.base64_decode_vec(std.bytes.of_str(LOCKED_PDF),.Standard)?)
+        let .Some(locked_job) = t.s.next_pdf_job() else { assert false; return }
+        let locked_doc = locked_job.doc
+        let locked_answer = provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { t.desk.answer(move locked_job,[]) }
+        t.s.browser.again = "${t.s.root}/Plans.pdf"
+        t.s.pdf_answer(locked_doc,move locked_answer)
+        assert !t.s.pdf_open()
+        t.work()
+        assert t.desk.open.is_empty() && t.desk.locked.is_empty()
+    }
+}

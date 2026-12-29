@@ -168,7 +168,7 @@ priv fn note_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) ->
     for l in mut out {
         let sum = l.stops[l.stops.len()-1].1
         if sum <= 0.0 { continue }
-        let real = v.measure_text(text[l.from..l.to],font)
+        let real = v.measure_text(text[l.from..l.to].clone().replace("\t","    "),font)
         for s in mut l.stops { s.1 = s.1*real/sum }
     }
     out

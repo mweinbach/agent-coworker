@@ -310,3 +310,30 @@ test "the pointer over a chart tells the values there until something else happe
         assert s.word.doc[0].tip.is_none()
     }
 }
+
+test "replacing one find match keeps revealing the next match instead of resetting reveals" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_does(.Find(.Open))
+        s.word_does(.Field { field: .Query, value: "finch" })
+        s.word_does(.Field { field: .With, value: "Heron" })
+        s.word_action(.Find(.Replace))
+        assert !s.word.doc[0].reveals
+    }
+}
+
+test "drawing a page drops cached strips past its new row count" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word.doc[0].paper.clear()
+        let scale = s.word.doc[0].scale*s.word.doc[0].view.device
+        let stale = Strip {
+            page: 0, row: 99, scale, width: 1, height: 1, background: drawing.Color { r: 255, g: 255, b: 255 },
+            ops: [], version: s.word.doc[0].session.layout_version(), is_old: false, picture: .None, image: ui.ImageId.none(),
+        }
+        s.word.doc[0].paper.strips.push(move stale)
+        let view = s.word.doc[0].view.clone()
+        let _ = s.word.doc[0].paper.draw_next(mut s.word.doc[0].session,mut s.word.doc[0].fonts,view,.Some(0))
+        assert !s.word.doc[0].paper.strips.any { own => own.page == 0 && own.row == 99 }
+    }
+}

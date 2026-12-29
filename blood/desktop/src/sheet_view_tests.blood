@@ -322,3 +322,19 @@ test "Escape on a chart leaves nothing selected" {
     s.press_on(.Escape)
     assert s.sheet.drawing.is_none() && s.sheet.cleared
 }
+
+test "sheet-editor scene selects only B2" {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { assert s.sheet_scene("sheet-editor",[]) }
+    assert s.sheet.picked.start == CellSpot { row: 1, col: 1 } && s.sheet.picked.end == CellSpot { row: 1, col: 1 }
+}
+
+test "proportional EditPane.byte_under respects horizontal scroll only when unwrapped" {
+    let p = EditPane { text: "abcdefghij", left: 3.0 }
+    let widths: Vec<f32> = []
+    for _ in 0..128 { widths.push(10.0) }
+    let unwrapped = PaneRoom { rows: 1.0, cols: 5.0, wrap: 0.0, widths: widths.clone() }
+    assert p.byte_under(unwrapped,12.0,0.0,10.0,std.Map.new()) == 4
+    let wrapped = PaneRoom { rows: 1.0, cols: 5.0, wrap: 200.0, widths }
+    assert p.byte_under(wrapped,12.0,0.0,10.0,std.Map.new()) == 1
+}

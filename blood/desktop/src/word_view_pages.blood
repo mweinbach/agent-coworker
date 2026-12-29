@@ -215,8 +215,13 @@ fn Paper.draw_next(
         let height = std.num.max(std.f64.round(page.height*scale),1.0).to_u64()
         let rows = (height+STRIP-1)/STRIP
         let steps = steps_by_row(page,scale,rows)
+        let i: u64 = 0
+        while i < p.strips.len() {
+            if p.strips[i].page == index && p.strips[i].scale == scale && p.strips[i].row >= rows { p.drop_at(i); continue }
+            i += 1
+        }
         for s in mut p.strips {
-            if s.page != index || s.scale != scale || s.version == version || s.row >= rows { continue }
+            if s.page != index || s.scale != scale || s.version == version { continue }
             s.version = version
             s.is_old = s.width != width.to_u64() || s.height != row_height(s.row,height) || s.background != page.background || !same_steps(s.ops,page.ops,steps[s.row])
         }
@@ -319,7 +324,7 @@ fn Paper.strips_of(p: Paper, mut v: ui.View<Msg>, spot: PageSpot, scale: f64, he
         let k = scale/s.scale
         let top = (spot.y+(s.row*STRIP).to_f64()*k).to_f32()
         let size = ui.Size { w: (s.width.to_f64()*k).to_f32(), h: (s.height.to_f64()*k).to_f32() }
-        if top >= height || top+size.h <= 0.0 { continue }
+        if top >= height || top+size.h <= 0.0 || (s.row*STRIP).to_f64()*k >= spot.h { continue }
         put_at(mut v,"strip-$i",ui.Rect.new(spot.x.to_f32(),top,size.w,size.h)) { mut v =>
             v.image("strip",size,s.image)
             v.decorative()

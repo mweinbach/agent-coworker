@@ -334,7 +334,8 @@ priv fn volume_slider(now: f64, dragging: bool, wide: f32, mut v: ui.View<Msg>, 
             match e.kind {
                 .Down { button, .. } => if button == .Left { .Send(.Slides(.Motion(.Volume { to, done: false }))) } else { .Pass }
                 .Move => if dragging { .Send(.Slides(.Motion(.Volume { to, done: false }))) } else { .Pass }
-                .Up { .. } => .Send(.Slides(.Motion(.Volume { to, done: true })))
+                .Up { button } => if dragging && button == .Left { .Send(.Slides(.Motion(.Volume { to, done: true }))) } else { .Pass }
+                .Cancel => if dragging { .Send(.Slides(.Motion(.Volume { to: now, done: true }))) } else { .Pass }
                 .Key { key, .. } => match key {
                     .Left | .Down => .Send(.Slides(.Motion(.Volume { to: now-5.0, done: true })))
                     .Right | .Up => .Send(.Slides(.Motion(.Volume { to: now+5.0, done: true })))

@@ -426,12 +426,13 @@ priv fn WordAction.only_reads(a: WordAction) -> bool {
 priv fn WordDoc.run(mut d: WordDoc, move a: WordAction, clip: Option<doc_session.Clip>) -> WordWish needs { drawing_fonts.FontFiles } {
     if !d.is_editable && !a.only_reads() { return .None }
     if !a.only_reads() || a is .Key { .. } { d.problem = ""; d.is_refused = false }
+    let is_replace = a is .Find(.Replace)
     let before = d.session.revision()
     let wish = d.step(move a,clip) catch { doc_session.Error { message, kind } => { d.refuse(message,kind); .None } }
     if d.session.revision() != before {
         d.composing = ""
         d.file.outcome = ""
-        d.reveals = true
+        if !is_replace { d.reveals = true }
     }
     wish
 }

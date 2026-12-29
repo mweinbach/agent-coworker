@@ -207,7 +207,7 @@ priv fn SlideDesk.take_apart(mut d: SlideDesk, mut o: OpenDeck, want: SceneWant,
         from = .Some(d.pieces(mut o.ed.drawer,own,want.width))
     }
     let split: Option<SplitScene> = .None
-    if splits {
+    if splits && (want.before.is_none() || from.is_some()) {
         let apart = slide_shows.Stage.of(mut o.ed.drawer,mut o.ed.deck,part,want.number,.Everything)?
         split = .Some(SplitScene { new: d.canvas(mut o.ed.drawer,apart.opening(.Content),scale), new_ground: d.canvas(mut o.ed.drawer,apart.opening(.Background),scale), old_ground })
     }

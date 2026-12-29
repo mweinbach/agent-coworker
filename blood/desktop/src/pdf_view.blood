@@ -422,7 +422,10 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
         let path = opening.path.clone()
         s.pdf.opening = .None
         s.browser.busy = false
-        if s.is_beside_the_point() { return }
+        if s.is_beside_the_point() {
+            if answer is .Opened { .. } | .Locked { .. } { s.pdf.jobs.push(PdfJob { doc, ask: .Close }) }
+            return
+        }
         match move answer {
             .Opened { status, hash } => s.show_pdf(path,doc,move status,hash)
             .Locked { is_wrong, hash } => { s.show_pdf(path,doc,PdfStatus {},hash); if s.pdf_open() && s.pdf.doc[0].id == doc { s.pdf.doc[0].lock = .Some(PdfLock { is_wrong }) } }

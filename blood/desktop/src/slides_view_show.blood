@@ -74,9 +74,9 @@ fn Slides.rehearse(mut d: Slides, moves: SceneMoves) {
     d.end_show()
     if !d.has_slide() { return }
     let here = d.index()
+    d.show.kind = .Rehearsal
     if !(moves is .Animation(_)) && d.shown_from(here,false) is .Some(i) { d.show.wants.push(d.scene_want(i,.All)) }
     d.show.wants.push(d.scene_want(here,moves))
-    d.show.kind = .Rehearsal
 }
 
 /// The next slide that a show stops at, leaving out hidden ones.
@@ -167,7 +167,11 @@ priv fn Slides.show_step(mut d: Slides, step: ShowStep, now: f64) {
         .On => d.advance(true,now)
         .Back => d.advance(false,now)
         .Click => if !d.is_there() || d.show.player.takes_clicks() { d.advance(true,now) }
-        .First | .Last => { d.show.back = false; d.go_to(if step is .First { 0 } else { d.facts.slides.len()-1 }) }
+        .First | .Last => {
+            if d.facts.slides.is_empty() { return }
+            d.show.back = false
+            d.go_to(if step is .First { 0 } else { d.facts.slides.len()-1 })
+        }
         .Press(shape) => if d.is_there() {
             d.show.notice = ""
             if !d.show.player.press(shape,now) { d.show.tell("Video and sound can't be played here yet.",now) }
@@ -182,10 +186,10 @@ priv fn SlideShow.tell(mut own: SlideShow, words: str, now: f64) { own.notice = 
 /// Moves a show or rehearsal on to this moment, and asks for its picture. Returns whether the view changed.
 fn Slides.play(mut d: Slides, now: f64) -> bool {
     if d.show.kind == .Off { return false }
+    if d.facts.slides.is_empty() { d.end_show(); return true }
     let changed = false
     for step in std.mem.take(mut d.show.steps) { if d.show.kind != .Off { d.show_step(step,now); changed = true } }
     if d.show.kind == .Full {
-        if d.facts.slides.is_empty() { d.end_show(); return true }
         d.go_on(now)
         if d.show.notice_ends is .Some(end) && now >= end { d.show.notice = ""; d.show.notice_ends = .None; changed = true }
     } else if d.show.kind == .Rehearsal && !d.rehearsal_goes_on(now) { d.end_show(); return true }

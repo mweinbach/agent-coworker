@@ -200,12 +200,13 @@ priv fn tint_at(tints: Vec<TextBit>, at: u64) -> u64 {
 }
 
 /// The byte at a place of the pane.
-priv fn EditPane.byte_under(p: EditPane, room: PaneRoom, x: f32, y: f32, each: f32, wides: std.Map<u32,f32>) -> u64 {
+fn EditPane.byte_under(p: EditPane, room: PaneRoom, x: f32, y: f32, each: f32, wides: std.Map<u32,f32>) -> u64 {
     let row = std.num.max(p.top+y,0.0).to_u64()
     let rows = p.rows_in(room,row,1)
     if rows.is_empty() { return p.text.len() }
-    let columns = std.num.max(x,0.0)/each+p.left
-    room.byte_near(p.text,rows[0],if room.widths.is_empty() { columns } else { std.num.max(x,0.0) },wides)
+    let shift = if room.wrap > 0.0 { 0.0 } else { p.left }
+    let columns = std.num.max(x,0.0)/each+shift
+    room.byte_near(p.text,rows[0],if room.widths.is_empty() { columns } else { std.num.max(x,0.0)+shift*each },wides)
 }
 
 /// The keys that a pane takes. Others are for the window that it is in.

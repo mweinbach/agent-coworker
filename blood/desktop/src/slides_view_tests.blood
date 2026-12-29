@@ -392,3 +392,30 @@ test "the pointer over a chart tells the values there, and leaving it ends that"
         assert s.slides.tip.is_none()
     }
 }
+
+test "rehearsal asks for scenes at the editor pixel width" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.slides.stage = (640.0,360.0)
+        s.slides.scale = 1.0
+        s.slides.show.width = 1600.0
+        let want_width = s.slides.pixels()
+        assert want_width != 1600
+        s.slides.rehearse(.All)
+        assert s.slides.show.kind == .Rehearsal && !s.slides.show.wants.is_empty()
+        for want in s.slides.show.wants { assert want.width == want_width }
+    }
+}
+
+test "playing a show with no slides ends it instead of underflowing on Last" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.Present)
+        assert s.slides.is_showing()
+        s.slides.facts.slides.clear()
+        s.slides.show.steps.push(.Last)
+        assert s.slides.play(0.0) && !s.slides.is_showing()
+    }
+}

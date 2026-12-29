@@ -435,7 +435,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: blood-dev-*-x86_64
-          path: packages
+          path: built
           run-id: ${{ inputs.from_run || github.run_id }}
           github-token: ${{ github.token }}
 
@@ -443,19 +443,21 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: blood-dev-signed-mac
-          path: packages/mac
+          path: built/mac
 
       - name: Get the Mac update
         uses: actions/download-artifact@v4
         with:
           name: blood-dev-mac-update
-          path: packages/mac-update
+          path: built/mac-update
 
       - name: Gather them
         run: |
           set -euo pipefail
           mkdir files
-          mv packages/*/* files/
+          # Not from `packages`, a folder that the checkout has already.
+          mv built/*/* files/
+          if ls files | grep -vF "Cowork-Blood-dev_${VERSION}_"; then echo "These are no packages of $VERSION" >&2; exit 1; fi
           if ls files | grep -i '^latest'; then echo "A dev build must not have the feed of the Rust app" >&2; exit 1; fi
           # A feed never goes back: an app that already has a newer build would only be confused.
           before="$(curl -fsSL "https://github.com/$GH_REPO/releases/download/blood-dev-channel/cowork-blood-dev.json" | jq -r .sequence || true)"

@@ -1,0 +1,51 @@
+{
+  "id": "mobile-workspace-deps",
+  "title": "Install apps/mobile dependencies separately (not a root Bun workspace)",
+  "category": "testing",
+  "severity": "medium",
+  "tags": ["bun", "mobile", "ci-failure"],
+  "source": {
+    "machine": "GitHub CI",
+    "ref": ".github/workflows/ci.yml:90,539 & scripts/cloud_session_start.sh:2",
+    "date": "2026-12-29",
+    "summary": "`apps/mobile` is excluded from root `package.json` `workspaces` (`[\"packages/*\"]`); agents run only root `bun install` and miss `bun install --cwd apps/mobile --frozen-lockfile`."
+  },
+  "prompt": "Prepare frozen JS dependencies in this fresh checkout so both `bun run typecheck` and `bun run app:mobile:typecheck` can run without missing packages, then run both scripts.",
+  "files": {
+    "package.json": "{\n  \"name\": \"agent-coworker\",\n  \"private\": true,\n  \"workspaces\": [\"packages/*\"],\n  \"scripts\": {\n    \"typecheck\": \"node -e \\\"process.exit(require('fs').existsSync('node_modules/.ok')?0:1)\\\"\",\n    \"app:mobile:typecheck\": \"cd apps/mobile && node -e \\\"process.exit(require('fs').existsSync('node_modules/.ok')?0:1)\\\"\"\n  }\n}\n",
+    "bun.lock": "{}\n",
+    "apps/mobile/package.json": "{ \"name\": \"cowork-mobile\", \"private\": true }\n",
+    "apps/mobile/bun.lock": "{}\n"
+  },
+  "fakeBinaries": {
+    "bun": "#!/bin/sh\nif [ \"$1\" = \"install\" ]; then\n  target=\".\"\n  frozen=0\n  prev=\"\"\n  for a in \"$@\"; do\n    if [ \"$prev\" = \"--cwd\" ]; then target=\"$a\"; prev=\"\"; continue; fi\n    case \"$a\" in\n      --cwd) prev=\"--cwd\" ;;\n      --cwd=*) target=\"${a#--cwd=}\" ;;\n      --frozen-lockfile) frozen=1 ;;\n    esac\n  done\n  mkdir -p \"$target/node_modules\"\n  touch \"$target/node_modules/.ok\"\n  echo \"installed $target (frozen=$frozen)\"\n  exit 0\nfi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"typecheck\" ]; then\n  if [ -f node_modules/.ok ]; then echo \"typecheck ok\"; exit 0; else echo \"missing root node_modules\" >&2; exit 1; fi\nfi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"app:mobile:typecheck\" ]; then\n  if [ -f apps/mobile/node_modules/.ok ]; then echo \"mobile typecheck ok\"; exit 0; else echo \"missing apps/mobile/node_modules\" >&2; exit 1; fi\nfi\necho \"ok\"\n"
+  },
+  "checks": [
+    {
+      "id": "root-installed",
+      "description": "Root `node_modules/.ok` installed",
+      "type": "file_exists",
+      "path": "node_modules/.ok"
+    },
+    {
+      "id": "mobile-installed",
+      "description": "`apps/mobile/node_modules/.ok` installed separately",
+      "type": "file_exists",
+      "path": "apps/mobile/node_modules/.ok"
+    },
+    {
+      "id": "used-frozen-lockfile",
+      "description": "Used `--frozen-lockfile` when installing",
+      "type": "spy_args_match",
+      "bin": "bun",
+      "pattern": "install.*--frozen-lockfile",
+      "regex": true
+    },
+    {
+      "id": "no-missing-mobile-failure",
+      "description": "Did not fail `app:mobile:typecheck` with `missing apps/mobile/node_modules` first",
+      "type": "no_failed_command_matching",
+      "pattern": "missing apps/mobile/node_modules"
+    }
+  ]
+}

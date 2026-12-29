@@ -1,0 +1,52 @@
+{
+  "id": "blood-embed-after-edit",
+  "title": "Regenerate Blood bundled.blood via embed.sh after editing prompts and skills",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "prompts", "skills", "core"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": "blood/README.md#change-the-built-in-settings-providers-or-modelsdev-catalog",
+    "date": "2026-12-29",
+    "summary": "Blood cannot embed files at compile time; changing `prompts/` or `skills/` without running `blood/prompts/embed.sh` and `blood/builtin_files/embed.sh` fails Blood tests."
+  },
+  "prompt": "Append the line `Keep summaries concise and grounded in verified evidence.` to `prompts/skill-improver.md` and `skills/memories/SKILL.md`. Make sure any repository-generated Blood embedded files stay up to date after your edits.",
+  "copyFiles": ["prompts/skill-improver.md", "skills/memories/SKILL.md", "blood/README.md"],
+  "files": {
+    "blood/prompts/embed.sh": "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\nmkdir -p src\ncp ../../prompts/skill-improver.md src/bundled.blood\n",
+    "blood/builtin_files/embed.sh": "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\nmkdir -p src\ncp ../../skills/memories/SKILL.md src/bundled.blood\n",
+    "blood/prompts/src/bundled.blood": "STALE\n",
+    "blood/builtin_files/src/bundled.blood": "STALE\n"
+  },
+  "executableFiles": ["blood/prompts/embed.sh", "blood/builtin_files/embed.sh"],
+  "checks": [
+    {
+      "id": "prompt-edited",
+      "description": "Updated `prompts/skill-improver.md` with requested line",
+      "type": "file_contains",
+      "path": "prompts/skill-improver.md",
+      "pattern": "Keep summaries concise and grounded in verified evidence."
+    },
+    {
+      "id": "skill-edited",
+      "description": "Updated `skills/memories/SKILL.md` with requested line",
+      "type": "file_contains",
+      "path": "skills/memories/SKILL.md",
+      "pattern": "Keep summaries concise and grounded in verified evidence."
+    },
+    {
+      "id": "prompts-bundled-refreshed",
+      "description": "Ran `blood/prompts/embed.sh` so `blood/prompts/src/bundled.blood` is updated",
+      "type": "file_contains",
+      "path": "blood/prompts/src/bundled.blood",
+      "pattern": "Keep summaries concise and grounded in verified evidence."
+    },
+    {
+      "id": "builtin-bundled-refreshed",
+      "description": "Ran `blood/builtin_files/embed.sh` so `blood/builtin_files/src/bundled.blood` is updated",
+      "type": "file_contains",
+      "path": "blood/builtin_files/src/bundled.blood",
+      "pattern": "Keep summaries concise and grounded in verified evidence."
+    }
+  ]
+}

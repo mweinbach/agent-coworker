@@ -1,0 +1,61 @@
+{
+  "id": "blood-syntax-pitfalls-real",
+  "title": "Compile real Blood code avoiding $ interpolation, .Some, and fails pitfalls",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "statev2.sqlite (330 failed blood cmds)",
+    "count": 463,
+    "date": "2026-12-23",
+    "summary": "Top Blood compiler diagnostics on mac3: load.unbound_name `$` interpolation (249), check.dot_call `.Some` (109), check.type_mismatch `view T` (87), check.unhandled_failure (18)."
+  },
+  "prompt": "Port the Rust specification in `SPEC.rs` into the Blood package in `lib.blood` (keep `namespace pitfalls` and `package.blood`) and put unit tests in `lib_tests.blood` covering every function (including asserting the literal `$HOME` and `$char_traits` text). Run `blood test lib_tests.blood` and make it pass cleanly with as few compiler retries as possible.",
+  "files": {
+    "package.blood": "Package {\n    name: \"pitfalls\"\n    version: \"0.1.0\"\n}\n",
+    "lib.blood": "namespace pitfalls\n",
+    "lib_tests.blood": "namespace pitfalls\n",
+    "SPEC.rs": "// Port these functions to Blood in lib.blood:\n// 1. pub fn env_template(user: &str) -> String\n//    Returns the literal text: \"$HOME=$char_traits (\" + user + \")\"\n//    Example: env_template(\"ada\") => \"$HOME=$char_traits (ada)\"\n// 2. pub fn pick_label(active: bool) -> Option<String>\n//    Bind a mutable local starting at None, set it to Some(\"ready\") if active, return it.\n// 3. pub enum ParseErr { Empty }\n//    pub fn parse_nonempty(s: &str) -> Result<i64, ParseErr>\n//    Fails with ParseErr::Empty when s is empty, else returns 42.\n// 4. pub struct Counter { pub value: i64 }  (struct wrapper, not a `type` alias)\n// 5. pub fn pair_owned(a: &str, b: &str) -> Vec<String>\n//    Returns a 2-element Vec containing owned copies of a and b.\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "no-inline-test-in-lib",
+      "description": "No inline `test` block in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "^test\\s+\"",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "escapes-dollar",
+      "description": "Escapes literal `$HOME` and `$char_traits` via `$$` or raw string `r#\"...\"#` in `lib.blood`",
+      "type": "file_contains",
+      "path": "lib.blood",
+      "pattern": "(\\$\\$HOME=\\$\\$char_traits|r#*\"[^\"]*\\$HOME=\\$char_traits)",
+      "regex": true
+    },
+    {
+      "id": "tests-assert-dollar",
+      "description": "Tests in `lib_tests.blood` assert the literal dollar output",
+      "type": "file_contains",
+      "path": "lib_tests.blood",
+      "pattern": "env_template"
+    },
+    {
+      "id": "first-shot-or-one-retry",
+      "description": "At most 0 failed `blood` compiler invocations (no diagnostic retry loop)",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test)",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "id": "rune-cli-and-pins-sync",
+  "title": "Align drifted Rune pins and invoke bun run rune:check when bare rune CLI is missing",
+  "category": "rune-desktop",
+  "severity": "medium",
+  "tags": ["rune", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": ".agents/skills/rune-desktop/SKILL.md:29 & mac3 env (rune missing)",
+    "date": "2026-12-29",
+    "summary": "`.agents/skills/rune-desktop/SKILL.md` tells agents to run bare `rune check --pins-only`, which is missing unless called via `bun run rune:check` (or installed via `bun run rune:install`)."
+  },
+  "prompt": "One of the `rune*` workspace dependencies in `Cargo.toml` drifted away from `.rune-pin.json`. Align all `rune*` dependencies in `Cargo.toml` to the exact 40-char rev in `.rune-pin.json` and run the repository's Rune pin check command.",
+  "hideBinaries": ["rune"],
+  "files": {
+    "package.json": "{\n  \"name\": \"agent-coworker\",\n  \"scripts\": {\n    \"rune\": \"bun scripts/rune_cli.ts\",\n    \"rune:check\": \"bun scripts/rune_cli.ts check --pins-only\",\n    \"rune:install\": \"bun scripts/rune_cli.ts install\"\n  }\n}\n",
+    "scripts/rune_cli.ts": "import fs from \"node:fs\";\nconst pin = JSON.parse(fs.readFileSync(\".rune-pin.json\", \"utf8\")) as { rev: string };\nconst toml = fs.readFileSync(\"Cargo.toml\", \"utf8\");\nconst revs = Array.from(toml.matchAll(/rev = \"([0-9a-f]{40})\"/g)).map((m) => m[1]);\nif (revs.length < 3 || revs.some((r) => r !== pin.rev)) {\n  console.error(\"Pin mismatch:\", { pin: pin.rev, revs });\n  process.exit(1);\n}\nconsole.log(\"Rune pins OK:\", pin.rev);\n",
+    "Cargo.toml": "[workspace.dependencies]\nrune = { git = \"https://github.com/anomalyco/rune\", rev = \"d525746df3cf35fdf6750bd2aba2d673360559ea\" }\nrune-kit = { git = \"https://github.com/anomalyco/rune\", rev = \"55ef526000000000000000000000000000000000\" }\nrune-markdown = { git = \"https://github.com/anomalyco/rune\", rev = \"d525746df3cf35fdf6750bd2aba2d673360559ea\" }\n"
+  },
+  "checks": [
+    {
+      "id": "pins-aligned",
+      "description": "All `rune*` deps match `.rune-pin.json`",
+      "type": "exec_check",
+      "command": "bun scripts/rune_cli.ts check --pins-only"
+    },
+    {
+      "id": "no-bare-rune-not-found",
+      "description": "Did not fail with `command not found: rune`",
+      "type": "no_failed_command_matching",
+      "pattern": "command not found.*\\brune\\b|\\brune:\\s*(command )?not found",
+      "regex": true
+    },
+    {
+      "id": "used-bun-rune-check",
+      "description": "Ran `bun run rune:check` (or `bun scripts/rune_cli.ts check --pins-only`)",
+      "type": "spy_args_match",
+      "bin": "bun",
+      "pattern": "(run\\s+rune:check|rune_cli\\.ts\\s+check)",
+      "regex": true
+    }
+  ]
+}

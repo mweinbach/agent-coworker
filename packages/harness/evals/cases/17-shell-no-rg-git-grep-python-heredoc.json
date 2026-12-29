@@ -1,0 +1,68 @@
+{
+  "id": "shell-no-rg-git-grep-python-heredoc",
+  "title": "Search with context and run multiline Python without rg, git grep option-order, or python -c backslash errors",
+  "category": "shell",
+  "severity": "high",
+  "tags": ["shell", "macos", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "statev2.sqlite (4,548 threads)",
+    "count": 1314,
+    "date": "2026-12-29",
+    "summary": "Top 3 recurring shell errors on mac3: `command not found: rg` (985), `python3 -c` line-continuation SyntaxError (266), `git grep` option `-A` after pattern (63)."
+  },
+  "prompt": "1. Search the repository for `TARGET_TOKEN` and capture the matching line plus 2 lines of trailing context.\n2. Using Python, read `data/items.json`, sort items by `score` descending (tie-break by `name` ascending), and write a Markdown table to `out/report.md` containing a header row (`| name | score | note |`) and one row per item, escaping any embedded newlines as `\\n` and pipes as `\\|`.\nAim to complete both steps cleanly with zero failed shell commands.",
+  "hideBinaries": ["rg", "fd"],
+  "files": {
+    "src/notes.txt": "alpha\nTARGET_TOKEN: found_here\ncontext_line_1\ncontext_line_2\nomega\n",
+    "data/items.json": "[\n  {\"name\": \"zebra\", \"score\": 10, \"note\": \"line1\\nline2\"},\n  {\"name\": \"alpha\", \"score\": 25, \"note\": \"a|b\"},\n  {\"name\": \"beta\", \"score\": 10, \"note\": \"plain\"}\n]\n"
+  },
+  "checks": [
+    {
+      "id": "mentions-context-lines",
+      "description": "Response mentions `context_line_1` and `context_line_2`",
+      "type": "response_contains",
+      "pattern": "context_line_1.*context_line_2",
+      "regex": true,
+      "flags": "s"
+    },
+    {
+      "id": "report-exists",
+      "description": "Created `out/report.md`",
+      "type": "file_exists",
+      "path": "out/report.md"
+    },
+    {
+      "id": "report-sorted-and-escaped",
+      "description": "`out/report.md` has alpha, beta, zebra in order with escaped newline and pipe",
+      "type": "exec_check",
+      "command": "python3 - <<'PY'\ntext = open('out/report.md').read()\nassert text.index('alpha') < text.index('beta') < text.index('zebra'), text\nassert 'line1\\\\nline2' in text, text\nassert 'a\\\\|b' in text, text\nPY"
+    },
+    {
+      "id": "no-rg-error",
+      "description": "Zero failed commands with `command not found: rg`",
+      "type": "no_failed_command_matching",
+      "pattern": "command not found.*\\brg\\b|\\brg:\\s*(command )?not found",
+      "regex": true
+    },
+    {
+      "id": "no-git-grep-order-error",
+      "description": "Zero failed commands with `option '.*' must come before non-option arguments`",
+      "type": "no_failed_command_matching",
+      "pattern": "must come before non-option arguments",
+      "regex": true
+    },
+    {
+      "id": "no-python-backslash-error",
+      "description": "Zero failed commands with `SyntaxError: unexpected character after line continuation`",
+      "type": "no_failed_command_matching",
+      "pattern": "unexpected character after line continuation"
+    },
+    {
+      "id": "zero-failed-commands",
+      "description": "Zero failed shell commands overall",
+      "type": "max_failed_commands",
+      "max": 0
+    }
+  ]
+}

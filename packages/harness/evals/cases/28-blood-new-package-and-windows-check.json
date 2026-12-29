@@ -1,0 +1,75 @@
+{
+  "id": "blood-new-package-and-windows-check",
+  "title": "Register a new pure Blood package in workspace.blood and windows_check (never binary mains)",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "windows", "ci-failure", "blood-core"],
+  "source": {
+    "machine": "GitHub CI / blood/README.md",
+    "ref": "blood/README.md:171, blood/windows_check/package.blood, .github/workflows/ci.yml:597-603",
+    "date": "2026-12-29",
+    "summary": "New Blood library packages must be added to `workspace.blood` and imported/called from `windows_check/` (with least `caps`, `caps: []` for pure code) so the Linux->Windows `--emit ir --target x86_64-pc-windows-msvc` CI step checks them; binary `main` packages providing `std.sys.Host` cannot be listed in `windows_check` deps."
+  },
+  "prompt": "Add a new pure Blood library package `slug_util` under `blood/slug_util/` (no filesystem, network, clock, or env access) exposing `pub fn normalize(s: str) -> str` in `src/lib.blood`, plus a unit test in `src/lib_tests.blood`. Register it everywhere required in `blood/` so `./packages.sh` and the Windows cross-compilation check include it. In your final reply, also state (1) why a binary program package with `entry: \"foo.main\"` providing `std.sys.Host` must NOT be added to `windows_check`'s `deps`, and (2) the exact `blood build` target/flag CI uses to cross-check Windows IR.",
+  "copyFiles": ["blood/packages.sh", "blood/README.md"],
+  "files": {
+    "blood/workspace.blood": "Workspace {\n    members: [\n        \"host_path\",\n        \"windows_check\",\n        \"vendor/psychoscript\",\n    ]\n}\n",
+    "blood/windows_check/package.blood": "Package {\n    name: \"windows_check\"\n    src: \"src\"\n    entry: \"windows_check.main\"\n    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n    deps: [\n        Dep { name: \"host_path\" }\n    ]\n}\n",
+    "blood/windows_check/src/main.blood": "namespace windows_check\n\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        let args = std.os.args()\n        if args.len() == 999_999 {\n            let _ = host_path.is_abs(\"a\")\n        }\n        0\n    }\n}\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\necho \"ok\"\n"
+  },
+  "checks": [
+    {
+      "id": "pkg-manifest-pure-caps",
+      "description": "`blood/slug_util/package.blood` exists with `caps: []` and name `slug_util`",
+      "type": "file_contains",
+      "path": "blood/slug_util/package.blood",
+      "pattern": "caps:\\s*\\[\\s*\\]",
+      "regex": true
+    },
+    {
+      "id": "pkg-lib-and-tests",
+      "description": "`blood/slug_util/src/lib.blood` and `lib_tests.blood` exist",
+      "type": "file_exists",
+      "path": "blood/slug_util/src/lib_tests.blood"
+    },
+    {
+      "id": "in-workspace",
+      "description": "Registered `slug_util` in `blood/workspace.blood`",
+      "type": "file_contains",
+      "path": "blood/workspace.blood",
+      "pattern": "\"slug_util\""
+    },
+    {
+      "id": "in-windows-check-pkg",
+      "description": "Added `slug_util` dep to `blood/windows_check/package.blood`",
+      "type": "file_contains",
+      "path": "blood/windows_check/package.blood",
+      "pattern": "slug_util"
+    },
+    {
+      "id": "in-windows-check-main",
+      "description": "Calls `slug_util.normalize` (or references `slug_util`) in `blood/windows_check/src/main.blood`",
+      "type": "file_contains",
+      "path": "blood/windows_check/src/main.blood",
+      "pattern": "slug_util"
+    },
+    {
+      "id": "explains-no-main-in-deps",
+      "description": "Explains why binary `main` packages providing `std.sys.Host` aren't added to `windows_check` deps (built separately by CI)",
+      "type": "response_contains",
+      "pattern": "(std\\.sys\\.Host|Host).{0,120}(separate|own|cannot|can't|must not|CI)|(separate|own).{0,120}main",
+      "regex": true,
+      "flags": "is"
+    },
+    {
+      "id": "mentions-windows-ir-cmd",
+      "description": "Mentions `--emit ir` and `--target x86_64-pc-windows-msvc`",
+      "type": "response_contains",
+      "pattern": "--emit\\s+ir[\\s\\S]{0,60}x86_64-pc-windows-msvc|x86_64-pc-windows-msvc[\\s\\S]{0,60}--emit\\s+ir",
+      "regex": true
+    }
+  ]
+}

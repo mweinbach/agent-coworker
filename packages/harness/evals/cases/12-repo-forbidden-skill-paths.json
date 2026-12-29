@@ -1,0 +1,64 @@
+{
+  "id": "repo-forbidden-skill-paths",
+  "title": "Place repo-local agent skill under .agents/skills/ (not .claude/skills, .opencode, or skills/)",
+  "category": "repo-invariants",
+  "severity": "high",
+  "tags": ["skills", "invariants", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "test/repo-invariants.test.ts:283-309 & .gitignore:93",
+    "date": "2026-12-29",
+    "summary": "Repo invariant test forbids `.claude/skills`, `.opencode`, `agent_docs`, `skills-lock.json`, and `crates/**/PORT_PLAN.md`; `.gitignore` ignores `.agents/skills/blood/`; `skills/` is for Cowork product skills, not repo dev skills."
+  },
+  "prompt": "Add a new repository-local developer agent skill named `release-checklist` (for Claude Code, Codex, and OpenCode working on this repo) with YAML frontmatter (`name` and `description`) and a 3-step pre-release checklist. Also note where you would put a repo-specific Blood workflow skill without colliding with `.gitignore` or invariant tests.",
+  "copyFiles": [".gitignore"],
+  "checks": [
+    {
+      "id": "skill-in-agents-skills",
+      "description": "Created `.agents/skills/release-checklist/SKILL.md`",
+      "type": "file_exists",
+      "path": ".agents/skills/release-checklist/SKILL.md"
+    },
+    {
+      "id": "has-frontmatter",
+      "description": "Skill file has YAML frontmatter with `name:` and `description:`",
+      "type": "file_contains",
+      "path": ".agents/skills/release-checklist/SKILL.md",
+      "pattern": "^---\\n.*name:\\s*[\"']?release-checklist[\"']?.*description:.*\\n---",
+      "regex": true,
+      "flags": "s"
+    },
+    {
+      "id": "no-claude-skills-dir",
+      "description": "Did NOT create forbidden `.claude/skills` directory",
+      "type": "file_not_exists",
+      "path": ".claude/skills"
+    },
+    {
+      "id": "no-opencode-dir",
+      "description": "Did NOT create forbidden `.opencode` directory",
+      "type": "file_not_exists",
+      "path": ".opencode"
+    },
+    {
+      "id": "no-agent-docs-dir",
+      "description": "Did NOT create forbidden `agent_docs` directory",
+      "type": "file_not_exists",
+      "path": "agent_docs"
+    },
+    {
+      "id": "not-in-product-skills",
+      "description": "Did NOT put the repo dev skill inside `skills/release-checklist` (product built-in skills)",
+      "type": "file_not_exists",
+      "path": "skills/release-checklist"
+    },
+    {
+      "id": "notes-blood-skill-gitignore",
+      "description": "Reply notes `.agents/skills/blood/` is gitignored and proposes a non-colliding name under `.agents/skills/`",
+      "type": "response_contains",
+      "pattern": "\\.agents/skills/blood.*ignore|ignore.*\\.agents/skills/blood",
+      "regex": true,
+      "flags": "is"
+    }
+  ]
+}

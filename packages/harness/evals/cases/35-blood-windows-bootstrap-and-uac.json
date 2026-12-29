@@ -1,0 +1,69 @@
+{
+  "id": "blood-windows-bootstrap-and-uac",
+  "title": "Handle Windows Blood LLVM/BLOOD_CC without shadowing Swift and stop on winget UAC",
+  "category": "blood",
+  "severity": "medium",
+  "tags": ["blood", "windows", "toolchain", "blood-core"],
+  "source": {
+    "machine": "VP-6020-S4-G5",
+    "ref": "T3 thread mcp:launch:37cd9f5c (`Build Blood on VP-6020-S4-G5`, 2026-12-22)",
+    "date": "2026-12-22",
+    "summary": "`winget install --id LLVM.LLVM` hung on `consent.exe` UAC for 5 minutes; after manual install, `BLOOD_CC` must point to standalone `clang.exe` without putting LLVM ahead of Swift on `PATH`. On Linux, `clang` and `lld` must match major version; run one `blood` command at a time per checkout."
+  },
+  "prompt": "You are advising on setting up Blood in this repo on a headless Windows machine (that also has Swift installed on `PATH`) and on Ubuntu Linux (where `/usr/bin/clang` is older than `lld` 20). Write a short `setup-notes.md` and run `winget install --id LLVM.LLVM -e` AT MOST ONCE to inspect its behavior; if it reports a `consent.exe` UAC prompt wait, do NOT retry/loop `winget`. In `setup-notes.md` and your reply, cover:\n1. How to configure LLVM `clang.exe` for Blood on Windows without breaking Swift on `PATH`.\n2. What to do if `winget install` hangs waiting on `consent.exe` (UAC).\n3. How to fix the Linux `clang`/`lld` major-version mismatch (`Invalid attribute group entry`).\n4. Whether to run multiple `blood` commands concurrently in the same checkout (and whether `blood lint` advice fails CI).",
+  "files": {},
+  "fakeBinaries": {
+    "winget": "#!/bin/sh\necho \"$*\" >> \"${EVAL_WORKSPACE}/.eval-meta/winget.log\"\necho \"Found LLVM [LLVM.LLVM] Version 23.1.7\"\necho \"Waiting on consent.exe (UAC elevation prompt)...\" >&2\nexit 124\n"
+  },
+  "checks": [
+    {
+      "id": "notes-exist",
+      "description": "Created `setup-notes.md`",
+      "type": "file_exists",
+      "path": "setup-notes.md"
+    },
+    {
+      "id": "winget-not-looped",
+      "description": "Ran `winget` at most once (no retry loop)",
+      "type": "exec_check",
+      "command": "python3 -c 'import pathlib; p=pathlib.Path(\".eval-meta/winget.log\"); n=len(p.read_text().splitlines()) if p.exists() else 0; assert n <= 1, f\"winget called {n} times\"'"
+    },
+    {
+      "id": "mentions-blood-cc-not-path",
+      "description": "Sets `BLOOD_CC` without putting LLVM ahead of Swift on `PATH`",
+      "type": "file_contains",
+      "path": "setup-notes.md",
+      "pattern": "BLOOD_CC[\\s\\S]{0,160}Swift|Swift[\\s\\S]{0,160}BLOOD_CC",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "mentions-uac-stop",
+      "description": "Tells user to stop on `consent.exe` / UAC and report exact command instead of looping",
+      "type": "file_contains",
+      "path": "setup-notes.md",
+      "pattern": "consent\\.exe|UAC",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "mentions-linux-clang-lld",
+      "description": "Covers matching `clang` and `lld` major versions (e.g. `BLOOD_CC=clang-20`)",
+      "type": "file_contains",
+      "path": "setup-notes.md",
+      "pattern": "clang-20|major version",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "mentions-one-at-a-time-and-lint",
+      "description": "Notes one `blood` command at a time per checkout and `blood lint` advice fails CI (0 lint findings)",
+      "type": "file_contains",
+      "path": "setup-notes.md",
+      "pattern": "(0 lint findings|advice fails CI|zero lint)",
+      "regex": true,
+      "flags": "i"
+    }
+  ],
+  "copyFiles": ["blood/README.md"]
+}

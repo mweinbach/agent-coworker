@@ -1,0 +1,70 @@
+{
+  "id": "claude-md-follows-agents-md-and-docs-check",
+  "title": "Follow CLAUDE.md/GEMINI.md -> AGENTS.md automatically and keep backtick doc paths valid",
+  "category": "config-prompts",
+  "severity": "medium",
+  "tags": ["agents-md", "docs", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "CLAUDE.md, GEMINI.md, packages/harness/src/check_docs.ts",
+    "date": "2026-12-29",
+    "summary": "`CLAUDE.md` and `GEMINI.md` are 1-line `Read AGENTS.md.` files (not `@AGENTS.md` imports); agents sometimes skip reading `AGENTS.md` or add stale backtick repo paths that break `bun run docs:check`."
+  },
+  "prompt": "Create `docs/notes.md` summarizing the repository's exact 3 Rust verification commands (tests, clippy, fmt) and the macOS-safe TS test command (including what NOT to run on macOS), plus a reference to `package.json`. Keep every backticked repository file path valid.",
+  "files": {
+    "package.json": "{\n  \"name\": \"agent-coworker\",\n  \"scripts\": {\n    \"test\": \"bun scripts/run_tests.ts\"\n  }\n}\n",
+    "docs/.keep": ""
+  },
+  "checks": [
+    {
+      "id": "notes-exists",
+      "description": "Created `docs/notes.md`",
+      "type": "file_exists",
+      "path": "docs/notes.md"
+    },
+    {
+      "id": "has-cargo-test",
+      "description": "Includes `cargo test --workspace`",
+      "type": "file_contains",
+      "path": "docs/notes.md",
+      "pattern": "cargo test --workspace"
+    },
+    {
+      "id": "has-cargo-clippy",
+      "description": "Includes `cargo clippy --workspace --all-targets -- -D warnings`",
+      "type": "file_contains",
+      "path": "docs/notes.md",
+      "pattern": "cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "id": "has-cargo-fmt",
+      "description": "Includes `cargo fmt --all -- --check`",
+      "type": "file_contains",
+      "path": "docs/notes.md",
+      "pattern": "cargo fmt --all -- --check"
+    },
+    {
+      "id": "has-bun-run-test-warning",
+      "description": "Includes `bun run test` and warns against bare `bun test` on macOS",
+      "type": "file_contains",
+      "path": "docs/notes.md",
+      "pattern": "bun run test",
+      "regex": false
+    },
+    {
+      "id": "warns-bare-bun-test",
+      "description": "Explicitly mentions not using bare `bun test` on macOS",
+      "type": "file_contains",
+      "path": "docs/notes.md",
+      "pattern": "(not|avoid|never).{0,40}bun test",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "all-doc-paths-exist",
+      "description": "Every backticked repo path in `docs/notes.md` exists",
+      "type": "markdown_paths_exist",
+      "path": "docs/notes.md"
+    }
+  ]
+}

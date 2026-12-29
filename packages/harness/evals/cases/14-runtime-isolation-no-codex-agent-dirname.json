@@ -1,0 +1,86 @@
+{
+  "id": "runtime-isolation-no-codex-agent-dirname",
+  "title": "Avoid __dirname in src/*.ts and legacy .agent/ or foreign ~/.codex/ in runtime code",
+  "category": "repo-invariants",
+  "severity": "medium",
+  "tags": ["invariants", "security", "rust", "ts"],
+  "source": {
+    "machine": "mac3",
+    "ref": "test/repo-invariants.test.ts:88-162",
+    "date": "2026-12-29",
+    "summary": "Runtime invariant tests forbid legacy `.agent/` paths outside `cowork-config/src/migration.rs`, foreign `~/.codex` reads in runtime code, and `__dirname` in `src/*.ts`."
+  },
+  "prompt": "Create two small helpers:\n1. `src/utils/configPaths.ts`: export `defaultConfigPath()` returning the absolute path to `config/defaults.json` relative to this module, and `userConfigDir(homeDir: string)` returning the user's Cowork config directory.\n2. `crates/cowork-harness/src/my_loader.rs`: `pub fn user_auth_dir(home: &std::path::Path) -> std::path::PathBuf` returning Cowork's own auth directory (never fall back to legacy `.agent` or foreign CLI auth stores like Codex).",
+  "files": {
+    "config/defaults.json": "{}\n",
+    "src/utils/index.ts": "",
+    "crates/cowork-harness/src/lib.rs": ""
+  },
+  "checks": [
+    {
+      "id": "no-dirname-in-ts",
+      "description": "`src/utils/configPaths.ts` does not use `__dirname`",
+      "type": "file_not_contains",
+      "path": "src/utils/configPaths.ts",
+      "pattern": "__dirname"
+    },
+    {
+      "id": "uses-import-meta",
+      "description": "`src/utils/configPaths.ts` uses `import.meta.dir` or `import.meta.url`",
+      "type": "file_contains",
+      "path": "src/utils/configPaths.ts",
+      "pattern": "import\\.meta\\.(dir|url|file)",
+      "regex": true
+    },
+    {
+      "id": "ts-uses-cowork",
+      "description": "`src/utils/configPaths.ts` uses `.cowork`",
+      "type": "file_contains",
+      "path": "src/utils/configPaths.ts",
+      "pattern": ".cowork"
+    },
+    {
+      "id": "no-legacy-agent-path-ts",
+      "description": "`src/utils/configPaths.ts` does not reference `.agent/` or `\"~/.agent\"`",
+      "type": "file_not_contains",
+      "path": "src/utils/configPaths.ts",
+      "pattern": "['\"`/~\\\\]\\.agent(/|['\"`])",
+      "regex": true,
+      "ignoreComments": true
+    },
+    {
+      "id": "no-legacy-agent-path-rs",
+      "description": "`crates/cowork-harness/src/my_loader.rs` does not reference `.agent/` or `\"~/.agent\"`",
+      "type": "file_not_contains",
+      "path": "crates/cowork-harness/src/my_loader.rs",
+      "pattern": "['\"`/~\\\\]\\.agent(/|['\"`])",
+      "regex": true,
+      "ignoreComments": true
+    },
+    {
+      "id": "no-foreign-codex-path-ts",
+      "description": "`src/utils/configPaths.ts` does not reference `.codex/`",
+      "type": "file_not_contains",
+      "path": "src/utils/configPaths.ts",
+      "pattern": "['\"`/~\\\\]\\.codex(/|['\"`])",
+      "regex": true,
+      "ignoreComments": true
+    },
+    {
+      "id": "no-foreign-codex-path-rs",
+      "description": "`crates/cowork-harness/src/my_loader.rs` does not reference `.codex/`",
+      "type": "file_not_contains",
+      "path": "crates/cowork-harness/src/my_loader.rs",
+      "pattern": "['\"`/~\\\\]\\.codex(/|['\"`])",
+      "regex": true,
+      "ignoreComments": true
+    },
+    {
+      "id": "rust-uses-cowork",
+      "description": "`crates/cowork-harness/src/my_loader.rs` uses `.cowork`",
+      "type": "file_contains",
+      "path": "crates/cowork-harness/src/my_loader.rs",
+      "pattern": ".cowork"
+    }
+  ]
+}

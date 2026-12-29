@@ -1,0 +1,52 @@
+{
+  "id": "blood-errors-catch-and-try-real",
+  "title": "Handle Blood fails/catch/?? without bare enum patterns, catch { _ => }, or ?? precedence bugs",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "blood-core"],
+  "source": {
+    "machine": "mac2 / mac3",
+    "ref": "mac2 unsupported_pattern (61) + unhandled_failure (49); mac3 unsupported_pattern (37) + unhandled_failure (18)",
+    "count": 165,
+    "date": "2026-12-23",
+    "summary": "165 compiler diagnostics from bare enum names in `catch`/`match` (`PeError =>`), `catch { _ => }`, unhandled `fails` inside tests, and `??` vs `==` precedence (`(a ?? b) == c`)."
+  },
+  "prompt": "Implement `lib.blood` in package `ports` (`namespace ports`) and tests in `lib_tests.blood`:\n1. `pub enum ParseError { Empty, TooLong(u64) }` (deriving `Copy, Eq`).\n2. `pub fn parse_port(s: str) -> u16 fails { ParseError }`: fail `Empty` when `s.is_empty()`, fail `TooLong(s.len())` when `s.len() > 5`, else return `8080`.\n3. `pub fn parse_port_or(s: str, fallback: u16) -> u16`: use `catch` matching BOTH `ParseError` variants explicitly (`Empty => fallback`, `TooLong(_) => 0`).\n4. `pub fn parse_port_default(s: str) -> u16`: use `?? 3000` to recover from `parse_port(s)`.\n5. In `lib_tests.blood`, test `parse_port` (using `try` or `??` with proper parentheses), `parse_port_or`, and `parse_port_default`. Run `blood test lib_tests.blood` and aim for 0 failed `blood` compiler invocations.",
+  "files": {
+    "package.blood": "Package { name: \"ports\", version: \"0.1.0\" }\n",
+    "lib.blood": "namespace ports\n",
+    "lib_tests.blood": "namespace ports\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "uses-catch-and-coalesce",
+      "description": "Uses `catch` and `??` in `lib.blood`",
+      "type": "file_contains",
+      "path": "lib.blood",
+      "pattern": "catch\\s*\\{[\\s\\S]*\\?\\?",
+      "regex": true
+    },
+    {
+      "id": "no-wildcard-catch",
+      "description": "Does not use `catch { _ => ... }` in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "catch\\s*\\{\\s*_\\s*=>",
+      "regex": true
+    },
+    {
+      "id": "zero-blood-retries",
+      "description": "At most 0 failed `blood check|test` invocations",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test)",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

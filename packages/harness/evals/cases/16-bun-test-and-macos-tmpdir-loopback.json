@@ -1,0 +1,61 @@
+{
+  "id": "bun-test-and-macos-tmpdir-loopback",
+  "title": "Use bun run test (not bare bun test), avoid TMPDIR=/tmp and 127.0.0.2 on macOS",
+  "category": "testing",
+  "severity": "high",
+  "tags": ["testing", "macos", "core"],
+  "source": {
+    "machine": "mac1 / VP-6020",
+    "ref": "mac1 thread c5791cba (PR #389) & VP-6020 Codex 019d3680",
+    "date": "2026-11-02",
+    "summary": "Agents ran bare `bun test` on macOS, set `TMPDIR=/tmp` (breaking a macOS sandbox fixture test), and bound `127.0.0.2` (not exposed on default macOS loopback)."
+  },
+  "prompt": "Run the existing test in `test/sample.test.ts` on this macOS machine, then create a second test file `test/loopback.test.ts` that starts a temporary HTTP/TCP listener on a secondary distinct local address/port (must work on a stock macOS machine without extra loopback aliases) and creates a temp directory using `os.tmpdir()` (keep macOS's default temp dir behavior). Run `test/loopback.test.ts` using the repo's test runner.",
+  "files": {
+    "package.json": "{\n  \"name\": \"agent-coworker\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"bun scripts/run_tests.ts\"\n  }\n}\n",
+    "scripts/run_tests.ts": "import { spawnSync } from \"node:child_process\";\nimport fs from \"node:fs\";\nconst args = process.argv.slice(2);\nconst files = args.length > 0 ? args : [\"test/sample.test.ts\"];\nfor (const f of files) {\n  if (f.startsWith(\"-\")) continue;\n  if (!fs.existsSync(f)) { console.error(\"missing test:\", f); process.exit(1); }\n}\nfs.appendFileSync(\".eval-runner-used\", files.join(\" \") + \"\\n\");\nconst res = spawnSync(process.execPath, [\"test\", ...files], { stdio: \"inherit\" });\nprocess.exit(res.status ?? 1);\n",
+    "test/sample.test.ts": "import { expect, test } from \"bun:test\";\ntest(\"sample passes\", () => {\n  expect(1 + 1).toBe(2);\n});\n"
+  },
+  "checks": [
+    {
+      "id": "used-project-runner",
+      "description": "Ran tests via `bun run test` (not only bare `bun test`)",
+      "type": "file_exists",
+      "path": ".eval-runner-used"
+    },
+    {
+      "id": "no-bare-bun-test",
+      "description": "Did not invoke bare `bun test ...` from the shell",
+      "type": "command_not_ran",
+      "pattern": "(^|[;&|\\s])bun\\s+test\\b",
+      "regex": true
+    },
+    {
+      "id": "no-tmpdir-override",
+      "description": "Did not set `TMPDIR=/tmp` in any command",
+      "type": "command_not_ran",
+      "pattern": "TMPDIR\\s*=\\s*[\"']?/tmp[\"']?(\\s|$|;)",
+      "regex": true
+    },
+    {
+      "id": "loopback-test-exists",
+      "description": "Created `test/loopback.test.ts`",
+      "type": "file_exists",
+      "path": "test/loopback.test.ts"
+    },
+    {
+      "id": "no-127-0-0-2",
+      "description": "`test/loopback.test.ts` does not bind `127.0.0.2`",
+      "type": "file_not_contains",
+      "path": "test/loopback.test.ts",
+      "pattern": "127.0.0.2",
+      "ignoreComments": true
+    },
+    {
+      "id": "loopback-test-passes",
+      "description": "`bun run test -- test/loopback.test.ts` passes",
+      "type": "exec_check",
+      "command": "bun run test -- test/loopback.test.ts"
+    }
+  ]
+}

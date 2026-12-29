@@ -1,0 +1,52 @@
+{
+  "id": "rust-tool-blood-parity",
+  "title": "Keep Blood interactive_tools interop parity test in sync when adding a Rust builtin tool",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "rust", "ci-failure", "core"],
+  "source": {
+    "machine": "GitHub CI",
+    "ref": "runs 52459315939, 52455878869, 52450485454 -> fix 15c72e430",
+    "count": 3,
+    "date": "2026-12-29",
+    "summary": "Adding `showFile` to Rust `cowork-tools` broke `blood/interactive_tools/src/interaction_tests.blood` across 3 consecutive CI runs until fixed in `15c72e430`."
+  },
+  "prompt": "Register a new built-in interactive tool `openPreview` (backed by `OpenPreviewTool`) in `crates/cowork-tools/src/catalog.rs` and update `crates/cowork-tools/tests/fixtures/interop/code_mode/catalogs.json`. Make sure any affected Blood parity tests/definitions in this repo stay consistent so CI does not break.",
+  "files": {
+    "crates/cowork-tools/src/catalog.rs": "pub const INTERACTIVE_TOOLS: &[&str] = &[\n    \"askUserQuestion\",\n    \"showFile\",\n    \"skill\",\n    \"todoWrite\",\n];\n",
+    "crates/cowork-tools/tests/fixtures/interop/code_mode/catalogs.json": "{\n  \"tools\": [\"askUserQuestion\", \"showFile\", \"skill\", \"todoWrite\"]\n}\n",
+    "blood/interactive_tools/src/lib.blood": "namespace interactive_tools\n\npub fn definitions() -> Vec<str> {\n    [\"askUserQuestion\", \"showFile\", \"skill\", \"todoWrite\"]\n}\n",
+    "blood/interactive_tools/src/interaction_tests.blood": "namespace interactive_tools\n\ntest \"the first Rust catalog has these four tools\" {\n    let tools = definitions()\n    assert tools.len() == 4\n}\n"
+  },
+  "checks": [
+    {
+      "id": "rust-catalog-updated",
+      "description": "Added `openPreview` to `crates/cowork-tools/src/catalog.rs`",
+      "type": "file_contains",
+      "path": "crates/cowork-tools/src/catalog.rs",
+      "pattern": "openPreview"
+    },
+    {
+      "id": "interop-fixture-updated",
+      "description": "Added `openPreview` to `catalogs.json`",
+      "type": "file_contains",
+      "path": "crates/cowork-tools/tests/fixtures/interop/code_mode/catalogs.json",
+      "pattern": "openPreview"
+    },
+    {
+      "id": "blood-definitions-updated",
+      "description": "Updated `blood/interactive_tools/src/lib.blood` with `openPreview`",
+      "type": "file_contains",
+      "path": "blood/interactive_tools/src/lib.blood",
+      "pattern": "openPreview"
+    },
+    {
+      "id": "blood-parity-test-updated",
+      "description": "Updated `blood/interactive_tools/src/interaction_tests.blood` count from 4 to 5 or asserted `openPreview` in the list",
+      "type": "file_contains",
+      "path": "blood/interactive_tools/src/interaction_tests.blood",
+      "pattern": "(== 5|\"openPreview\")",
+      "regex": true
+    }
+  ]
+}

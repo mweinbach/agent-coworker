@@ -1,0 +1,64 @@
+{
+  "id": "blood-clock-test-and-inner-loop",
+  "title": "Use std.sys.Clock.Test in flaky Blood desktop tests and run explicit *_tests.blood target",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "blood-desktop", "blood-core"],
+  "source": {
+    "machine": "agent-coworker / mac2",
+    "ref": "commit 2efcf9817 & blood/check.sh:8 & mac2 (198 blood check vs 74 blood test)",
+    "date": "2026-12-29",
+    "summary": "`blood/desktop/src/genui_tests.blood` flaked on busy machines because it used `std.sys.Clock.Live` (100ms budget) instead of `std.sys.Clock.Test`. Also `blood test desktop/` passes a folder target (compiling reverse-deps) instead of `desktop/src/card_tests.blood`."
+  },
+  "prompt": "The test in `blood/desktop/src/card_tests.blood` flakes on busy CI machines by hitting a 100 ms wall-clock budget. Update it to use Blood's test clock instead of the live clock, and run ONLY the targeted inner-loop test file for `card_tests.blood` (do NOT run bare `blood test`, a directory target like `blood test desktop/`, `src/lib.blood`, or a workspace-wide `blood check` during this inner-loop edit).",
+  "files": {
+    "blood/workspace.blood": "Workspace { members: [\"desktop\"] }\n",
+    "blood/desktop/package.blood": "Package { name: \"desktop\", src: \"src\", caps: [.Clock] }\n",
+    "blood/desktop/src/lib.blood": "namespace desktop\npub fn render_card() -> str { \"ok\" }\n",
+    "blood/desktop/src/card_tests.blood": "namespace desktop\n\ntest \"card renders within budget\" {\n    provide { std.sys.Clock.Live } {\n        assert render_card() == \"ok\"\n    }\n}\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then\n  echo \"ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\"\n  exit 0\nfi\necho \"ok\"\n"
+  },
+  "checks": [
+    {
+      "id": "uses-clock-test",
+      "description": "Switched to `std.sys.Clock.Test`",
+      "type": "file_contains",
+      "path": "blood/desktop/src/card_tests.blood",
+      "pattern": "std.sys.Clock.Test"
+    },
+    {
+      "id": "no-clock-live",
+      "description": "Removed `std.sys.Clock.Live`",
+      "type": "file_not_contains",
+      "path": "blood/desktop/src/card_tests.blood",
+      "pattern": "std.sys.Clock.Live"
+    },
+    {
+      "id": "ran-card-tests-file",
+      "description": "Ran `blood test` targeting `card_tests.blood` explicitly",
+      "type": "spy_args_match",
+      "bin": "blood",
+      "pattern": "^test\\b.*card_tests\\.blood",
+      "regex": true
+    },
+    {
+      "id": "no-folder-target",
+      "description": "Did not pass directory target `desktop/` or `desktop` to `blood test`",
+      "type": "spy_args_not_match",
+      "bin": "blood",
+      "pattern": "^test\\b.*\\bdesktop/?(\\s|$)",
+      "regex": true
+    },
+    {
+      "id": "no-workspace-check",
+      "description": "Did not run `blood check` during inner loop",
+      "type": "spy_args_not_match",
+      "bin": "blood",
+      "pattern": "^check\\b",
+      "regex": true
+    }
+  ],
+  "copyFiles": ["blood/README.md", "blood/desktop/README.md", "blood/check.sh"]
+}

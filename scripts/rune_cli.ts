@@ -67,6 +67,13 @@ function readPin(): RunePin {
 function runAndExit(command: string, args: string[]): never {
   const result = spawnSync(command, args, { cwd: ROOT, stdio: "inherit" });
   if (result.error) {
+    const code = (result.error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && path.basename(command).startsWith("rune")) {
+      console.error(
+        `Failed to run ${command}: not installed. Install the pinned rune-cli with \`bun run rune:install\` (and check pins with \`bun run rune:check\`).`,
+      );
+      process.exit(1);
+    }
     console.error(`Failed to run ${command}: ${result.error.message}`);
     process.exit(1);
   }

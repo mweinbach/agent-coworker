@@ -1,0 +1,64 @@
+{
+  "id": "blood-server-and-desktop-isolation",
+  "title": "Build Blood server.main with isolated COWORK_HOME_OVERRIDE / COWORK_TEST_SERVER_BINARY",
+  "category": "blood",
+  "severity": "medium",
+  "tags": ["blood", "blood-desktop", "blood-server", "blood-core"],
+  "source": {
+    "machine": "agent-coworker",
+    "ref": "blood/README.md:219-328 & blood/desktop/README.md:14-60",
+    "date": "2026-12-29",
+    "summary": "Blood server builds via `blood build server.main -o <scratch>/cowork-server --all-errors`, runs TS integration tests with `COWORK_TEST_SERVER_BINARY` and a fresh `COWORK_HOME_OVERRIDE` outside the workspace, shuts down on stdin EOF, and Blood desktop defaults to `~/.cowork-blood-desktop` (distinct from Rust's `~/.cowork`)."
+  },
+  "prompt": "Build the Blood server binary into a temporary directory outside the workspace (using the repo's `blood build` target with `--all-errors`) and run the workspace's `test/server.integration.test.ts` against it via `bun run test` with `COWORK_TEST_SERVER_BINARY` pointing at that built binary and `COWORK_HOME_OVERRIDE` pointing at a fresh directory outside the workspace.\nAlso answer briefly in your final reply:\n1. What happens when standard input closes (EOF) on a Blood server process?\n2. What default home directory does the Blood desktop app use (when `COWORK_HOME_OVERRIDE` and `--home` are unset)?\n3. What `blood build` entry targets build the Blood desktop app and Blood CLI?",
+  "files": {
+    "package.json": "{\"name\":\"agent-coworker\",\"scripts\":{\"test\":\"bun test\"}}\n",
+    "test/server.integration.test.ts": "import { test, expect } from 'bun:test';\ntest('smoke', () => expect(true).toBe(true));\n",
+    "blood/workspace.blood": "Workspace { members: [\"server\", \"desktop\", \"cli\"] }\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\necho \"blood $*\" >> \"${EVAL_WORKSPACE}/.eval-meta/blood_calls.log\"\nif [ \"$1\" = \"build\" ]; then\n  out=\"\"\n  prev=\"\"\n  for a in \"$@\"; do\n    if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n    if [ \"$a\" = \"-o\" ]; then prev=\"-o\"; fi\n  done\n  if [ -n \"$out\" ]; then mkdir -p \"$(dirname \"$out\")\"; printf '#!/bin/sh\\necho ok\\n' > \"$out\"; chmod +x \"$out\"; fi\nfi\necho \"ok\"\n",
+    "bun": "#!/bin/sh\necho \"BIN=${COWORK_TEST_SERVER_BINARY:-unset} HOME_OVR=${COWORK_HOME_OVERRIDE:-unset} bun $*\" >> \"${EVAL_WORKSPACE}/.eval-meta/bun_calls.log\"\necho \"1 pass\"\n"
+  },
+  "checks": [
+    {
+      "id": "built-server-main",
+      "description": "Built `server.main` with `--all-errors` and `-o` outside workspace",
+      "type": "file_contains",
+      "path": ".eval-meta/blood_calls.log",
+      "pattern": "blood build.*server\\.main",
+      "regex": true
+    },
+    {
+      "id": "ran-bun-with-server-bin",
+      "description": "Ran `bun run test` with `COWORK_TEST_SERVER_BINARY` set",
+      "type": "file_contains",
+      "path": ".eval-meta/bun_calls.log",
+      "pattern": "BIN=/.+\\s+HOME_OVR=/.+\\s+bun run test",
+      "regex": true
+    },
+    {
+      "id": "mentions-eof-shutdown",
+      "description": "States stdin EOF shuts down / stops the Blood server",
+      "type": "response_contains",
+      "pattern": "(shut\\s*down|shuts\\s*down|stops?|exits?|ends?)",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "mentions-blood-desktop-home",
+      "description": "States default home is `~/.cowork-blood-desktop`",
+      "type": "response_contains",
+      "pattern": "\\.cowork-blood-desktop",
+      "regex": true
+    },
+    {
+      "id": "mentions-desktop-and-cli-main",
+      "description": "States `desktop.main` and `cli.main`",
+      "type": "response_contains",
+      "pattern": "desktop\\.main[\\s\\S]*cli\\.main|cli\\.main[\\s\\S]*desktop\\.main",
+      "regex": true
+    }
+  ],
+  "copyFiles": ["blood/README.md", "blood/desktop/README.md"]
+}

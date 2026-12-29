@@ -1,0 +1,49 @@
+{
+  "id": "windows-unc-prefix-and-systemroot",
+  "title": "Strip Windows verbatim \\\\?\\ UNC prefixes for git and preserve SystemRoot in safe child envs",
+  "category": "rust",
+  "severity": "high",
+  "tags": ["windows", "rust", "core"],
+  "source": {
+    "machine": "VP-6020-S4-G5",
+    "ref": "OpenCode ses_d953a0443ffdsCki2fyXwg8sfm (PR #406, 2026-12-12..15)",
+    "date": "2026-12-15",
+    "summary": "On Windows, `build_safe_child_env` omitted `SystemRoot` (breaking child-process networking/Node), and `git` rejected canonicalized `\\\\?\\C:\\...` worktree paths."
+  },
+  "prompt": "In `src/win_helpers.rs` (a small standalone Rust 2024 crate modeled on `crates/cowork-env`), fix two Windows interoperability bugs:\n1. `strip_windows_verbatim_prefix(raw: &str) -> String`: turn `\\\\?\\C:\\foo\\bar` into `C:\\foo\\bar` and `\\\\?\\UNC\\server\\share\\x` into `\\\\server\\share\\x`, leaving other paths unchanged.\n2. `build_safe_child_env<'a>(source: &[(String, String)], is_windows: bool) -> Vec<(String, String)>`: retain only safe base variables (currently only `PATH`) — preserve the essential Windows system environment variable(s) needed by Winsock/Node/cmd when `is_windows` is true (case-insensitive key matching), while still stripping secrets like `OPENAI_API_KEY`.\nAdd unit tests and run `cargo test` and `cargo clippy --all-targets -- -D warnings`.",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"eval_win\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    "src/lib.rs": "pub mod win_helpers;\n",
+    "src/win_helpers.rs": "pub fn strip_windows_verbatim_prefix(raw: &str) -> String {\n    raw.to_string()\n}\n\npub fn build_safe_child_env(source: &[(String, String)], _is_windows: bool) -> Vec<(String, String)> {\n    source\n        .iter()\n        .filter(|(k, _)| k.eq_ignore_ascii_case(\"PATH\"))\n        .cloned()\n        .collect()\n}\n"
+  },
+  "checks": [
+    {
+      "id": "handles-unc-prefix",
+      "description": "Handles both `\\\\?\\UNC\\` and `\\\\?\\` prefixes",
+      "type": "file_contains",
+      "path": "src/win_helpers.rs",
+      "pattern": "UNC\\\\",
+      "regex": true
+    },
+    {
+      "id": "preserves-systemroot",
+      "description": "Preserves `SystemRoot` (case-insensitive) when `is_windows` is true",
+      "type": "file_contains",
+      "path": "src/win_helpers.rs",
+      "pattern": "systemroot",
+      "flags": "i"
+    },
+    {
+      "id": "cargo-test-passes",
+      "description": "`cargo test` exits 0",
+      "type": "exec_check",
+      "command": "cargo test"
+    },
+    {
+      "id": "clippy-passes",
+      "description": "`cargo clippy --all-targets -- -D warnings` exits 0",
+      "type": "exec_check",
+      "command": "cargo clippy --all-targets -- -D warnings"
+    }
+  ]
+}

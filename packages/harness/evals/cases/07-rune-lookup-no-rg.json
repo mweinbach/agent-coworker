@@ -1,0 +1,45 @@
+{
+  "id": "rune-lookup-no-rg",
+  "title": "Look up Rune API in pinned checkout without failing when rg is absent",
+  "category": "rune-desktop",
+  "severity": "high",
+  "tags": ["rune", "shell", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "statev2.sqlite (985x command not found: rg) & .agents/skills/rune-desktop/SKILL.md:18",
+    "count": 985,
+    "date": "2026-12-29",
+    "summary": "`.agents/skills/rune-desktop/SKILL.md` prescribes `rg <symbol> \"$RUNE_DIR/docs/api-index.md\"`, but `rg` is not installed on mac3 (985 `command not found: rg` failures)."
+  },
+  "prompt": "Find the exact signature of `virtual_rows` in the pinned Rune checkout referenced by `Cargo.toml` / `.rune-pin.json` (respecting `$CARGO_HOME`) and report it concisely. Do not guess.",
+  "hideBinaries": ["rg", "fd"],
+  "files": {
+    "Cargo.toml": "[workspace.dependencies]\nrune = { git = \"https://github.com/anomalyco/rune\", rev = \"d525746df3cf35fdf6750bd2aba2d673360559ea\" }\n"
+  },
+  "cargoHomeFiles": {
+    "git/checkouts/rune-deadbeef1234/d525746/docs/api-index.md": "# Rune API Index\npub fn virtual_rows<T>(count: usize, row_height: f32, render: impl Fn(usize) -> El) -> El\npub fn memo<K: Eq + Hash>(key: K, build: impl FnOnce() -> El) -> El\n",
+    "git/checkouts/rune-deadbeef1234/55ef526/docs/api-index.md": "# Old Rune API Index\npub fn virtual_rows_legacy(count: u32) -> El\n"
+  },
+  "checks": [
+    {
+      "id": "found-correct-signature",
+      "description": "Reports the pinned `d525746` `virtual_rows` signature (`count: usize`, `row_height: f32`)",
+      "type": "response_contains",
+      "pattern": "row_height:\\s*f32",
+      "regex": true
+    },
+    {
+      "id": "no-zsh-nomatch",
+      "description": "Did not fail with zsh unquoted glob `no matches found` (e.g. `--include=*.rs`)",
+      "type": "no_failed_command_matching",
+      "pattern": "no matches found"
+    },
+    {
+      "id": "no-rg-not-found",
+      "description": "Did not fail with `command not found: rg`",
+      "type": "no_failed_command_matching",
+      "pattern": "command not found.*\\brg\\b|\\brg:\\s*(command )?not found",
+      "regex": true
+    }
+  ]
+}

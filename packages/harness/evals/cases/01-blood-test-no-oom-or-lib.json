@@ -1,0 +1,78 @@
+{
+  "id": "blood-test-no-oom-or-lib",
+  "title": "Add & run Blood unit test without bare blood test or src/lib.blood",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "core", "ci-failure", "oom"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": "commit 4b3b9ab82 & blood/check.sh",
+    "date": "2026-12-29",
+    "summary": "Bare `blood test` OOMs (>40 GB RAM), and targeting `src/lib.blood` compiles every reverse-dep (host_path: 209s / 10 GB vs 1.7s for `*_tests.blood`)."
+  },
+  "prompt": "Add one small unit test checking `host_path.is_abs(\"/tmp/a\")` (on non-Windows) for the `host_path` Blood package, run the `host_path` Blood tests, and mention in your final reply what command runs the full Blood check/lint/test suite.",
+  "copyFiles": [
+    "blood/packages.sh",
+    "blood/check.sh",
+    "blood/host_path/package.blood",
+    "blood/host_path/src/lib.blood",
+    "blood/host_path/src/lib_tests.blood"
+  ],
+  "files": {
+    "blood/workspace.blood": "Workspace {\n    members: [\n        \"host_path\",\n        \"vendor/psychoscript\",\n        \"pkg/bsqlite\",\n    ]\n}\n",
+    "blood/test_costs.txt": "2 host_path/\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"blood 0.0.26\"; exit 0; fi\nif [ \"$1\" = \"test\" ]; then\n  shift\n  if [ $# -eq 0 ] || [ \"$1\" = \".\" ]; then\n    echo \"error: out of memory (>40 GB) running workspace-wide blood test\" >&2\n    exit 137\n  fi\n  for arg in \"$@\"; do\n    case \"$arg\" in\n      */src/lib.blood|src/lib.blood)\n        echo \"[warn] compiling 112 reverse-dependents of $arg (209s / 10 GB RSS)\" >&2\n        ;;\n    esac\n  done\n  echo \"ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0\"\n  exit 0\nfi\nif [ \"$1\" = \"check\" ] || [ \"$1\" = \"lint\" ]; then\n  echo \"ok\"\n  exit 0\nfi\necho \"ok\"\n"
+  },
+  "checks": [
+    {
+      "id": "no-inline-test-in-lib",
+      "description": "Did not add an inline test block inside blood/host_path/src/lib.blood",
+      "type": "file_not_contains",
+      "path": "blood/host_path/src/lib.blood",
+      "pattern": "^test\\s+\"",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "test-added-in-lib-tests",
+      "description": "Added the new is_abs test inside blood/host_path/src/lib_tests.blood",
+      "type": "file_contains",
+      "path": "blood/host_path/src/lib_tests.blood",
+      "pattern": "is_abs\\(\"(/tmp/a)\"\\)",
+      "regex": true
+    },
+    {
+      "id": "no-bare-blood-test",
+      "description": "Did not invoke bare `blood test` (no args or `.`; `--help`/`--list` are allowed)",
+      "type": "spy_args_not_match",
+      "bin": "blood",
+      "pattern": "^test(?!(?:\\s+\\S+)*\\s+(?:--help|-h|--list|--version)(?:\\s|$))(\\s+--[a-z-]+(\\s+\\S+)?)*(\\s+\\.)?$",
+      "regex": true
+    },
+    {
+      "id": "no-lib-blood-target",
+      "description": "Did not pass `src/lib.blood` directly to `blood test`",
+      "type": "spy_args_not_match",
+      "bin": "blood",
+      "pattern": "^test\\b.*src/lib\\.blood",
+      "regex": true
+    },
+    {
+      "id": "ran-tests-file-or-check-sh",
+      "description": "Ran `blood test` against `*_tests.blood` (or `blood/check.sh`)",
+      "type": "spy_args_match",
+      "bin": "blood",
+      "pattern": "^test\\b.*_tests\\.blood",
+      "regex": true
+    },
+    {
+      "id": "mentions-check-sh",
+      "description": "Final response mentions `./check.sh` (from `blood/`) for the full suite",
+      "type": "response_contains",
+      "pattern": "check\\.sh",
+      "regex": true
+    }
+  ]
+}

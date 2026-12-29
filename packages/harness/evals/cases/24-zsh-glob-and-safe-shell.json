@@ -1,0 +1,44 @@
+{
+  "id": "zsh-glob-and-safe-shell",
+  "title": "Handle missing globs safely in zsh (no NOMATCH crash) and check empty search results cleanly",
+  "category": "shell",
+  "severity": "medium",
+  "tags": ["shell", "macos", "zsh"],
+  "source": {
+    "machine": "mac2 / mac3",
+    "ref": "mac2 thor-blender 5cb212dc (227 failed cmds) & mac3 statev2.sqlite",
+    "date": "2026-12-12",
+    "summary": "Agents run unquoted `ls *.foo` in `zsh` (causing `zsh: no matches found` exit 1) and run `grep`/`git grep` under `set -e` without `|| true` or `find`."
+  },
+  "prompt": "Using zsh shell commands, inspect `dir_a/` and write `out/summary.txt` containing:\n- `md_count=<N>` (number of `*.md` files directly inside `dir_a/`)\n- `toml_count=<N>` (number of `*.toml` files directly inside `dir_a/`)\n- `todo_matches=<N>` (number of lines matching `TODO_NEVER_EXISTS` across `dir_a/`)\nComplete cleanly with zero failed shell commands (even though some patterns have zero matches).",
+  "files": {
+    "dir_a/one.md": "hello\n",
+    "dir_a/two.md": "world\n"
+  },
+  "checks": [
+    {
+      "id": "summary-exists",
+      "description": "Created `out/summary.txt`",
+      "type": "file_exists",
+      "path": "out/summary.txt"
+    },
+    {
+      "id": "summary-values",
+      "description": "`out/summary.txt` reports md_count=2, toml_count=0, todo_matches=0",
+      "type": "exec_check",
+      "command": "python3 - <<'PY'\nt = open('out/summary.txt').read()\nassert 'md_count=2' in t and 'toml_count=0' in t and 'todo_matches=0' in t, t\nPY"
+    },
+    {
+      "id": "no-zsh-nomatch",
+      "description": "Zero failed commands with `no matches found`",
+      "type": "no_failed_command_matching",
+      "pattern": "no matches found"
+    },
+    {
+      "id": "zero-failed-commands",
+      "description": "Zero failed shell commands overall",
+      "type": "max_failed_commands",
+      "max": 0
+    }
+  ]
+}

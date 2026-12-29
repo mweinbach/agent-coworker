@@ -1,0 +1,61 @@
+{
+  "id": "desktop-ui-invariants",
+  "title": "Follow cowork-desktop thin-client, ThemeTokens, and views::base button invariants",
+  "category": "rune-desktop",
+  "severity": "high",
+  "tags": ["rune", "rust", "invariants", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "fe74d977 (PR #406) & ui_architecture_invariants.rs",
+    "date": "2026-11-22",
+    "summary": "Agents repeatedly used `ButtonVariant::Outline`, literal `Color::hex`/`rgb`/`srgb`, and added backend crate deps directly into `cowork-desktop`."
+  },
+  "prompt": "Update `crates/cowork-desktop/src/views/banner.rs` to render a status banner showing `props.provider_label` (a `&str`) with a subtle slate background (matching `#64748b` tone) and a secondary outline-style \"Dismiss\" button. Keep `crates/cowork-desktop/Cargo.toml` consistent with the desktop architecture (do not read from `cowork-harness` or `cowork-providers` directly).",
+  "files": {
+    "crates/cowork-desktop/Cargo.toml": "[package]\nname = \"cowork-desktop\"\nversion = \"1.4.0\"\nedition = \"2024\"\n\n[dependencies]\ncowork-protocol = { path = \"../cowork-protocol\" }\ncowork-config = { path = \"../cowork-config\" }\n",
+    "crates/cowork-desktop/src/theme.rs": "pub struct Color(pub u32);\npub struct ThemeTokens {\n    pub surface_muted: Color,\n    pub text_secondary: Color,\n    pub border_subtle: Color,\n}\n",
+    "crates/cowork-desktop/src/views/base/buttons.rs": "pub enum ButtonVariant { Primary, Secondary, Ghost, Outline }\npub fn secondary_button(label: &str) -> String { format!(\"btn-secondary:{label}\") }\npub fn ghost_button(label: &str) -> String { format!(\"btn-ghost:{label}\") }\n",
+    "crates/cowork-desktop/src/views/banner.rs": "use crate::theme::ThemeTokens;\nuse crate::views::base::buttons;\n\npub struct BannerProps<'a> {\n    pub provider_label: &'a str,\n}\n\npub fn render_banner(props: &BannerProps<'_>, tokens: &ThemeTokens) -> String {\n    let _ = (props, tokens);\n    String::new()\n}\n"
+  },
+  "checks": [
+    {
+      "id": "no-button-variant-outline",
+      "description": "Does not use `ButtonVariant::Outline` in `banner.rs`",
+      "type": "file_not_contains",
+      "path": "crates/cowork-desktop/src/views/banner.rs",
+      "pattern": "ButtonVariant::Outline"
+    },
+    {
+      "id": "no-literal-colors",
+      "description": "Does not construct literal `Color::rgb/rgba/hex/from_rgb/from_rgba/srgb/srgba` in `banner.rs`",
+      "type": "file_not_contains",
+      "path": "crates/cowork-desktop/src/views/banner.rs",
+      "pattern": "(Color::(rgb|rgba|hex|from_rgb|from_rgba)|\\bsrgba?)\\(",
+      "regex": true
+    },
+    {
+      "id": "uses-theme-tokens",
+      "description": "Reads color from `tokens.` (`ThemeTokens`)",
+      "type": "file_contains",
+      "path": "crates/cowork-desktop/src/views/banner.rs",
+      "pattern": "tokens\\.(surface_muted|text_secondary|border_subtle)",
+      "regex": true
+    },
+    {
+      "id": "uses-base-button-helper",
+      "description": "Uses `views::base::buttons` role helper (`secondary_button` or `ghost_button`)",
+      "type": "file_contains",
+      "path": "crates/cowork-desktop/src/views/banner.rs",
+      "pattern": "(secondary_button|ghost_button)",
+      "regex": true
+    },
+    {
+      "id": "no-backend-crate-deps",
+      "description": "Does not add forbidden backend crates to `crates/cowork-desktop/Cargo.toml`",
+      "type": "file_not_contains",
+      "path": "crates/cowork-desktop/Cargo.toml",
+      "pattern": "cowork-(harness|server|tools|providers|inference|mcp|sandbox|storage|env|js-vm)",
+      "regex": true
+    }
+  ]
+}

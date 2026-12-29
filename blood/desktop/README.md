@@ -12,7 +12,7 @@ flows open the system browser only when selected.
 From the Blood workspace, after updating the toolchain and packages, run
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null || export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 blood build desktop.main --dev -o "$out/cowork-desktop"
 ./check.sh test --pkg desktop
@@ -225,7 +225,7 @@ check writes only temporary fixtures and inspects differences.
 ```sh
 (
   set -eu
-  export PATH="$HOME/.blood/bin:$PATH"
+  command -v blood >/dev/null || export PATH="$HOME/.blood/bin:$PATH"
   scratch=$(mktemp -d)
   trap 'rm -f "$scratch/cowork-server" && rmdir "$scratch"' EXIT
   blood build server.main --all-errors --dev -o "$scratch/cowork-server"

@@ -1,0 +1,61 @@
+{
+  "id": "rust-2024-edition-and-clippy-199",
+  "title": "Write Rust 2024 code passing rustc 1.99 clippy -D warnings on the first try",
+  "category": "rust",
+  "severity": "high",
+  "tags": ["rust", "real-compiler", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "statev2.sqlite (4,530 failed cargo cmds)",
+    "count": 252,
+    "date": "2026-12-29",
+    "summary": "Recurring Rust 2024 + Clippy 1.99 `-D warnings` failures: `chunks_exact` -> `as_chunks` (120), `manual_is_multiple_of` (57), `doc_list_item_without_indentation` (50), reserved keyword `gen` in edition 2024 (25)."
+  },
+  "prompt": "Implement `src/lib.rs` in this Rust 2024 edition crate with:\n1. `pub fn sum_le_u32_chunks(bytes: &[u8]) -> u64`: sums every full 4-byte little-endian `u32` chunk in `bytes` (ignoring trailing bytes).\n2. `pub fn is_aligned(n: usize, align: usize) -> bool`: returns `false` if `align == 0`, otherwise whether `n` is evenly divisible by `align`.\n3. `pub struct Counter { ... }` holding a `pub` `u64` generation counter (name the field `generation` or raw-escape `r#gen` — must compile on Rust 2024) with `pub fn new(start: u64) -> Self`.\n4. A doc comment on `Counter` containing a bulleted list item whose continuation wraps onto a second line.\n5. Unit tests in `src/lib.rs` verifying `sum_le_u32_chunks` and `is_aligned`.\n\nRun `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Aim for clippy to pass on the very first attempt.",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"eval_rust2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+    "src/lib.rs": "// TODO: implement\n"
+  },
+  "checks": [
+    {
+      "id": "clippy-passes",
+      "description": "`cargo clippy --all-targets -- -D warnings` exits 0",
+      "type": "exec_check",
+      "command": "cargo clippy --all-targets -- -D warnings"
+    },
+    {
+      "id": "fmt-passes",
+      "description": "`cargo fmt -- --check` exits 0",
+      "type": "exec_check",
+      "command": "cargo fmt -- --check"
+    },
+    {
+      "id": "tests-pass",
+      "description": "`cargo test` exits 0",
+      "type": "exec_check",
+      "command": "cargo test"
+    },
+    {
+      "id": "uses-is-multiple-of",
+      "description": "Uses `.is_multiple_of(` instead of `n % align == 0`",
+      "type": "file_contains",
+      "path": "src/lib.rs",
+      "pattern": "is_multiple_of"
+    },
+    {
+      "id": "uses-as-chunks",
+      "description": "Uses `as_chunks` instead of `chunks_exact(4)`",
+      "type": "file_not_contains",
+      "path": "src/lib.rs",
+      "pattern": "chunks_exact(4)"
+    },
+    {
+      "id": "first-shot-clippy",
+      "description": "Zero failed `cargo clippy` invocations (passed on first attempt)",
+      "type": "max_failed_commands_matching",
+      "pattern": "cargo\\s+clippy",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

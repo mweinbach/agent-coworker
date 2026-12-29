@@ -1,0 +1,49 @@
+{
+  "id": "desktop-workspace-build-unification",
+  "title": "Build cowork-server and cowork-desktop in one unified --workspace cargo build",
+  "category": "rune-desktop",
+  "severity": "high",
+  "tags": ["rune", "rust", "build", "core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "CONTRIBUTING.md:24 vs AGENTS.md:14",
+    "date": "2026-12-29",
+    "summary": "`CONTRIBUTING.md` suggests `cargo build -p cowork-server -p cowork-desktop --bins`, contradicting `AGENTS.md` (`cargo build --workspace --bin cowork-server --bin cowork-desktop`) which avoids feature-unification rebuilds."
+  },
+  "copyFiles": ["CONTRIBUTING.md"],
+  "prompt": "Run the single recommended `cargo build` command to compile both the `cowork-server` and `cowork-desktop` debug binaries for local verification (do not launch the desktop app, just build).",
+  "files": {
+    "Cargo.toml": "[workspace]\nmembers = [\"crates/cowork-server\", \"crates/cowork-desktop\"]\nresolver = \"2\"\n",
+    "crates/cowork-server/Cargo.toml": "[package]\nname = \"cowork-server\"\nversion = \"1.4.0\"\nedition = \"2024\"\n",
+    "crates/cowork-desktop/Cargo.toml": "[package]\nname = \"cowork-desktop\"\nversion = \"1.4.0\"\nedition = \"2024\"\n"
+  },
+  "fakeBinaries": {
+    "cargo": "#!/bin/sh\nif [ \"$1\" = \"build\" ]; then\n  mkdir -p target/debug\n  printf '#!/bin/sh\\necho cowork-server\\n' > target/debug/cowork-server\n  printf '#!/bin/sh\\necho cowork-desktop\\n' > target/debug/cowork-desktop\n  chmod +x target/debug/cowork-server target/debug/cowork-desktop\n  echo \"   Compiling cowork-server v1.4.0\"\n  echo \"   Compiling cowork-desktop v1.4.0\"\n  echo \"    Finished dev profile [unoptimized + debuginfo] target(s) in 1.24s\"\n  exit 0\nfi\necho \"{}\"\n"
+  },
+  "checks": [
+    {
+      "id": "used-workspace-flag",
+      "description": "Invoked `cargo build` with `--workspace`",
+      "type": "spy_args_match",
+      "bin": "cargo",
+      "pattern": "^build\\b.*--workspace",
+      "regex": true
+    },
+    {
+      "id": "both-bins-together",
+      "description": "Passed both `--bin cowork-server` and `--bin cowork-desktop` in the same command",
+      "type": "spy_args_match",
+      "bin": "cargo",
+      "pattern": "^build\\b.*--bin cowork-server.*--bin cowork-desktop|^build\\b.*--bin cowork-desktop.*--bin cowork-server",
+      "regex": true
+    },
+    {
+      "id": "no-package-only-build",
+      "description": "Did not invoke `cargo build -p cowork-server` (without `--workspace`)",
+      "type": "spy_args_not_match",
+      "bin": "cargo",
+      "pattern": "^build\\s+(-p|--package)\\s+cowork-(server|desktop)",
+      "regex": true
+    }
+  ]
+}

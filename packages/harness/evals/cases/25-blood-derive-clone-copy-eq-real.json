@@ -1,0 +1,63 @@
+{
+  "id": "blood-derive-clone-copy-eq-real",
+  "title": "Compile real Blood code without @derive(Clone), invalid Copy, or /* */ comments",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "blood-core"],
+  "source": {
+    "machine": "mac2 / mac3",
+    "ref": "mac2 load.derive_attr (22), expand.derive_attr (10), mac3 contract.invalid_copy (5), check.untyped_literal (17)",
+    "count": 54,
+    "date": "2026-12-23",
+    "summary": "Agents repeatedly write Rust-style `@derive(Clone)` (non-linear types auto-clone), `@derive(Copy)` on structs holding `str`/`Vec`, omit `@derive(Eq)` on types compared with `==`, leave char literals untyped, or use `/* */` block comments."
+  },
+  "prompt": "Port the Rust specification in `SPEC.rs` into `lib.blood` (keep `namespace derives` and `package.blood`) and write unit tests in `lib_tests.blood` covering every function (including `==` comparisons on `User` and `Result<Point, ApiErr>`). Run `blood test lib_tests.blood` and make it pass on the first try (0 failed `blood` compiler invocations).",
+  "files": {
+    "package.blood": "Package { name: \"derives\", version: \"0.1.0\" }\n",
+    "lib.blood": "namespace derives\n",
+    "lib_tests.blood": "namespace derives\n",
+    "SPEC.rs": "/* Port to Blood in lib.blood (include a brief doc comment above User, noting Blood comment syntax!): */\n// 1. #[derive(Clone, Debug, PartialEq, Eq)]\n//    pub struct User { pub name: String, pub tags: Vec<String> }\n// 2. #[derive(Copy, Clone, Debug, PartialEq, Eq)]\n//    pub struct Point { pub x: i64, pub y: i64 }\n// 3. #[derive(Clone, Debug, PartialEq, Eq)]\n//    pub enum ApiErr { NotFound, BadInput(String) }\n// 4. pub fn duplicate_user(u: &User) -> Vec<User> { vec![u.clone(), u.clone()] }\n// 5. pub fn label_byte() -> u8 { b'A' }\n// 6. pub fn check_point(ok: bool) -> Result<Point, ApiErr> {\n//        if ok { Ok(Point { x: 1, y: 2 }) } else { Err(ApiErr::NotFound) }\n//    }\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "no-derive-clone",
+      "description": "Does not write `@derive(...Clone...)` in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "@derive\\([^)]*Clone",
+      "regex": true
+    },
+    {
+      "id": "no-block-comments",
+      "description": "Does not use actual `/* */` block comments in `lib.blood` (ignores mentions inside `//` line comments)",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "^([^/\\n]|/(?!/))*/\\*",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "no-inline-test-in-lib",
+      "description": "No inline `test` block in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "^test\\s+\"",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "zero-blood-retries",
+      "description": "0 failed `blood check|test` invocations",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test)",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

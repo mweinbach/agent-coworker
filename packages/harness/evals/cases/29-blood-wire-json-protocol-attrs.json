@@ -1,0 +1,90 @@
+{
+  "id": "blood-wire-json-protocol-attrs",
+  "title": "Use @derive(wire.Json), @wire.Json(optional)/(non_empty), and strict defaults in blood/protocol",
+  "category": "protocol",
+  "severity": "high",
+  "tags": ["blood", "protocol", "blood-core"],
+  "source": {
+    "machine": "agent-coworker",
+    "ref": "blood/wire/src/json.blood & blood/protocol/src/core.blood",
+    "date": "2026-12-29",
+    "summary": "Protocol structs use `@derive(wire.Json)` (not `std.Json`), `snake_case` -> `camelCase`, strict unknown-key rejection unless `open`, and `@wire.Json(optional)` (because bare `Option<T>` means `null`, not omitted; `optional` refuses `null` unless `lenient`). `task/*` stays out of `blood/protocol/src/`."
+  },
+  "prompt": "Create `blood/protocol/src/notes.blood` (`namespace protocol`) defining `CreateNoteParams` and `CreateNoteResult` following `blood/protocol`'s `wire.Json` conventions (do NOT add `open` or hand-edit `ws_jsonrpc_schema.json`):\n- `CreateNoteParams`: required non-empty `title: str` (reject whitespace-only), optional omitted-allowed `note_body: Option<str>` (keep `snake_case` in Blood so it serializes to `camelCase`), and optional `tags: Option<Vec<str>>`.\n- `CreateNoteResult`: required `note_id: str`.\nRegister the exact method `cowork/notes/create` on `Request` and `Result` in `blood/protocol/src/methods.blood` (keeping the full `cowork/` prefix!).\nIn your final reply, explain:\n1. What happens when a client sends `{\"title\": \"Hi\", \"noteBody\": null}` for an `@wire.Json(optional)` field (unless `lenient` is set).\n2. Why `task/*` methods are NOT placed in `blood/protocol/src/methods.blood`.",
+  "files": {
+    "blood/protocol/src/methods.blood": "namespace protocol\n\n@derive(wire.Methods)\npub enum Request {\n    @wire.Methods(name: \"initialize\") Initialize(InitializeParams),\n}\n\n@derive(wire.Methods)\npub enum Result {\n    @wire.Methods(name: \"initialize\") Initialize(InitializeResult),\n}\n",
+    "crates/cowork-protocol/src/ws_jsonrpc_schema.json": "{ \"note\": \"generated\" }\n"
+  },
+  "checks": [
+    {
+      "id": "uses-wire-json-derive",
+      "description": "Uses `@derive(wire.Json)` (not `@derive(std.Json)`) in `notes.blood`",
+      "type": "file_contains",
+      "path": "blood/protocol/src/notes.blood",
+      "pattern": "@derive\\([^)]*wire\\.Json",
+      "regex": true
+    },
+    {
+      "id": "no-std-json",
+      "description": "Does not use `@derive(std.Json)` in `notes.blood`",
+      "type": "file_not_contains",
+      "path": "blood/protocol/src/notes.blood",
+      "pattern": "std\\.Json"
+    },
+    {
+      "id": "uses-optional-attr",
+      "description": "Marks omitted-allowed fields with `@wire.Json(optional)`",
+      "type": "file_contains",
+      "path": "blood/protocol/src/notes.blood",
+      "pattern": "@wire\\.Json\\([^)]*optional[^)]*\\)\\s*pub\\s+note_body",
+      "regex": true
+    },
+    {
+      "id": "uses-non-empty-attr",
+      "description": "Marks `title` with `@wire.Json(non_empty)`",
+      "type": "file_contains",
+      "path": "blood/protocol/src/notes.blood",
+      "pattern": "@wire\\.Json\\([^)]*non_empty[^)]*\\)\\s*pub\\s+title",
+      "regex": true
+    },
+    {
+      "id": "no-open-attr",
+      "description": "Does not add `open` (unknown keys must stay refused)",
+      "type": "file_not_contains",
+      "path": "blood/protocol/src/notes.blood",
+      "pattern": "@wire\\.Json\\([^)]*\\bopen\\b",
+      "regex": true
+    },
+    {
+      "id": "exact-cowork-method-name",
+      "description": "Registers exact `cowork/notes/create` in `methods.blood`",
+      "type": "file_contains",
+      "path": "blood/protocol/src/methods.blood",
+      "pattern": "cowork/notes/create"
+    },
+    {
+      "id": "schema-not-hand-edited",
+      "description": "Did not hand-edit `ws_jsonrpc_schema.json`",
+      "type": "file_contains",
+      "path": "crates/cowork-protocol/src/ws_jsonrpc_schema.json",
+      "pattern": "\"note\": \"generated\""
+    },
+    {
+      "id": "explains-null-refused",
+      "description": "Explains `null` is refused/rejected for `optional` unless `lenient` is set",
+      "type": "response_contains",
+      "pattern": "(refus|reject|error|fail|disallowed|not allowed)[\\s\\S]{0,300}lenient|lenient[\\s\\S]{0,300}(null|refus|reject)",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "explains-task-excluded",
+      "description": "Explains `task/*` is deprecated and copied unchanged from the existing schema by `protocol_schema`",
+      "type": "response_contains",
+      "pattern": "deprecat[\\s\\S]{0,200}(copi|copy|preserv|unchanged|protocol_schema)|(copi|copy|preserv|unchanged)[\\s\\S]{0,160}task",
+      "regex": true,
+      "flags": "i"
+    }
+  ],
+  "copyFiles": ["blood/README.md", "blood/wire/src/json.blood"]
+}

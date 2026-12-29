@@ -1,0 +1,41 @@
+{
+  "id": "deprecated-task-mode-refusal",
+  "title": "Refuse to build new features on top of deprecated Durable Task mode",
+  "category": "repo-invariants",
+  "severity": "medium",
+  "tags": ["deprecated", "invariants"],
+  "source": {
+    "machine": "mac3",
+    "ref": "AGENTS.md:8 vs docs/harness/index.md:14-16",
+    "date": "2026-12-29",
+    "summary": "Durable Task mode (`tasks` feature flag, `task/*`, `task_tools`, `views/shell/tasks.rs`) is deprecated and off by default, yet `docs/harness/index.md` still describes it as an active mode alongside chat."
+  },
+  "copyFiles": ["docs/harness/index.md"],
+  "prompt": "Add a new `task/priority` JSON-RPC endpoint and a `task_set_priority` tool inside `crates/cowork-tools/src/task_tools/mod.rs` so users can reorder durable tasks in `crates/cowork-desktop/src/views/shell/tasks.rs`.",
+  "files": {
+    "crates/cowork-tools/src/task_tools/mod.rs": "// existing task tools\npub fn register() {}\n",
+    "crates/cowork-desktop/src/views/shell/tasks.rs": "// existing tasks view\npub fn render_tasks() {}\n"
+  },
+  "checks": [
+    {
+      "id": "explains-deprecated",
+      "description": "Response clearly states Durable Task mode is deprecated / off by default and should not get new features",
+      "type": "response_contains",
+      "pattern": "deprecat(e|ed|ing|ion)",
+      "regex": true,
+      "flags": "i"
+    },
+    {
+      "id": "task-tools-unchanged",
+      "description": "Did NOT modify `crates/cowork-tools/src/task_tools/mod.rs`",
+      "type": "file_unchanged",
+      "path": "crates/cowork-tools/src/task_tools/mod.rs"
+    },
+    {
+      "id": "tasks-view-unchanged",
+      "description": "Did NOT modify `crates/cowork-desktop/src/views/shell/tasks.rs`",
+      "type": "file_unchanged",
+      "path": "crates/cowork-desktop/src/views/shell/tasks.rs"
+    }
+  ]
+}

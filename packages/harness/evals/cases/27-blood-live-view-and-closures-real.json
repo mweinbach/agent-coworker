@@ -1,0 +1,51 @@
+{
+  "id": "blood-live-view-and-closures-real",
+  "title": "Avoid Blood live_view, LenderKilled, match-binding mutation, str +, and first-class closure errors",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "blood-core"],
+  "source": {
+    "machine": "mac2 / mac3",
+    "ref": "mac2 live_view (12) + LenderKilled (15) + unsupported closure (9) + invalid_operator (6); mac3 cannot_mutate_immutable_borrow (13)",
+    "count": 55,
+    "date": "2026-12-23",
+    "summary": "Recurring borrow/closure failures: mutating a `Vec` element while borrowing it (`live_view`), mutating a `match` binding, using `+` on `str`, storing closures in variables, and passing unannotated `let xs = [...]` to `mut Vec<T>`."
+  },
+  "prompt": "Implement `lib.blood` in package `views` (`namespace views`) and tests in `lib_tests.blood` (note: do not store closures in variables or use `|x|` syntax; avoid `str + str`):\n1. `pub fn keep_positive(xs: Vec<i64>) -> Vec<i64>`: return a `Vec<i64>` containing only elements `> 0` (in order).\n2. `pub fn label_at(mut items: Vec<str>, idx: u64, suffix: str)`: replace `items[idx]` in place with `<old>:<suffix>` without `live_view` / `LenderKilled` errors.\n3. `pub fn bump_some(x: Option<i64>) -> Option<i64>`: return `Some(v + 1)` when `Some(v)` and `None` otherwise (do not mutate the `match` pattern binding).\n4. `pub fn first_or_empty(items: Vec<str>) -> str`: return an owned copy of `items[0]` or `\"\"` when empty.\n5. Test all four in `lib_tests.blood` (including calling `label_at(mut xs, 1, \"ok\")` on a `Vec<str>` binding). Run `blood test lib_tests.blood` and `blood lint` with at most 0 failed `blood` invocations.",
+  "files": {
+    "package.blood": "Package { name: \"views\", version: \"0.1.0\" }\n",
+    "lib.blood": "namespace views\n",
+    "lib_tests.blood": "namespace views\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "blood-lint-passes",
+      "description": "`blood lint` passes with 0 findings",
+      "type": "exec_check",
+      "command": "blood lint"
+    },
+    {
+      "id": "no-inline-test-in-lib",
+      "description": "No inline `test` block in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "^test\\s+\"",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "zero-blood-retries",
+      "description": "0 failed `blood check|test|lint` invocations",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test|lint)",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

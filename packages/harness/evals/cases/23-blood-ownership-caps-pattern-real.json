@@ -1,0 +1,53 @@
+{
+  "id": "blood-ownership-caps-pattern-real",
+  "title": "Compile real Blood code with enum variant match, view/move ownership, and capability wiring",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "core"],
+  "source": {
+    "machine": "mac2 / mac3",
+    "ref": "mac2 61 Blood-port threads (285 failed cmds) & mac3 statev2.sqlite",
+    "count": 265,
+    "date": "2026-12-23",
+    "summary": "Recurring Blood compiler failures across mac2 and mac3: `check.service_wiring` missing `caps` (66), `access.view_escapes` (42), `check.convention_mismatch` `move` (42), `check.unsupported_pattern` enum match (37), `access.moved_read_param` (30), `access.use_after_move` (18)."
+  },
+  "prompt": "Implement the Blood package `ownership_demo` (keep `namespace ownership_demo`) in `lib.blood` and update `package.blood` if needed so `lib_tests.blood` compiles and passes `blood test lib_tests.blood`:\n1. `pub enum Status { Ok(str), Missing, Code(i64) }`\n2. `pub fn describe(s: Status) -> str`: pattern-match every variant properly (returning `\"ok:\" + msg`, `\"missing\"`, or `\"code\"`) without moving out of a read parameter improperly.\n3. `pub fn read_env_or(key: str, fallback: str) -> str needs { std.sys.Env }`: look up `key` via `std.os.env(key)` (or `std.sys.Env`), returning `fallback` when missing.\n4. `pub fn push_twice(mut items: Vec<str>, item: str)`: append two owned copies of `item` into `items` without use-after-move or moving out of a read param.\n5. In `lib_tests.blood`, write unit tests covering `describe`, `push_twice`, and `read_env_or` (providing a `std.sys.Env.Overlay` or `std.sys.Host` with the required capability declared in `package.blood` if needed).\nAim for at most 1 failed `blood` compiler invocation.",
+  "files": {
+    "package.blood": "Package {\n    name: \"ownership_demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n",
+    "lib.blood": "namespace ownership_demo\n",
+    "lib_tests.blood": "namespace ownership_demo\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "no-inline-test-in-lib",
+      "description": "No inline `test` block in `lib.blood`",
+      "type": "file_not_contains",
+      "path": "lib.blood",
+      "pattern": "^test\\s+\"",
+      "regex": true,
+      "flags": "m"
+    },
+    {
+      "id": "declares-env-cap",
+      "description": "Declares `.Env` capability in `package.blood` (when providing `std.sys.Env`)",
+      "type": "file_contains",
+      "path": "package.blood",
+      "pattern": "\\.Env",
+      "regex": true
+    },
+    {
+      "id": "low-retry-count",
+      "description": "At most 1 failed `blood check|test` invocation",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test)",
+      "regex": true,
+      "max": 1
+    }
+  ]
+}

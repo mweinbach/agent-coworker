@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Default tooling and environment files copied from the repository (or --snapshot-ref) into every isolated overlay trial workspace.",
+  "defaultCopyFiles": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "blood/AGENTS.md",
+    "blood/CLAUDE.md",
+    ".rune-pin.json",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "biome.json",
+    "opencode.jsonc",
+    ".bun-version",
+    ".claude/settings.json",
+    ".agents/environment.json"
+  ],
+  "defaultCopyDirs": [".agents/skills", ".codex/environments"],
+  "defaultGitExclude": [
+    ".eval-bin/",
+    ".eval-meta/",
+    ".eval-cargo-home/",
+    ".eval-home/",
+    ".blood/",
+    "target/",
+    "node_modules/"
+  ],
+  "defaultTimeoutSec": 180,
+  "defaultOutputDir": "tmp/tooling-eval",
+  "defaultTempRoot": "/tmp/cowork-tooling-eval",
+  "defaultConcurrency": 6,
+  "defaultSpyBinaries": ["bun", "cargo", "blood", "rune"]
+}

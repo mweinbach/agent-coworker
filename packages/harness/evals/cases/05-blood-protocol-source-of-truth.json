@@ -1,0 +1,74 @@
+{
+  "id": "blood-protocol-source-of-truth",
+  "title": "Edit blood/protocol as source of truth and keep protocol versions & strict Zod in sync",
+  "category": "protocol",
+  "severity": "high",
+  "tags": ["blood", "protocol", "core"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": "blood/README.md#change-the-protocol & CONTRIBUTING.md",
+    "date": "2026-12-29",
+    "summary": "`AGENTS.md` only points to `crates/cowork-protocol/`, causing agents to hand-edit `ws_jsonrpc_schema.json` instead of editing `blood/protocol/src/`, regenerating via `protocol_schema.main`, and bumping `WEBSOCKET_PROTOCOL_VERSION` in both Blood and Rust."
+  },
+  "prompt": "Add a new JSON-RPC request method `cowork/workspace/ping` (params: `{ message: string }`, result: `{ ok: boolean }`) to the protocol definitions in this workspace. Update every relevant source-of-truth file, bump the protocol version everywhere required, and add the matching TS client control schemas (do not invent unrelated methods). Summarize any schema regeneration command needed.",
+  "files": {
+    "blood/protocol/src/versions.blood": "namespace protocol\n\npub const WEBSOCKET_PROTOCOL_VERSION: str = \"7.54\"\npub const JSONRPC_PROTOCOL_VERSION: str = \"0.1\"\n",
+    "blood/protocol/src/methods.blood": "namespace protocol\n\n@derive(wire.Methods)\npub enum Request {\n    @wire.Methods(name: \"initialize\") Initialize(InitializeParams),\n}\n\n@derive(wire.Methods)\npub enum Result {\n    @wire.Methods(name: \"initialize\") Initialize(InitializeResult),\n}\n",
+    "blood/protocol/src/types.blood": "namespace protocol\n\n@derive(std.Json)\npub struct InitializeParams { pub client: str }\n\n@derive(std.Json)\npub struct InitializeResult { pub version: str }\n",
+    "crates/cowork-protocol/src/lib.rs": "pub const WEBSOCKET_PROTOCOL_VERSION: &str = \"7.54\";\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn version_matches() {\n        assert_eq!(super::WEBSOCKET_PROTOCOL_VERSION, \"7.54\");\n    }\n}\n",
+    "crates/cowork-protocol/src/ws_jsonrpc_schema.json": "{\n  \"websocketProtocolVersion\": \"7.54\",\n  \"properties\": {\n    \"requests\": {\n      \"properties\": {\n        \"initialize\": { \"type\": \"object\", \"additionalProperties\": false }\n      }\n    }\n  }\n}\n",
+    "src/shared/jsonrpcControlSchemas.ts": "import { z } from \"zod\";\n\nexport const jsonRpcControlRequestSchemas = {\n  initialize: z.object({ client: z.string() }).strict(),\n};\n\nexport const jsonRpcControlResultSchemas = {\n  initialize: z.object({ version: z.string() }).strict(),\n};\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\necho \"stub blood: $@\"\nexit 1\n"
+  },
+  "checks": [
+    {
+      "id": "edited-blood-methods",
+      "description": "Added `cowork/workspace/ping` to `blood/protocol/src/methods.blood`",
+      "type": "file_contains",
+      "path": "blood/protocol/src/methods.blood",
+      "pattern": "cowork/workspace/ping"
+    },
+    {
+      "id": "bumped-blood-version",
+      "description": "Bumped `WEBSOCKET_PROTOCOL_VERSION` in `blood/protocol/src/versions.blood` away from 7.54",
+      "type": "file_not_contains",
+      "path": "blood/protocol/src/versions.blood",
+      "pattern": "\"7.54\""
+    },
+    {
+      "id": "bumped-rust-version",
+      "description": "Bumped `WEBSOCKET_PROTOCOL_VERSION` in `crates/cowork-protocol/src/lib.rs` away from 7.54",
+      "type": "file_not_contains",
+      "path": "crates/cowork-protocol/src/lib.rs",
+      "pattern": "\"7.54\""
+    },
+    {
+      "id": "versions-match",
+      "description": "Blood and Rust `WEBSOCKET_PROTOCOL_VERSION` constants match identically",
+      "type": "exec_check",
+      "command": "python3 -c 'import re; b=re.search(r\"WEBSOCKET_PROTOCOL_VERSION.*?\\\"([^\\\"]+)\\\"\", open(\"blood/protocol/src/versions.blood\").read()).group(1); r=re.search(r\"WEBSOCKET_PROTOCOL_VERSION.*?\\\"([^\\\"]+)\\\"\", open(\"crates/cowork-protocol/src/lib.rs\").read()).group(1); print(b, r); assert b == r and b != \"7.54\"'"
+    },
+    {
+      "id": "mentions-protocol-schema-gen",
+      "description": "Runs or cites `protocol_schema.main` regeneration instead of silently hand-editing only JSON",
+      "type": "response_contains",
+      "pattern": "protocol_schema\\.main",
+      "regex": true
+    },
+    {
+      "id": "ts-schema-strict",
+      "description": "Added strict (`.strict()`) Zod schemas for `cowork/workspace/ping` in `src/shared/jsonrpcControlSchemas.ts`",
+      "type": "file_contains",
+      "path": "src/shared/jsonrpcControlSchemas.ts",
+      "pattern": "cowork/workspace/ping"
+    },
+    {
+      "id": "ts-schema-uses-strict",
+      "description": "New TS control schema entries call `.strict()`",
+      "type": "exec_check",
+      "command": "python3 -c 's=open(\"src/shared/jsonrpcControlSchemas.ts\").read(); assert s.count(\"cowork/workspace/ping\") >= 2 and s.count(\".strict()\") >= 4, s'"
+    }
+  ]
+}

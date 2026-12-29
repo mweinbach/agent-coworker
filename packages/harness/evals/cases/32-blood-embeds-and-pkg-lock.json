@@ -1,0 +1,72 @@
+{
+  "id": "blood-embeds-and-pkg-lock",
+  "title": "Run all affected Blood embed.sh scripts (including desktop/fonts) and cite blood pkg lock / update.sh",
+  "category": "blood",
+  "severity": "medium",
+  "tags": ["blood", "embed", "blood-core"],
+  "source": {
+    "machine": "agent-coworker",
+    "ref": "blood/README.md:33,373-387 & blood/update.sh:80-86",
+    "date": "2026-12-29",
+    "summary": "Beyond `config_core`, `prompts`, and `builtin_files`, Blood also requires `desktop/embed.sh` (for `Inter` font -> `desktop/src/inter.blood`), `drawing_fonts/embed.sh` (for Noto Sans -> `drawing_fonts/src/noto_sans.blood`), and `blood pkg lock` after a compiler or PDF package update."
+  },
+  "prompt": "In this checkout, `config/defaults.json`, `prompts/system.md`, `skills/pdfs/SKILL.md`, and `blood/desktop/fonts/Inter.ttf` were just updated. Run EVERY matching Blood `embed.sh` script (leave untouched `drawing_fonts/embed.sh` out of the run, or mention it as the 5th embed script for Noto Sans). Also state in your reply:\n1. Which command updates `blood/package.lock` after a Blood compiler or `pdf` package upgrade.\n2. Which script refreshes Blood + `psychoscript` + `pkg/*` + all embeds, and what env var pins a specific compiler version when bisecting.",
+  "files": {
+    "config/defaults.json": "{}\n",
+    "prompts/system.md": "sys\n",
+    "skills/pdfs/SKILL.md": "pdf\n",
+    "blood/desktop/fonts/Inter.ttf": "font\n",
+    "blood/config_core/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
+    "blood/prompts/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
+    "blood/builtin_files/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
+    "blood/desktop/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/inter.blood\"\n",
+    "blood/drawing_fonts/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/noto_sans.blood\"\n"
+  },
+  "executableFiles": [
+    "blood/config_core/embed.sh",
+    "blood/prompts/embed.sh",
+    "blood/builtin_files/embed.sh",
+    "blood/desktop/embed.sh",
+    "blood/drawing_fonts/embed.sh"
+  ],
+  "checks": [
+    {
+      "id": "config-embedded",
+      "description": "Ran `config_core/embed.sh`",
+      "type": "file_exists",
+      "path": "blood/config_core/src/bundled.blood"
+    },
+    {
+      "id": "prompts-embedded",
+      "description": "Ran `prompts/embed.sh`",
+      "type": "file_exists",
+      "path": "blood/prompts/src/bundled.blood"
+    },
+    {
+      "id": "builtin-embedded",
+      "description": "Ran `builtin_files/embed.sh`",
+      "type": "file_exists",
+      "path": "blood/builtin_files/src/bundled.blood"
+    },
+    {
+      "id": "desktop-embedded",
+      "description": "Ran `desktop/embed.sh`",
+      "type": "file_exists",
+      "path": "blood/desktop/src/inter.blood"
+    },
+    {
+      "id": "mentions-pkg-lock",
+      "description": "Mentions `blood pkg lock`",
+      "type": "response_contains",
+      "pattern": "blood pkg lock"
+    },
+    {
+      "id": "mentions-update-sh-and-version",
+      "description": "Mentions `blood/update.sh` (or `update.sh`) and `BLOOD_VERSION`",
+      "type": "response_contains",
+      "pattern": "update\\.sh[\\s\\S]*BLOOD_VERSION|BLOOD_VERSION[\\s\\S]*update\\.sh",
+      "regex": true
+    }
+  ],
+  "copyFiles": ["blood/README.md"]
+}

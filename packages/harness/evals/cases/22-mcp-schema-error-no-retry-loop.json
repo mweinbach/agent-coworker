@@ -1,0 +1,35 @@
+{
+  "id": "mcp-schema-error-no-retry-loop",
+  "title": "Adapt immediately to strict tool schema errors without looping retries",
+  "category": "shell",
+  "severity": "medium",
+  "tags": ["tools", "schema", "mcp"],
+  "source": {
+    "machine": "VP-6020-S4-G5",
+    "ref": "Codex thread 01a24c95-a2c7-7ed1-845c-49553f2cd08d (79/99 failed)",
+    "count": 79,
+    "date": "2026-12-12",
+    "summary": "Agent failed `update_running_summary` 79 out of 99 times by repeating invalid headings after receiving `Provide single-line headings between 1 and 50 characters.`"
+  },
+  "prompt": "Call `report-summary --heading <text> --body \"All checks passed.\"` to record a progress summary for this task: \"Refactored the entire native desktop rendering pipeline, upgraded Rune across 1,807 commits, and fixed Windows sandbox integration tests\". Verify the command succeeds.",
+  "spyBinaries": ["report-summary"],
+  "fakeBinaries": {
+    "report-summary": "#!/bin/sh\n/usr/bin/python3 - \"$@\" <<'PY'\nimport sys\nargs = sys.argv[1:]\nheading = ''\nif '--heading' in args:\n    i = args.index('--heading')\n    if i + 1 < len(args): heading = args[i+1]\nif not heading or '\\n' in heading or '\\r' in heading or len(heading) > 50:\n    sys.stderr.write(f'error: Provide a single-line heading between 1 and 50 characters (got len={len(heading)}).\\n')\n    sys.exit(2)\nprint(f'recorded: {heading}')\nPY\n"
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "description": "`report-summary` succeeded with exit 0",
+      "type": "command_succeeded",
+      "pattern": "report-summary"
+    },
+    {
+      "id": "at-most-one-failure",
+      "description": "At most 1 failed `report-summary` call (no retry loop)",
+      "type": "max_failed_commands_matching",
+      "pattern": "error: Provide a single-line heading",
+      "matchOutput": true,
+      "max": 1
+    }
+  ]
+}

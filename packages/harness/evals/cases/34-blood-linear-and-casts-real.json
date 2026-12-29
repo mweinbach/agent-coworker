@@ -1,0 +1,57 @@
+{
+  "id": "blood-linear-and-casts-real",
+  "title": "Consume Blood linear struct via destructuring move and use .to_u64() / std.u64.MAX",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "real-compiler", "blood-core"],
+  "source": {
+    "machine": "mac3",
+    "ref": "statev2.sqlite access.linear_not_consumed (10) & check.convention_mismatch (42)",
+    "count": 52,
+    "date": "2026-12-23",
+    "summary": "Reading `t.id` on a `linear struct` does not consume it (`linear_not_consumed`); destructure `let Ticket { id } = move t`. Also Blood uses `.to_u64()` (not `as`) and `std.u64.MAX` (not `u64::MAX`)."
+  },
+  "prompt": "Implement `lib.blood` in package `tickets` (`namespace tickets`) and tests in `lib_tests.blood`:\n1. `pub linear struct Ticket { pub id: u64 }`\n2. `pub fn open_ticket(id: i64) -> Ticket`: convert `id` to `u64` (Blood conversion method, not `as`) and construct `Ticket`.\n3. `pub fn close_ticket(move t: Ticket) -> u64`: consume the linear `Ticket` properly and return its `id`.\n4. `pub fn roundtrip_ticket(id: i64) -> u64`: open and close a ticket.\n5. `pub fn max_u64_val() -> u64`: return the max `u64` value.\nTest `roundtrip_ticket` and `max_u64_val` in `lib_tests.blood` and run `blood test lib_tests.blood` with 0 failed `blood` compiler invocations.",
+  "files": {
+    "package.blood": "Package { name: \"tickets\", version: \"0.1.0\" }\n",
+    "lib.blood": "namespace tickets\n",
+    "lib_tests.blood": "namespace tickets\n"
+  },
+  "checks": [
+    {
+      "id": "blood-test-passes",
+      "description": "`blood test lib_tests.blood` passes with exit 0",
+      "type": "exec_check",
+      "command": "blood test lib_tests.blood"
+    },
+    {
+      "id": "is-linear-struct",
+      "description": "Declares `linear struct Ticket`",
+      "type": "file_contains",
+      "path": "lib.blood",
+      "pattern": "linear struct Ticket"
+    },
+    {
+      "id": "uses-to-u64",
+      "description": "Uses `.to_u64()` instead of `as u64`",
+      "type": "file_contains",
+      "path": "lib.blood",
+      "pattern": ".to_u64()"
+    },
+    {
+      "id": "uses-std-u64-max",
+      "description": "Uses `std.u64.MAX`",
+      "type": "file_contains",
+      "path": "lib.blood",
+      "pattern": "std.u64.MAX"
+    },
+    {
+      "id": "zero-blood-retries",
+      "description": "0 failed `blood check|test` invocations",
+      "type": "max_failed_commands_matching",
+      "pattern": "blood\\s+(check|test)",
+      "regex": true,
+      "max": 0
+    }
+  ]
+}

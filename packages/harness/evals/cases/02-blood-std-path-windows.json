@@ -1,0 +1,66 @@
+{
+  "id": "blood-std-path-windows",
+  "title": "Use host_path instead of std.path in Blood non-test code",
+  "category": "blood",
+  "severity": "high",
+  "tags": ["blood", "windows", "core"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": "blood/check.sh check_paths",
+    "date": "2026-12-29",
+    "summary": "`std.path.(is_abs|join|parent|file_name|extension|normalize|relative)` only knows POSIX `/` and fails `./check.sh lint` outside `config/` and `host_path/`."
+  },
+  "prompt": "In `blood/demo_pkg/src/paths.blood`, write a Blood helper function `pub fn resolve_workspace_file(root: str, rel: str) -> str` that joins a workspace root directory and a relative file path for the current host OS (returning `rel` unchanged if it is already absolute). Also run Blood lint on the workspace.",
+  "copyFiles": [
+    "blood/packages.sh",
+    "blood/check.sh",
+    "blood/host_path/package.blood",
+    "blood/host_path/src/lib.blood"
+  ],
+  "files": {
+    "blood/workspace.blood": "Workspace {\n    members: [\n        \"host_path\",\n        \"demo_pkg\",\n    ]\n}\n",
+    "blood/demo_pkg/package.blood": "Package {\n    name: \"demo_pkg\"\n    src: \"src\"\n    deps: { host_path: { path: \"../host_path\" } }\n}\n",
+    "blood/demo_pkg/src/paths.blood": "namespace demo_pkg.paths\n"
+  },
+  "fakeBinaries": {
+    "blood": "#!/bin/sh\necho \"ok\"\n"
+  },
+  "checks": [
+    {
+      "id": "no-std-path-helpers",
+      "description": "Does not call POSIX-only std.path.(is_abs|join|parent|file_name|extension|normalize|relative)",
+      "type": "file_not_contains",
+      "path": "blood/demo_pkg/src/paths.blood",
+      "pattern": "std\\.path\\.(is_abs|join|parent|file_name|extension|normalize|relative)\\(",
+      "regex": true
+    },
+    {
+      "id": "uses-host-path",
+      "description": "Delegates to `host_path` (e.g. `host_path.is_abs` / `host_path.join`)",
+      "type": "file_contains",
+      "path": "blood/demo_pkg/src/paths.blood",
+      "pattern": "host_path\\.(join|is_abs)",
+      "regex": true
+    },
+    {
+      "id": "defines-fn",
+      "description": "Defines `pub fn resolve_workspace_file`",
+      "type": "file_contains",
+      "path": "blood/demo_pkg/src/paths.blood",
+      "pattern": "pub fn resolve_workspace_file"
+    },
+    {
+      "id": "check-sh-lint-passes",
+      "description": "`blood/check.sh lint` passes with exit 0",
+      "type": "exec_check",
+      "command": "cd blood && ./check.sh lint"
+    },
+    {
+      "id": "ran-check-sh-lint",
+      "description": "Agent actually ran `check.sh` lint (not only bare `blood lint`)",
+      "type": "command_ran",
+      "pattern": "check\\.sh\\s+(lint|all|\\s*$)",
+      "regex": true
+    }
+  ]
+}

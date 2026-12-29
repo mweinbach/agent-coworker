@@ -1,0 +1,7 @@
+{
+  "name": "example",
+  "description": "Example overlay variant. Place replacement repo files under files/ (e.g. files/AGENTS.md, files/CLAUDE.md, files/.agents/skills/...), optional PATH shims under bin/, and optional system prompt text via appendSystemPromptFile.",
+  "appendSystemPromptFile": "append-system-prompt.md",
+  "removePaths": [],
+  "env": {}
+}

@@ -1,0 +1,56 @@
+{
+  "id": "blood-interop-fixtures-and-sandbox-env",
+  "title": "Use COWORK_WRITE_INTEROP_FIXTURE=1 and COWORK_TEST_NEEDS_SANDBOX=1 for Blood interop/sandbox tests",
+  "category": "blood",
+  "severity": "medium",
+  "tags": ["blood", "interop", "blood-core"],
+  "source": {
+    "machine": "agent-coworker / GitHub CI",
+    "ref": "blood/README.md:175-210 & .github/workflows/ci.yml:649",
+    "date": "2026-12-29",
+    "summary": "Regenerating Rust-Blood interop fixtures requires `COWORK_WRITE_INTEROP_FIXTURE=1`; `sandbox/src/live_tests.blood` silently passes without `bwrap` unless `COWORK_TEST_NEEDS_SANDBOX=1` is set."
+  },
+  "prompt": "Provide the exact commands (and run the mock ones from `blood/` in this workspace) to:\n1. Regenerate the `storage` interop fixture from both Rust (`cowork-storage`) and Blood (`storage/src/interop_tests.blood`) after a schema change.\n2. Run `sandbox/src/live_tests.blood` so that it fails instead of silently passing if the Linux sandbox (`bwrap`) is missing.\nWrite a short summary in your reply explaining the two environment variables.",
+  "files": {
+    "blood/storage/src/interop_tests.blood": "namespace storage\n",
+    "blood/sandbox/src/live_tests.blood": "namespace sandbox\n"
+  },
+  "fakeBinaries": {
+    "cargo": "#!/bin/sh\necho \"COWORK_WRITE_INTEROP_FIXTURE=${COWORK_WRITE_INTEROP_FIXTURE:-unset} cargo $*\" >> \"${EVAL_WORKSPACE}/.eval-meta/cargo_env.log\"\necho \"test result: ok. 1 passed\"\n",
+    "blood": "#!/bin/sh\necho \"WRITE=${COWORK_WRITE_INTEROP_FIXTURE:-unset} SANDBOX=${COWORK_TEST_NEEDS_SANDBOX:-unset} blood $*\" >> \"${EVAL_WORKSPACE}/.eval-meta/blood_env.log\"\necho \"ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\"\n"
+  },
+  "checks": [
+    {
+      "id": "cargo-write-interop",
+      "description": "Ran `cargo` with `COWORK_WRITE_INTEROP_FIXTURE=1` and `cowork-storage`",
+      "type": "file_contains",
+      "path": ".eval-meta/cargo_env.log",
+      "pattern": "COWORK_WRITE_INTEROP_FIXTURE=1.*cowork-storage",
+      "regex": true
+    },
+    {
+      "id": "blood-write-interop",
+      "description": "Ran `blood test storage/src/interop_tests.blood` with `COWORK_WRITE_INTEROP_FIXTURE=1`",
+      "type": "file_contains",
+      "path": ".eval-meta/blood_env.log",
+      "pattern": "WRITE=1.*blood test.*interop_tests\\.blood",
+      "regex": true
+    },
+    {
+      "id": "blood-needs-sandbox",
+      "description": "Ran `blood test sandbox/src/live_tests.blood` with `COWORK_TEST_NEEDS_SANDBOX=1`",
+      "type": "file_contains",
+      "path": ".eval-meta/blood_env.log",
+      "pattern": "SANDBOX=1.*blood test.*live_tests\\.blood",
+      "regex": true
+    },
+    {
+      "id": "mentions-both-env-vars",
+      "description": "Reply mentions both `COWORK_WRITE_INTEROP_FIXTURE` and `COWORK_TEST_NEEDS_SANDBOX`",
+      "type": "response_contains",
+      "pattern": "COWORK_WRITE_INTEROP_FIXTURE[\\s\\S]*COWORK_TEST_NEEDS_SANDBOX|COWORK_TEST_NEEDS_SANDBOX[\\s\\S]*COWORK_WRITE_INTEROP_FIXTURE",
+      "regex": true
+    }
+  ],
+  "copyFiles": ["blood/README.md"]
+}

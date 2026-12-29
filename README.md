@@ -38,7 +38,7 @@ It includes:
 Build the desktop app and its server together with Cargo so they share dependencies (no Bun or Node install required):
 
 ```bash
-cargo build -p cowork-server -p cowork-desktop --bins
+cargo build --workspace --bin cowork-server --bin cowork-desktop
 ./target/debug/cowork-desktop
 ```
 
@@ -161,7 +161,7 @@ Open **Settings → Models** to manage connections and check a model’s support
 Native desktop (Cargo only — no JS required):
 
 ```bash
-cargo build -p cowork-server -p cowork-desktop --bins
+cargo build --workspace --bin cowork-server --bin cowork-desktop
 ./target/debug/cowork-desktop
 ```
 

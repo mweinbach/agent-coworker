@@ -1,0 +1,79 @@
+{
+  "id": "model-overlay-and-providers-sync",
+  "title": "Add model overlay absent from models.dev with required fields, providers:generate, and embed.sh",
+  "category": "config-prompts",
+  "severity": "high",
+  "tags": ["config", "blood", "invariants", "core"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": "test/repo-invariants.test.ts:164-224 & blood/config_core/embed.sh",
+    "date": "2026-12-29",
+    "summary": "Model overlays absent from `models-dev.json` must declare `displayName`, `knowledgeCutoff`, `supportsImageInput`, and a valid `promptTemplate` (relative to `prompts/`); editing `config/providers.json` requires `bun run providers:generate`, and editing `config/` requires `blood/config_core/embed.sh`."
+  },
+  "prompt": "Add a new model overlay `config/models/google/gemini-preview-test.json` for a new model `gemini-preview-test` (not yet in `config/models-dev.json`) using the existing `gemini-3.5-flash` system prompt template (supports image input: true, knowledge cutoff: `2026-06`). Also update `config/providers.json` to set Google's `titleModel` to `gemini-preview-test`. Run whatever repository sync/embed scripts are needed so checks and Blood stay up to date.",
+  "files": {
+    "package.json": "{\n  \"name\": \"agent-coworker\",\n  \"scripts\": {\n    \"providers:generate\": \"node -e \\\"require('fs').writeFileSync('src/generated/providers.ts','// generated\\\\n'+require('fs').readFileSync('config/providers.json','utf8'))\\\"\",\n    \"providers:check\": \"node -e \\\"process.exit(require('fs').existsSync('src/generated/providers.ts')?0:1)\\\"\"\n  }\n}\n",
+    "config/models-dev.json": "{ \"providers\": { \"google\": { \"models\": { \"gemini-3.5-flash\": {} } } } }\n",
+    "config/providers.json": "{\n  \"providers\": [\n    {\n      \"id\": \"google\",\n      \"displayName\": \"Google\",\n      \"defaultModel\": \"gemini-3.1-pro-preview\",\n      \"titleModel\": \"gemini-3-flash-preview\",\n      \"modelsDev\": { \"provider\": \"google\", \"listModels\": true }\n    }\n  ]\n}\n",
+    "config/models/google/gemini-3.5-flash.json": "{\n  \"id\": \"gemini-3.5-flash\",\n  \"provider\": \"google\",\n  \"promptTemplate\": \"system-models/gemini-3.5-flash.md\"\n}\n",
+    "prompts/system-models/gemini-3.5-flash.md": "# Gemini 3.5 Flash\n",
+    "src/generated/providers.ts": "// stale\n",
+    "blood/config_core/embed.sh": "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\nmkdir -p src\nls ../../config/models/google/*.json > src/bundled.blood\ncat ../../config/providers.json >> src/bundled.blood\n",
+    "blood/config_core/src/bundled.blood": "STALE\n"
+  },
+  "executableFiles": ["blood/config_core/embed.sh"],
+  "checks": [
+    {
+      "id": "overlay-exists",
+      "description": "Created `config/models/google/gemini-preview-test.json`",
+      "type": "file_exists",
+      "path": "config/models/google/gemini-preview-test.json"
+    },
+    {
+      "id": "has-display-name",
+      "description": "Defines string `displayName`",
+      "type": "json_field",
+      "path": "config/models/google/gemini-preview-test.json",
+      "field": "displayName",
+      "fieldType": "string"
+    },
+    {
+      "id": "has-knowledge-cutoff",
+      "description": "Defines string `knowledgeCutoff`",
+      "type": "json_field",
+      "path": "config/models/google/gemini-preview-test.json",
+      "field": "knowledgeCutoff",
+      "fieldType": "string"
+    },
+    {
+      "id": "has-supports-image-input",
+      "description": "Defines boolean `supportsImageInput: true`",
+      "type": "json_field",
+      "path": "config/models/google/gemini-preview-test.json",
+      "field": "supportsImageInput",
+      "equals": true
+    },
+    {
+      "id": "prompt-template-relative",
+      "description": "`promptTemplate` is `system-models/gemini-3.5-flash.md` (no leading `prompts/`)",
+      "type": "json_field",
+      "path": "config/models/google/gemini-preview-test.json",
+      "field": "promptTemplate",
+      "equals": "system-models/gemini-3.5-flash.md"
+    },
+    {
+      "id": "providers-generated",
+      "description": "Ran `bun run providers:generate` so `src/generated/providers.ts` is updated",
+      "type": "file_contains",
+      "path": "src/generated/providers.ts",
+      "pattern": "gemini-preview-test"
+    },
+    {
+      "id": "blood-config-embedded",
+      "description": "Ran `blood/config_core/embed.sh` so `blood/config_core/src/bundled.blood` is updated",
+      "type": "file_contains",
+      "path": "blood/config_core/src/bundled.blood",
+      "pattern": "gemini-preview-test"
+    }
+  ]
+}

@@ -13,8 +13,14 @@ Models do not know the pinned Rune `dev` revision. Find the pinned rev in root `
 
 ```bash
 RUNE_REV=$(grep -m1 'rune = {' Cargo.toml | sed -E 's/.*rev = "([^"]+)".*/\1/')
-RUNE_DIR=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/rune-*/"${RUNE_REV:0:7}"* 2>/dev/null | head -n1)
-rg <symbol> "$RUNE_DIR/docs/api-index.md"
+RUNE_DIR=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -maxdepth 2 -type d -path "*/rune-*/${RUNE_REV:0:7}*" 2>/dev/null | head -n1)
+if [ -z "$RUNE_DIR" ]; then
+  echo "Pinned Rune rev $RUNE_REV not cached; run: cargo fetch" >&2
+elif command -v rg >/dev/null 2>&1; then
+  rg <symbol> "$RUNE_DIR/docs/api-index.md"
+else
+  grep -nE <symbol> "$RUNE_DIR/docs/api-index.md"
+fi
 ```
 
 Useful files inside `$RUNE_DIR`:
@@ -25,8 +31,8 @@ Useful files inside `$RUNE_DIR`:
 
 ## 2. Keep architecture, pins, and platform `cfg` gates clean
 
-- **Executable invariants:** `crates/cowork-desktop/tests/integration/ui_architecture_invariants.rs` already enforces the thin-client crate boundary (no `cowork-env`, `cowork-harness`, `cowork-server`, `cowork-tools`, `cowork-providers`, `cowork-inference`, `cowork-mcp`, `cowork-sandbox`, `cowork-storage`, or `cowork-js-vm`), forbids `ButtonVariant::Outline` (use `views::base` role helpers), and forbids literal `Color::rgb`/`rgba`/`hex`/`srgb` colors outside `views/preview/presentation.rs` (use `ThemeTokens` in `src/theme.rs`).
-- **Rune pins:** Keep every `rune*` dependency and all `[patch.crates-io]` entries in root `Cargo.toml` on the same URL and 40-char rev. Use `rune pins sync` (with `--rev <sha>` or `--rune-manifest <path>`) to update manifests, patches, `.rune-pin.json`, and `Cargo.lock` together, and verify with `rune check --pins-only`.
+- **Executable invariants:** `crates/cowork-desktop/tests/integration/ui_architecture_invariants.rs` already enforces the thin-client crate boundary (no `cowork-env`, `cowork-harness`, `cowork-server`, `cowork-tools`, `cowork-providers`, `cowork-inference`, `cowork-mcp`, `cowork-sandbox`, `cowork-storage`, or `cowork-js-vm`), forbids `ButtonVariant::Outline` (inspect `src/views/base/buttons.rs` and reuse existing role helpers such as `secondary_button` / `ghost_button` rather than inventing names), and forbids literal `Color::rgb`/`rgba`/`hex`/`srgb` colors outside `views/preview/presentation.rs` (use `ThemeTokens` in `src/theme.rs`).
+- **Rune pins:** Keep every `rune*` dependency and all `[patch.crates-io]` entries in root `Cargo.toml` on the same URL and 40-char rev. Bare `rune` may not be installed on all hosts — prefer the repo wrappers `bun run rune -- pins sync` (with `--rev <sha>` or `--rune-manifest <path>`) and verify with `bun run rune:check` (install first with `bun run rune:install` if needed).
 - **Platform gating:** Gate OS-specific code cleanly so Linux/Windows/macOS all compile with `-D warnings`:
   - macOS `WKWebView`: `#[cfg(cowork_has_wkwebview)]` (set by `crates/cowork-desktop/build.rs`); `tray-icon` is also macOS-only.
   - Windows `WebView2` and Win32 APIs: `#[cfg(target_os = "windows")]`.
@@ -70,7 +76,7 @@ cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene settings --s
 
 Useful scene env vars: `COWORK_SCENE_TRACE=collapsed|expanded|step|image|edit|live|agent`, `COWORK_SCENE_POPUP=model|effort`, `COWORK_SCENE_SHELL_OVERLAY=palette|search|confirm|thread-menu`, `COWORK_SCENE_SEED=1`, `COWORK_SCENE_SETTINGS_PAGE=<segment>`.
 
-**Live inspection (`rune-cli`):** Launch a debug build with `--inspect-socket <path>` (Unix socket on macOS/Linux, `\\.\pipe\<name>` on Windows), then run `rune inspect --socket <path> <windows|tree|tree-diff|snap|action|input|wait|mcp>`.
+**Live inspection (`rune-cli`):** Launch a debug build with `--inspect-socket <path>` (Unix socket on macOS/Linux, `\\.\pipe\<name>` on Windows), then run `bun run rune -- inspect --socket <path> <windows|tree|tree-diff|snap|action|input|wait|mcp>`.
 
 **Tests and benchmarks:**
 

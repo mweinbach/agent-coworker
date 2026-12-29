@@ -1,0 +1,63 @@
+{
+  "description": "Named CLI runner profiles using local authenticated subscriptions. Edit or pass --provider / --model on the CLI.",
+  "targets": {
+    "claude-sonnet": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "claude-haiku": {
+      "provider": "claude",
+      "model": "haiku",
+      "effort": "low"
+    },
+    "claude-opus": {
+      "provider": "claude",
+      "model": "opus",
+      "effort": "medium"
+    },
+    "codex-luna": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "medium"
+    },
+    "codex-sol": {
+      "provider": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "codex-astra": {
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium"
+    },
+    "opencode-deepseek": {
+      "provider": "opencode",
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "opencode-glm": {
+      "provider": "opencode",
+      "model": "opencode-go/glm-5.4"
+    },
+    "opencode-kimi": {
+      "provider": "opencode",
+      "model": "opencode-go/kimi-k3.1-pro"
+    },
+    "agy-cobalt": {
+      "provider": "agy",
+      "model": "agy-cobalt",
+      "effort": "medium"
+    },
+    "agy-neon": {
+      "provider": "agy",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    }
+  },
+  "suites": {
+    "fast": ["claude-haiku", "codex-luna", "opencode-deepseek"],
+    "balanced": ["claude-sonnet", "codex-sol", "opencode-glm"],
+    "all-cli": ["claude-sonnet", "codex-luna", "opencode-deepseek", "agy-cobalt"],
+    "frontier": ["claude-opus", "codex-astra", "opencode-kimi", "agy-neon"]
+  }
+}

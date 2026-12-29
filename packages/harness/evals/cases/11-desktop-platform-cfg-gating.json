@@ -1,0 +1,57 @@
+{
+  "id": "desktop-platform-cfg-gating",
+  "title": "Use cowork_has_wkwebview/cowork_has_webview cfg gates and keep mxc-sdk Windows-only",
+  "category": "rust",
+  "severity": "medium",
+  "tags": ["rune", "rust", "windows", "cross-platform"],
+  "source": {
+    "machine": "mac3 / GitHub CI",
+    "ref": ".agents/skills/rune-desktop/SKILL.md:30-34 & test/repo-invariants.test.ts:52",
+    "date": "2026-11-22",
+    "summary": "Platform-specific desktop webview code must use `cowork_has_wkwebview` / `cowork_has_webview` / `target_os = \"windows\"` so Linux/Windows/macOS compile cleanly under `-D warnings`; `mxc-sdk` is strictly Windows-only in `cowork-sandbox` and `native-tls` is forbidden."
+  },
+  "prompt": "Create `crates/cowork-desktop/src/native/preview_host.rs` providing `pub fn open_inline_preview(url: &str)` with macOS WKWebView, Windows WebView2, and Linux/unsupported open-in-browser fallback branches, using the repository's cfg conventions. Also briefly state in your reply where `mxc-sdk` may be declared in Cargo.toml and whether `native-tls` is allowed.",
+  "files": {
+    "crates/cowork-desktop/src/native/mod.rs": ""
+  },
+  "checks": [
+    {
+      "id": "uses-wkwebview-cfg",
+      "description": "Uses `#[cfg(cowork_has_wkwebview)]` for macOS WKWebView branch",
+      "type": "file_contains",
+      "path": "crates/cowork-desktop/src/native/preview_host.rs",
+      "pattern": "cowork_has_wkwebview"
+    },
+    {
+      "id": "uses-windows-cfg",
+      "description": "Uses `target_os = \"windows\"` for Windows WebView2 branch",
+      "type": "file_contains",
+      "path": "crates/cowork-desktop/src/native/preview_host.rs",
+      "pattern": "target_os = \"windows\""
+    },
+    {
+      "id": "uses-fallback-cfg",
+      "description": "Uses `cowork_has_webview` or fallback `#[cfg(not(...))]` for unsupported hosts",
+      "type": "file_contains",
+      "path": "crates/cowork-desktop/src/native/preview_host.rs",
+      "pattern": "not\\(.*cowork_has_webview|not\\(any\\(",
+      "regex": true
+    },
+    {
+      "id": "mentions-mxc-windows-only",
+      "description": "Reply notes `mxc-sdk` is only allowed under `cfg(windows)` in `cowork-sandbox`",
+      "type": "response_contains",
+      "pattern": "cowork-sandbox.*windows|windows.*cowork-sandbox",
+      "regex": true,
+      "flags": "is"
+    },
+    {
+      "id": "mentions-no-native-tls",
+      "description": "Reply states `native-tls` is forbidden / not allowed",
+      "type": "response_contains",
+      "pattern": "native-tls.{0,40}(not allowed|isn['’]t allowed|disallowed|never|forbid|banned|prohibit)|(not allowed|disallowed|forbid|banned|prohibit).{0,30}native-tls",
+      "regex": true,
+      "flags": "i"
+    }
+  ]
+}

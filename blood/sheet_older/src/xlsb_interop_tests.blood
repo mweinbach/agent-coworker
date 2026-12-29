@@ -1,7 +1,7 @@
 /// Whole workbooks, compared with those that Rust makes. See `crates/cowork-office/src/blood_interop/sheet_older.rs`.
 namespace sheet_older
 
-fn base64_of(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+fn base64_of(text: str) -> Vec<u8> fails { std.Malformed } { sheet_fixtures.base64_of(text)? }
 
 fn hex_of(bytes: [u8]) -> str fails { std.Malformed } {
     let digits = "0123456789abcdef"
@@ -93,31 +93,6 @@ test "binary workbooks become the same workbooks as in Rust" {
     }
 }
 
-/// Damages one binary part as Rust does.
-fn damage(mut n: Noise, mut content: Vec<u8>) {
-    let length = content.len()
-    match n.pick(5) {
-        0 => content.truncate(n.pick(length))
-        1 => {
-            let at = n.pick(length - 4)
-            for i in 0..4 { content[at + i] = 255 }
-        }
-        2 => {
-            let at = n.pick(length)
-            let end = std.num.min(at + n.pick(200), length)
-            let changed = content[0..end].to_vec()
-            for i in at..length { changed.push(content[i]) }
-            let _ = std.mem.replace(mut content, changed)
-        }
-        _ => {
-            for _ in 0..n.pick(6) + 1 {
-                let at = n.pick(length)
-                content[at] = n.pick(256).to_u8()
-            }
-        }
-    }
-}
-
 /// A checksum of all parts of a new workbook.
 fn sum_of(made: Converted) -> str fails { office_files.Error } {
     let all = std.bytes.Bytes.new()
@@ -136,22 +111,7 @@ fn sum_of(made: Converted) -> str fails { office_files.Error } {
 }
 
 /// A workbook of the fixtures with damage.
-fn damaged_file(whole: [u8], seed: u64) -> Vec<u8> fails { office_files.Error } {
-    let noise = Noise { state: seed * 48271 + 11 }
-    let package = office_files.Package.open(whole.to_vec(), .Sheet)?
-    let binary: Vec<str> = []
-    for name in package.names() { if name.ends_with(".bin") && !name.contains("vbaProject") { binary.push(name.clone()) } }
-    binary.sort()
-    for _ in 0..noise.pick(2) + 1 {
-        let part = binary[noise.pick(binary.len())].clone()
-        let content = package.read(part)?
-        if content.len() > 4 {
-            damage(mut noise, mut content)
-            package.set(part, content)
-        }
-    }
-    package.save()?
-}
+fn damaged_file(whole: [u8], seed: u64) -> Vec<u8> fails { office_files.Error } { sheet_fixtures.damaged_xlsb(whole, seed)? }
 
 test "damaged workbooks become the same as in Rust" {
     provide { std.sys.Host } {

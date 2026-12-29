@@ -1,0 +1,599 @@
+/// Workbook line formatting and older-format fixture builders/damagers shared across spreadsheet tests.
+namespace sheet_fixtures
+
+/// How [[quoted]] escapes strings in [[book_lines]].
+pub enum QuoteStyle {
+    RustDebug,
+    Json,
+}
+
+/// Which workbook notes [[book_lines]] emits.
+pub enum NoteFilter {
+    KeepAll,
+    SkipDamagedText,
+}
+
+/// Formatting options for [[book_lines]].
+pub struct BookLineStyle {
+    pub quote: QuoteStyle,
+    pub notes: NoteFilter,
+}
+
+pub fn small(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f32().to_f64(), 3) }
+
+priv fn small_or(v: Option<f64>) -> str { if v is .Some(own) { small(own) } else { "-" } }
+
+priv fn text_or(v: Option<str>) -> str { if v is .Some(own) { own.clone() } else { "-" } }
+
+priv fn number_or(v: Option<u32>) -> str { if v is .Some(own) { "$own" } else { "-" } }
+
+priv fn say_color(c: Option<drawing.Color>) -> str { if c is .Some(color) { sheet_parts.to_hex(color) } else { "-" } }
+
+priv fn say_bits(all: [bool]) -> str {
+    let out = ""
+    for yes in all { out.push(if yes { "1" } else { "0" }) }
+    out
+}
+
+priv fn say_number(v: f64) -> str { std.text.fmt_hex_u64(v.to_bits(), 16) }
+
+/// A text quoted either as Rust shows it for debugging or as JSON.
+pub fn quoted(text: str, style: QuoteStyle) -> str {
+    match style {
+        .Json => std.json.encode(text)
+        .RustDebug => {
+            let out = "\""
+            for c in text.chars() {
+                match c {
+                    '"' => out.push("\\\"")
+                    '\\' => out.push("\\\\")
+                    '\n' => out.push("\\n")
+                    '\r' => out.push("\\r")
+                    '\t' => out.push("\\t")
+                    0 => out.push("\\0")
+                    _ if c < 32 || c == 127 => out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}")
+                    _ => out.push_scalar(c)
+                }
+            }
+            out.push("\"")
+            out
+        }
+    }
+}
+
+priv fn quoted_list(all: Vec<str>, style: QuoteStyle) -> str {
+    let out: Vec<str> = []
+    for text in all { out.push(quoted(text, style)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+priv fn joined(all: Vec<u32>, between: str) -> str {
+    let out: Vec<str> = []
+    for n in all { out.push("$n") }
+    std.text.join(out, between)
+}
+
+pub fn say_areas(all: Vec<sheet_model.Area>) -> str {
+    let out: Vec<str> = []
+    for area in all { out.push("$area") }
+    std.text.join(out, " ")
+}
+
+pub fn say_value(v: sheet_model.Value, style: QuoteStyle) -> str {
+    match v {
+        .Empty => "-"
+        .Number(n) => "n${say_number(n)}"
+        .Text(t) => "t${quoted(t, style)}"
+        .Bool(b) => "b$b"
+        .Error(e) => e.name()
+    }
+}
+
+pub fn say_cell(rows: sheet_model.Rows, c: sheet_model.Cell, style: QuoteStyle) -> str {
+    let out = "${c.style} ${say_value(rows.value(c), style)}"
+    if rows.formula(c) is .Some(formula) { out.push(" =$formula") }
+    let .Some(extra) = rows.extra(c) else { return out }
+    if extra.array is .Some(array) { out.push(" array $array ${extra.spills}") }
+    for run in extra.rich {
+        let font = "-"
+        if run.font is .Some(f) { font = "${f.name} ${small(f.size)} ${say_bits([f.bold, f.italic, f.underline, f.strike])} ${say_color(f.color)}" }
+        let count: u64 = 0
+        for _ in run.text.chars() { count += 1 }
+        out.push(" [$count $font]")
+    }
+    out
+}
+
+priv fn say_limit(v: sheet_model.CondValue) -> str {
+    match v {
+        .Min => "min"
+        .Max => "max"
+        .Number(n) => "num ${say_number(n)}"
+        .Percent(n) => "percent ${say_number(n)}"
+        .Percentile(n) => "percentile ${say_number(n)}"
+        .Formula(f) => "formula $f"
+    }
+}
+
+priv fn say_condition(kind: sheet_model.CondKind) -> str {
+    match kind {
+        .CellIs { operator, formulas } => "is $operator ${std.text.join(formulas, " ; ")}"
+        .Expression(formula) => "formula $formula"
+        .ColorScale(stops) => {
+            let all: Vec<str> = []
+            for stop in stops { all.push("${say_limit(stop.at)} ${sheet_parts.to_hex(stop.color)}") }
+            "scale ${std.text.join(all, ", ")}"
+        }
+        .DataBar { low, high, color, show_value } => "bar ${say_limit(low)}, ${say_limit(high)} ${sheet_parts.to_hex(color)} $show_value"
+        .IconSet { name, thresholds, reverse, show_value } => {
+            let all: Vec<str> = []
+            for limit in thresholds { all.push(say_limit(limit)) }
+            "icons $name ${std.text.join(all, ", ")} $reverse $show_value"
+        }
+        .Top { rank, percent, bottom } => "top $rank $percent $bottom"
+        .AboveAverage { above, or_equal, deviations } => "average $above $or_equal $deviations"
+        .Duplicates { unique } => "duplicates $unique"
+        .Text { operator, text } => "text $operator $text"
+        .Blanks(yes) => "blanks $yes"
+        .Errors(yes) => "errors $yes"
+        .Other(name) => "other $name"
+    }
+}
+
+priv fn say_flag(v: Option<bool>) -> str { if v is .Some(yes) { if yes { "1" } else { "0" } } else { "-" } }
+
+priv fn say_rule(r: sheet_model.CondRule) -> str {
+    let c = r.change
+    let flags = "${say_flag(c.bold)}${say_flag(c.italic)}${say_flag(c.underline)}${say_flag(c.strike)}"
+    let priority = std.num.min(r.priority, 1_000_000_000_000_000_000i64)
+    "rule ${say_areas(r.areas)} ${say_condition(r.kind)} $priority ${r.stop} $flags ${say_color(c.color)}"
+}
+
+priv fn say_rule_color(c: Option<drawing.Color>) -> str {
+    let .Some(own) = c else { return "None" }
+    "Some([${own.r}, ${own.g}, ${own.b}])"
+}
+
+/// Rules of a filter as Rust shows them for debugging.
+priv fn say_filters(all: Vec<sheet_model.FilterColumn>, style: QuoteStyle) -> str {
+    let out: Vec<str> = []
+    for column in all {
+        let said = match column.rule {
+            .Values { values, dates, has_blanks } => {
+                let own: Vec<str> = []
+                for date in dates { own.push("[${joined(date, ", ")}]") }
+                "Values { values: ${quoted_list(values, style)}, dates: [${std.text.join(own, ", ")}], has_blanks: $has_blanks }"
+            }
+            .Conditions { conditions, is_any } => "Conditions(${quoted_list(conditions, style)}, $is_any)"
+            .Top { count, is_top, is_percent } => "Top { count: $count, is_top: $is_top, is_percent: $is_percent }"
+            .Fill(c) => "Fill(${say_rule_color(c)})"
+            .FontColor(c) => "FontColor(${say_rule_color(c)})"
+            .Period(p) => {
+                let name = p.file_name()
+                let first = ""
+                first.push_scalar((name.byte(0) - 32).to_u32())
+                match p {
+                    .Quarter(n) => "Period(Quarter($n))"
+                    .Month(n) => "Period(Month($n))"
+                    _ => "Period($first${name[1..name.len()]})"
+                }
+            }
+            .Average { is_above } => "Average { is_above: $is_above }"
+            .Other => "Other"
+        }
+        out.push("${column.col}: $said")
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn say_table(t: sheet_model.Table, style: QuoteStyle) -> str {
+    let flags = say_bits([t.row_stripes, t.col_stripes, t.first_column, t.last_column, t.shows_filter])
+    let ids: Vec<str> = []
+    for id in t.column_ids { ids.push("$id") }
+    let numbers = "${t.id} ${t.area} ${t.header_rows} ${t.totals_rows}"
+    let lists = "${std.text.join(t.columns, ",")} | ${std.text.join(t.totals, ",")} | ${std.text.join(ids, ",")}"
+    "table ${t.name} $numbers ${text_or(t.style)} $flags ${t.part} | $lists | ${say_filters(t.filter_rules, style)}"
+}
+
+priv fn say_slicer(s: sheet_model.Slicer) -> str {
+    let targets = match s.targets {
+        .None => "nothing"
+        .Table(name) => "table $name"
+        .Pivots(all) => {
+            let names: Vec<str> = []
+            for p in all { names.push("${p.sheet}!${p.name}") }
+            std.text.join(names, ", ")
+        }
+    }
+    let face = match s.face {
+        .Buttons(own) => {
+            let items: Vec<str> = []
+            for item in own.items { items.push("${item.text}${say_bits([item.chosen, item.empty])}") }
+            "${own.columns} ${small(own.row_height)} ${std.text.join(items, "|")}"
+        }
+        .Timeline(t) => {
+            let chosen = if t.chosen is .Some(days) { "${say_number(days.first)}-${say_number(days.last)}" } else { "-" }
+            "${t.level.name()} $chosen ${say_number(t.first)} ${say_number(t.end)} ${say_number(t.scroll)} ${t.date1904}"
+        }
+    }
+    let names = "${s.name} ${s.caption} ${s.shows_caption} ${text_or(s.style)} ${s.field}"
+    "$names [$targets] [$face] ${s.part} ${s.cache_part} ${text_or(s.obstacle)}"
+}
+
+priv fn push_settings(s: sheet_model.Sheet, style: QuoteStyle, mut out: Vec<str>) {
+    let visibility = match s.visibility {
+        .Visible => "Visible"
+        .Hidden => "Hidden"
+        .VeryHidden => "VeryHidden"
+    }
+    let part = if s.part.contains("/") { s.part.clone() } else { "-" }
+    out.push("sheet ${s.name} ${text_or(s.code_name)} $visibility $part")
+    let flags = say_bits([s.summary_above, s.summary_left, s.hide_gridlines, s.right_to_left, s.truncated])
+    let filter = if s.auto_filter is .Some(area) { "$area" } else { "-" }
+    let frozen = "${s.frozen_rows} ${s.frozen_cols}"
+    let sizes = "${small_or(s.default_col_width)} ${small_or(s.default_row_height)}"
+    out.push("sizes $sizes freeze $frozen $flags ${say_color(s.tab_color)} filter $filter ${say_filters(s.filter_rules, style)}")
+    for c in s.columns {
+        out.push("columns ${c.first} ${c.last} ${small_or(c.width)} ${c.hidden} ${c.level} ${c.collapsed} ${number_or(c.style)}")
+    }
+    let v = s.view
+    out.push("view ${number_or(v.zoom)} ${say_bits([v.hide_headings, v.hide_zeros, v.show_formulas])} ${text_or(v.mode)} ${v.top} ${v.left}")
+    let p = s.page
+    let turned = [p.landscape, p.gridlines, p.headings, p.center_horizontally, p.center_vertically, p.over_then_down, p.black_and_white, p.draft]
+    let fit = if p.fit is .Some(f) { "${f.across}x${f.down}" } else { "-" }
+    let m = p.margins
+    let margins = "${small(m.left)},${small(m.right)},${small(m.top)},${small(m.bottom)} ${small(m.header)},${small(m.footer)}"
+    let breaks = "${joined(p.row_breaks, ",")} ${joined(p.col_breaks, ",")}"
+    let words = "${quoted(p.header, style)} ${quoted(p.footer, style)}"
+    out.push("page ${p.paper} ${p.scale} $fit $margins ${say_bits(turned)} ${number_or(p.first_page)} $breaks $words")
+}
+
+priv fn push_sheet(s: sheet_model.Sheet, style: QuoteStyle, mut out: Vec<str>) {
+    push_settings(s, style, mut out)
+    if !s.merges.is_empty() { out.push("merges ${say_areas(s.merges)}") }
+    if s.protection is .Some(p) {
+        let allowed: Vec<str> = []
+        for i in 0..sheet_model.PROTECTION_PARTS.len() {
+            if p.allowed[i] { allowed.push(sheet_model.PROTECTION_PARTS[i].name.clone()) }
+        }
+        out.push("protection ${p.password.is_some()} ${std.text.join(allowed, ",")}")
+    }
+    for r in s.edit_ranges { out.push("range ${r.name} ${say_areas(r.areas)} ${r.has_password}") }
+    for t in s.tables { out.push(say_table(t, style)) }
+    for p in s.pivots { out.push("pivot ${p.name} ${p.area} ${p.part}") }
+    for r in s.conditional { out.push(say_rule(r)) }
+    for v in s.validations {
+        let flags = say_bits([v.ignore_blank, v.hide_dropdown, v.show_message, v.show_error])
+        let formulas = "${text_or(v.formula1)} ${text_or(v.formula2)}"
+        let words = "${quoted(v.title, style)} ${quoted(v.message, style)} ${quoted(v.error_title, style)} ${quoted(v.error, style)}"
+        out.push("validation ${say_areas(v.areas)} ${v.kind} ${v.operator} $formulas ${v.alert} $flags | $words")
+    }
+    for i in 0..s.drawings.len() + s.hidden_drawings.len() {
+        let d = if i < s.drawings.len() { s.drawings[i].clone() } else { s.hidden_drawings[i - s.drawings.len()].clone() }
+        let kind = match d.kind {
+            .Picture { part, .. } => "picture $part"
+            .Chart(chart) => "chart ${chart.view().plots.len()}"
+            .Shape(shape) => "shape ${shape.view().outline} ${quoted(shape.view().text, style)}"
+            .Slicer(slicer) => "slicer ${say_slicer(slicer.view())}"
+            .Other(what) => "other $what"
+        }
+        out.push("drawing ${d.name} ${d.anchor.start.row} ${d.anchor.start.col} $kind")
+    }
+    for b in s.buttons { out.push("button ${b.macro_name} ${quoted(b.text, style)} ${b.anchor.start.row} ${b.anchor.start.col} ${b.is_drawing}") }
+    for link in s.links { out.push("link ${link.area} ${link.text}") }
+    for link in s.link_tips { out.push("tip ${link.area} ${link.text}") }
+    for c in s.comments {
+        let talk: Vec<str> = []
+        for r in c.talk { talk.push("${r.author}: ${r.text} ${r.date} ${r.is_done}") }
+        let size = if c.size is .Some(own) { "${small(own.width)}x${small(own.height)}" } else { "-" }
+        out.push("comment ${c.row} ${c.col} ${c.author} ${quoted(c.text, style)} ${c.is_shown} $size | ${std.text.join(talk, " / ")}")
+    }
+    for place in s.rows.iter() {
+        let row = s.rows.row(place)
+        let flags = say_bits([row.custom_height, row.hidden, row.collapsed])
+        out.push("row ${place.number + 1} ${small_or(row.height)} $flags ${row.level} ${number_or(row.style)}")
+        for c in row.cells { out.push("${sheet_model.Area.cell(place.number, c.col.to_u32())} ${say_cell(s.rows, c, style)}") }
+    }
+}
+
+/// Everything about a workbook as lines of text.
+pub fn book_lines(book: sheet_model.Workbook, style: BookLineStyle) -> Vec<str> {
+    let out: Vec<str> = []
+    let colors = ""
+    for c in book.theme.colors { colors.push(sheet_parts.to_hex(c)) }
+    let theme = "${book.theme.major_font} ${book.theme.minor_font} $colors"
+    let styles = "${book.styles.len()} ${book.named_styles.len()}"
+    out.push("book ${book.date1904} ${book.active} ${text_or(book.code_name)} styles $styles theme $theme")
+    out.push("lock ${book.lock.structure} ${book.lock.password.is_some()}")
+    let texts: Vec<str> = []
+    for text in book.properties.texts { texts.push(text.clone()) }
+    out.push("texts ${quoted(std.text.join(texts, "|"), style.quote)}")
+    for p in book.properties.custom { out.push("property ${p.name} ${say_value(p.value, style.quote)}") }
+    for n in book.names { out.push("name ${n.name} ${number_or(n.sheet)} ${n.formula} ${n.hidden} ${n.comment}") }
+    for sheet in book.sheets { push_sheet(sheet, style.quote, mut out) }
+    match style.notes {
+        .KeepAll => for note in book.notes { out.push("note $note") }
+        .SkipDamagedText => for note in book.notes { if !note.starts_with("The file is damaged: the text") { out.push("note $note") } }
+    }
+    out
+}
+
+priv const PIECES: [str; 32] = [
+    "0", "-1", "1", "99999999999", "1e308", "NaN", "'", "[", "]", "#REF!", ";", "(", ")", "é", "",
+    " ", "A", "A.A1:A.C9", "$$A.$$B$$2", ".", ":", "true", "false", "1cm", "-5in", "#00ff00", "of:=",
+    "\"\"", "{", "|", "..", "&#10;",
+]
+
+/// One part of an OpenDocument fixture file.
+pub struct FilePart {
+    pub name: str,
+    pub text: str,
+}
+
+/// One of the files in `interop/sheet_ods/cases.txt`.
+pub struct FileCase {
+    pub name: str,
+    pub tables: str,
+    pub parts: Vec<FilePart>,
+}
+
+priv fn named_part(text: str) -> FilePart {
+    let end = text.find("\n") ?? text.len()
+    FilePart { name: text[0..end].clone(), text: text[std.num.min(end + 1, text.len())..text.len()].clone() }
+}
+
+/// Parses OpenDocument fixture cases from the contents of `cases.txt`.
+pub fn cases_in(all: str) -> Vec<FileCase> fails { std.NotFound } {
+    let out: Vec<FileCase> = []
+    for case in all[4..all.len() - 1].clone().split("\n=== ") {
+        let parts: Vec<FilePart> = []
+        for part in case.split("\n--- ") { parts.push(named_part(part)) }
+        let first = parts.remove(0)?
+        out.push(FileCase { name: first.name.clone(), tables: first.text.clone(), parts })
+    }
+    out
+}
+
+/// The OpenDocument cases normalized for Rust interop comparisons.
+pub fn ods_cases() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    cases_in(office_fixtures.ods_cases()?)?
+}
+
+/// The raw OpenDocument cases without replacing shape names.
+pub fn raw_ods_cases() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    cases_in(office_fixtures.text("interop/sheet_ods/cases.txt")?)?
+}
+
+/// The parts of an OpenDocument file.
+pub fn ods_parts(all: [FileCase], case: FileCase) -> Vec<FilePart> {
+    let automatic = all[1].tables.clone()
+    let out: Vec<FilePart> = [FilePart { name: "styles.xml", text: all[0].tables.clone() }]
+    let end = "</office:automatic-styles>"
+    for part in case.parts {
+        match part.name {
+            "automatic" => { automatic = automatic.replace(end, "${part.text}$end") }
+            "styles.xml" => { out[0].text = part.text.clone() }
+            _ => out.push(part.clone())
+        }
+    }
+    let text = "<office:document-content>$automatic<office:body><office:spreadsheet>${case.tables}</office:spreadsheet></office:body></office:document-content>"
+    out.push(FilePart { name: "content.xml", text })
+    out
+}
+
+priv fn bytes_of_hex(text: str) -> Vec<u8> {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        let high = digits.find(text[2 * i..2 * i + 1]) ?? 0
+        let low = digits.find(text[2 * i + 1..2 * i + 2]) ?? 0
+        out.push((high * 16 + low).to_u8())
+    }
+    out
+}
+
+/// Packs OpenDocument parts into a ZIP archive.
+pub fn ods_file(parts: [FilePart]) -> Vec<u8> fails { office_files.Error } {
+    let archive = office_files.ArchiveWriter.new()
+    for part in parts {
+        let content = if part.text.starts_with("hex:") {
+            bytes_of_hex(part.text[4..part.text.len()])
+        } else { std.bytes.of_str(part.text) }
+        archive.add(part.name, content, true)
+    }
+    archive.finish([])?
+}
+
+/// Numbers that look random and are the same in Rust.
+@derive(Copy)
+pub struct Noise {
+    pub state: u64,
+}
+
+pub fn Noise.pick(mut n: Noise, limit: u64) -> u64 {
+    n.state = (n.state * 1_103_515_245 + 12_345) & 0xFFFF_FFFF
+    (n.state >> 8) % limit
+}
+
+/// From where to where in a text.
+@derive(Copy)
+priv struct Stretch {
+    from: u64,
+    to: u64,
+}
+
+/// Where the values of attributes are, and where elements begin.
+priv struct Places {
+    values: Vec<Stretch>,
+    elements: Vec<u64>,
+}
+
+priv fn places_of(text: str) -> Places {
+    let out = Places { values: [], elements: [] }
+    let from: Option<u64> = .None
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        match from {
+            .None => {
+                if byte == '"' && at > 0 && text.byte(at - 1) == '=' {
+                    from = .Some(at + 1)
+                } else if byte == '<' { out.elements.push(at) }
+            }
+            .Some(start) => {
+                if byte == '"' {
+                    out.values.push(Stretch { from: start, to: at })
+                    from = .None
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `text` with `new` for the stretch.
+priv fn with_text(text: str, from: u64, to: u64, new: str) -> str { "${text[0..from]}$new${text[to..text.len()]}" }
+
+/// The text of a part, damaged as Rust does it.
+priv fn damaged_text(mut n: Noise, text: str) -> str {
+    let places = places_of(text)
+    let (values, elements) = (places.values, places.elements)
+    if values.is_empty() || elements.is_empty() { return text.clone() }
+    let kind = n.pick(12)
+    if kind <= 4 {
+        let place = values[n.pick(values.len())]
+        with_text(text, place.from, place.to, PIECES[n.pick(PIECES.len())])
+    } else if kind <= 7 {
+        let place = values[n.pick(values.len())]
+        let other = values[n.pick(values.len())]
+        with_text(text, place.from, place.to, text[other.from..other.to].clone())
+    } else if kind == 8 {
+        let place = values[n.pick(values.len())]
+        let at = if n.pick(2) == 0 { place.from } else { place.to }
+        with_text(text, at, at, PIECES[n.pick(12)])
+    } else if kind == 9 {
+        let at = values[n.pick(values.len())].from - 2
+        with_text(text, at, at, "x")
+    } else if kind == 10 {
+        let first = n.pick(elements.len())
+        let last = std.num.min(first + 2 * n.pick(3), elements.len() - 1)
+        let (from, to) = (elements[first], elements[last])
+        if n.pick(2) == 0 { with_text(text, from, from, text[from..to].clone()) } else { with_text(text, from, to, "") }
+    } else if n.pick(4) == 0 {
+        text[0..elements[n.pick(elements.len())]].clone()
+    } else {
+        let at = values[n.pick(values.len())].from
+        with_text(text, at, at, "é")
+    }
+}
+
+/// The parts of a damaged OpenDocument file.
+pub fn damaged_ods(all: [FileCase], seed: u64) -> Vec<FilePart> {
+    let noise = Noise { state: seed * 48271 + 11 }
+    let parts = ods_parts(all, all[2 + seed % (all.len() - 3)])
+    for _ in 0..noise.pick(5) + 1 {
+        let part = std.num.min(noise.pick(parts.len() + 2), parts.len() - 1)
+        parts[part].text = damaged_text(mut noise, parts[part].text)
+    }
+    parts
+}
+
+/// The `.xls` files used in interop tests: two that Excel made, and those of the tests in Rust.
+pub fn xls_files(all: std.json.Value) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let files: Vec<Vec<u8>> = [office_fixtures.bytes("workbook.xls")?, office_fixtures.bytes("macros.xls")?]
+    // Long runs of zeros and ones are short in the fixtures.
+    let zeros = ""
+    let ones = ""
+    for _ in 0..64 {
+        zeros.push("A")
+        ones.push("/")
+    }
+    for i in 2..all.len() {
+        let text = "${all.at(i)?.at(0)?.as_str() ?? ""}".replace("*", zeros).replace("-", ones)
+        files.push(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)
+    }
+    files
+}
+
+/// Damages the records of a workbook where they are in the file, as Rust does.
+pub fn damage_in_place(mut n: Noise, mut file: Vec<u8>, at: u64, length: u64) {
+    match n.pick(6) {
+        0 => {
+            let start = n.pick(length)
+            let size = std.num.min(n.pick(200), length - start)
+            for i in start..length { file[at + i] = if i + size < length { file[at + i + size] } else { 0 } }
+        }
+        1 => {
+            let start = n.pick(length - 4)
+            for i in 0..4 { file[at + start + i] = 255 }
+        }
+        2 => {
+            let start = n.pick(length)
+            let size = std.num.min(n.pick(200), length - start)
+            let kept = file[at + start..at + length - size].to_vec()
+            for i in 0..kept.len() { file[at + start + size + i] = kept[i] }
+        }
+        _ => {
+            for _ in 0..n.pick(8) + 1 {
+                let place = n.pick(length)
+                file[at + place] = n.pick(256).to_u8()
+            }
+        }
+    }
+}
+
+pub fn base64_of(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+
+/// Damages one binary part as Rust does.
+pub fn damage_binary(mut n: Noise, mut content: Vec<u8>) {
+    let length = content.len()
+    match n.pick(5) {
+        0 => content.truncate(n.pick(length))
+        1 => {
+            let at = n.pick(length - 4)
+            for i in 0..4 { content[at + i] = 255 }
+        }
+        2 => {
+            let at = n.pick(length)
+            let end = std.num.min(at + n.pick(200), length)
+            let changed = content[0..end].to_vec()
+            for i in at..length { changed.push(content[i]) }
+            let _ = std.mem.replace(mut content, changed)
+        }
+        _ => {
+            for _ in 0..n.pick(6) + 1 {
+                let at = n.pick(length)
+                content[at] = n.pick(256).to_u8()
+            }
+        }
+    }
+}
+
+/// A `.xlsb` workbook of the fixtures with damage.
+pub fn damaged_xlsb(whole: [u8], seed: u64) -> Vec<u8> fails { office_files.Error } {
+    let noise = Noise { state: seed * 48271 + 11 }
+    let package = office_files.Package.open(whole.to_vec(), .Sheet)?
+    let binary: Vec<str> = []
+    for name in package.names() { if name.ends_with(".bin") && !name.contains("vbaProject") { binary.push(name.clone()) } }
+    binary.sort()
+    for _ in 0..noise.pick(2) + 1 {
+        let part = binary[noise.pick(binary.len())].clone()
+        let content = package.read(part)?
+        if content.len() > 4 {
+            damage_binary(mut noise, mut content)
+            package.set(part, content)
+        }
+    }
+    package.save()?
+}
+
+/// A `.xls` workbook of the fixtures with damage.
+pub fn damaged_xls(files: [Vec<u8>], places: std.json.Value, seed: u64) -> Vec<u8> fails { std.NotFound } {
+    let noise = Noise { state: seed * 48271 + 11 }
+    let number = seed % files.len
+    let file = files[number].clone()
+    // Where the records of the workbook are.
+    let at = places.at(0)?.at(number)?.at(0)?.as_u64() ?? 0
+    let length = places.at(0)?.at(number)?.at(1)?.as_u64() ?? 0
+    for _ in 0..noise.pick(3) + 1 { damage_in_place(mut noise, mut file, at, length) }
+    file
+}

@@ -18,6 +18,7 @@ Package {
     test_caps: [.Fs]
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }
+        Dep { name: "sheet_fixtures", caps: [.Fs] }
         Dep { name: "sheet_files" }
     ]
 }

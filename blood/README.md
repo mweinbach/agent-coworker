@@ -125,6 +125,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `presentations/` | `presentations` | `crates/cowork-office/src/slides/`: `mod.rs`, `read.rs` | Done (`caps: []`). Presentations of all formats: opening, also with a password, text and answers for models, changes, new ones, pictures and PDF |
 | `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `doc_fixtures/` | `doc_fixtures` | New | Shared helpers for building and checking Word documents in tests. Only tests use it |
+| `sheet_fixtures/` | `sheet_fixtures` | New | Shared soundness and interop helpers for spreadsheet tests. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `tool_core/` | `tool_core` | `crates/cowork-tools/` | Tool definitions, argument validation, the turn context, approvals, cancellation and rich results |
 | `tool_catalog/` | `tool_catalog` | `crates/cowork-tools/` | Turn policies, credentials-free model capabilities, tool plans, instructions and read batches |

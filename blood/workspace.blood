@@ -49,6 +49,7 @@ Workspace {
         "drawing",
         "office_fixtures",
         "doc_fixtures",
+        "sheet_fixtures",
         "office_files",
         "code_pages",
         "office_locks",

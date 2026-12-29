@@ -1,0 +1,8 @@
+/// `sheet_fixtures`: shared soundness checks, workbook line formatting, and older-format test file helpers for spreadsheet tests.
+///
+/// Only tests use it:
+/// - [[what_is_wrong]] checks what Excel expects of a saved `.xlsx` file.
+/// - [[book_lines]] formats a workbook as lines of text matching the Rust interop tests.
+/// - [[ods_cases]], [[ods_parts]], [[ods_file]], [[damaged_ods]], [[xls_files]], [[damaged_xls]], and [[damaged_xlsb]] build
+///   and damage older-format fixture files identically to Rust.
+namespace sheet_fixtures

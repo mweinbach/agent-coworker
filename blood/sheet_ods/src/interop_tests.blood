@@ -3,12 +3,6 @@ namespace sheet_ods
 
 const INTEROP: str = "interop/sheet_ods/"
 
-const PIECES: [str; 32] = [
-    "0", "-1", "1", "99999999999", "1e308", "NaN", "'", "[", "]", "#REF!", ";", "(", ")", "é", "",
-    " ", "A", "A.A1:A.C9", "$$A.$$B$$2", ".", ":", "true", "false", "1cm", "-5in", "#00ff00", "of:=",
-    "\"\"", "{", "|", "..", "&#10;",
-]
-
 /// One part of a file.
 struct FilePart {
     name: str,
@@ -22,66 +16,37 @@ struct FileCase {
     parts: Vec<FilePart>,
 }
 
-/// A part of `cases.txt`: the first line and the rest.
-fn named_part(text: str) -> FilePart {
-    let end = text.find("\n") ?? text.len()
-    FilePart { name: text[0..end].clone(), text: text[std.num.min(end + 1, text.len())..text.len()].clone() }
+priv fn to_shared_parts(parts: [FilePart]) -> Vec<sheet_fixtures.FilePart> {
+    let out: Vec<sheet_fixtures.FilePart> = []
+    for part in parts { out.push(sheet_fixtures.FilePart { name: part.name.clone(), text: part.text.clone() }) }
+    out
 }
 
-/// The cases that become the same as in Rust.
-fn cases_for_rust() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } { cases_in(office_fixtures.ods_cases()?)? }
+priv fn from_shared_parts(parts: [sheet_fixtures.FilePart]) -> Vec<FilePart> {
+    let out: Vec<FilePart> = []
+    for part in parts { out.push(FilePart { name: part.name.clone(), text: part.text.clone() }) }
+    out
+}
 
-fn file_cases() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } { cases_in(office_fixtures.text("${INTEROP}cases.txt")?)? }
-
-fn cases_in(all: str) -> Vec<FileCase> fails { std.NotFound } {
+fn file_cases() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
     let out: Vec<FileCase> = []
-    for case in all[4..all.len() - 1].clone().split("\n=== ") {
-        let parts: Vec<FilePart> = []
-        for part in case.split("\n--- ") { parts.push(named_part(part)) }
-        let first = parts.remove(0)?
-        out.push(FileCase { name: first.name.clone(), tables: first.text.clone(), parts })
+    for case in sheet_fixtures.raw_ods_cases()? {
+        out.push(FileCase { name: case.name.clone(), tables: case.tables.clone(), parts: from_shared_parts(case.parts) })
     }
     out
 }
 
 /// The parts of an OpenDocument file.
 fn file_parts(all: [FileCase], case: FileCase) -> Vec<FilePart> {
-    let automatic = all[1].tables.clone()
-    let out: Vec<FilePart> = [FilePart { name: "styles.xml", text: all[0].tables.clone() }]
-    let end = "</office:automatic-styles>"
-    for part in case.parts {
-        match part.name {
-            "automatic" => { automatic = automatic.replace(end, "${part.text}$end") }
-            "styles.xml" => { out[0].text = part.text.clone() }
-            _ => out.push(part.clone())
-        }
+    let shared_all: Vec<sheet_fixtures.FileCase> = []
+    for item in all {
+        shared_all.push(sheet_fixtures.FileCase { name: item.name.clone(), tables: item.tables.clone(), parts: to_shared_parts(item.parts) })
     }
-    let text = "<office:document-content>$automatic<office:body><office:spreadsheet>${case.tables}</office:spreadsheet></office:body></office:document-content>"
-    out.push(FilePart { name: "content.xml", text })
-    out
+    let shared_case = sheet_fixtures.FileCase { name: case.name.clone(), tables: case.tables.clone(), parts: to_shared_parts(case.parts) }
+    from_shared_parts(sheet_fixtures.ods_parts(shared_all, shared_case))
 }
 
-fn bytes_of_hex(text: str) -> Vec<u8> {
-    let digits = "0123456789abcdef"
-    let out: Vec<u8> = []
-    for i in 0..text.len() / 2 {
-        let high = digits.find(text[2 * i..2 * i + 1]) ?? 0
-        let low = digits.find(text[2 * i + 1..2 * i + 2]) ?? 0
-        out.push((high * 16 + low).to_u8())
-    }
-    out
-}
-
-fn file_of(parts: [FilePart]) -> Vec<u8> fails { office_files.Error } {
-    let archive = office_files.ArchiveWriter.new()
-    for part in parts {
-        let content = if part.text.starts_with("hex:") {
-            bytes_of_hex(part.text[4..part.text.len()])
-        } else { std.bytes.of_str(part.text) }
-        archive.add(part.name, content, true)
-    }
-    archive.finish([])?
-}
+fn file_of(parts: [FilePart]) -> Vec<u8> fails { office_files.Error } { sheet_fixtures.ods_file(to_shared_parts(parts))? }
 
 /// A checksum. Of a very long part it is the one of its length and both of its ends.
 fn short_sum(bytes: [u8]) -> str {
@@ -178,11 +143,11 @@ fn parts_difference(file: [u8], notes: [str], all: std.json.Value, index: u64) -
 test "spreadsheets become the same workbooks as in Rust" {
     provide { std.sys.Host } {
         let all = office_fixtures.json("${INTEROP}workbooks.json")?
-        let cases = cases_for_rust()?
+        let cases = sheet_fixtures.ods_cases()?
         assert all.len() == cases.len() - 1
         let report = ""
         for i in 0..all.len() {
-            let file = if i == 0 { office_fixtures.bytes("workbook.ods")? } else { file_of(file_parts(cases, cases[i + 1]))? }
+            let file = if i == 0 { office_fixtures.bytes("workbook.ods")? } else { sheet_fixtures.ods_file(sheet_fixtures.ods_parts(cases, cases[i + 1]))? }
             let name = if i == 0 { "workbook.ods" } else { cases[i + 1].name.clone() }
             let entry = all.at(i)?
             let made = converted_as_rust(file) catch {
@@ -213,88 +178,6 @@ struct Noise {
 fn Noise.pick(mut n: Noise, limit: u64) -> u64 {
     n.state = (n.state * 1_103_515_245 + 12_345) & 0xFFFF_FFFF
     (n.state >> 8) % limit
-}
-
-/// From where to where in a text.
-@derive(Copy)
-struct Stretch {
-    from: u64,
-    to: u64,
-}
-
-/// Where the values of attributes are, and where elements begin.
-struct Places {
-    values: Vec<Stretch>,
-    elements: Vec<u64>,
-}
-
-fn places_of(text: str) -> Places {
-    let out = Places { values: [], elements: [] }
-    let from: Option<u64> = .None
-    for at in 0..text.len() {
-        let byte = text.byte(at)
-        match from {
-            .None => {
-                if byte == '"' && at > 0 && text.byte(at - 1) == '=' {
-                    from = .Some(at + 1)
-                } else if byte == '<' { out.elements.push(at) }
-            }
-            .Some(start) => {
-                if byte == '"' {
-                    out.values.push(Stretch { from: start, to: at })
-                    from = .None
-                }
-            }
-        }
-    }
-    out
-}
-
-/// `text` with `new` for the stretch.
-fn with_text(text: str, from: u64, to: u64, new: str) -> str { "${text[0..from]}$new${text[to..text.len()]}" }
-
-/// The text of a part, damaged as Rust does it.
-fn damaged_text(mut n: Noise, text: str) -> str {
-    let places = places_of(text)
-    let (values, elements) = (places.values, places.elements)
-    if values.is_empty() || elements.is_empty() { return text.clone() }
-    let kind = n.pick(12)
-    if kind <= 4 {
-        let place = values[n.pick(values.len())]
-        with_text(text, place.from, place.to, PIECES[n.pick(PIECES.len())])
-    } else if kind <= 7 {
-        let place = values[n.pick(values.len())]
-        let other = values[n.pick(values.len())]
-        with_text(text, place.from, place.to, text[other.from..other.to].clone())
-    } else if kind == 8 {
-        let place = values[n.pick(values.len())]
-        let at = if n.pick(2) == 0 { place.from } else { place.to }
-        with_text(text, at, at, PIECES[n.pick(12)])
-    } else if kind == 9 {
-        let at = values[n.pick(values.len())].from - 2
-        with_text(text, at, at, "x")
-    } else if kind == 10 {
-        let first = n.pick(elements.len())
-        let last = std.num.min(first + 2 * n.pick(3), elements.len() - 1)
-        let (from, to) = (elements[first], elements[last])
-        if n.pick(2) == 0 { with_text(text, from, from, text[from..to].clone()) } else { with_text(text, from, to, "") }
-    } else if n.pick(4) == 0 {
-        text[0..elements[n.pick(elements.len())]].clone()
-    } else {
-        let at = values[n.pick(values.len())].from
-        with_text(text, at, at, "é")
-    }
-}
-
-/// The parts of a damaged file.
-fn damaged_parts(all: [FileCase], seed: u64) -> Vec<FilePart> {
-    let noise = Noise { state: seed * 48271 + 11 }
-    let parts = file_parts(all, all[2 + seed % (all.len() - 3)])
-    for _ in 0..noise.pick(5) + 1 {
-        let part = std.num.min(noise.pick(parts.len() + 2), parts.len() - 1)
-        parts[part].text = damaged_text(mut noise, parts[part].text)
-    }
-    parts
 }
 
 /// A checksum of a new workbook and its notes.
@@ -332,13 +215,13 @@ fn is_better(made: sheet_older.Converted) -> bool fails { office_files.Error } {
 
 test "damaged spreadsheets become the same as in Rust" {
     provide { std.sys.Host } {
-        let cases = cases_for_rust()?
+        let cases = sheet_fixtures.ods_cases()?
         let sums = office_fixtures.json("${INTEROP}damaged.json")?
         assert sums.len() > 500
         let report = ""
         let spared: u64 = 0
         for i in 0..sums.len() {
-            let file = file_of(damaged_parts(cases, i))?
+            let file = sheet_fixtures.ods_file(sheet_fixtures.damaged_ods(cases, i))?
             let better = false
             let outcome = try {
                 let made = converted_as_rust(file)?

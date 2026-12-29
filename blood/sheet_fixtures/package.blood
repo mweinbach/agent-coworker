@@ -1,0 +1,15 @@
+/// `sheet_fixtures`: shared soundness checks, workbook line formatting, and older-format test file helpers for spreadsheet tests.
+///
+/// Only `test_deps` should name it.
+Package {
+    name: "sheet_fixtures"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+        Dep { name: "office_fixtures", caps: [.Fs] }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_parts" }
+    ]
+}

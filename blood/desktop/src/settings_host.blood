@@ -20,7 +20,15 @@ fn system_is_dark() -> bool needs { std.sys.Process } {
 
 /// What the accessibility settings of the system ask of every app.
 @derive(Copy,Eq)
-struct SystemEase { still: bool = false, stark: bool = false }
+struct SystemEase {
+    still: bool = false,
+    stark: bool = false,
+    /// The color behind chosen text on white paper.
+    mark: u32 = MARK_BLUE,
+}
+
+/// The color of chosen text on a Mac where nobody chose another one.
+const MARK_BLUE: u32 = 0xb3d7ff
 
 /// Whether things keep still, here or in the whole system.
 fn State.is_still(s: State) -> bool { s.pages.options.still || s.pages.ease.still }
@@ -29,11 +37,63 @@ fn State.is_still(s: State) -> bool { s.pages.options.still || s.pages.ease.stil
 fn State.is_stark(s: State) -> bool { s.contrast || s.pages.ease.stark }
 
 fn system_ease() -> SystemEase needs { std.sys.Process } {
-    match std.os.target() {
+    let mark = match std.os.target() {
+        .MacOs => mac_mark(setting_of("/usr/bin/defaults",["read","-g","AppleHighlightColor"]),setting_of("/usr/bin/defaults",["read","-g","AppleAccentColor"]))
+        .Windows => windows_mark(setting_of("reg",["query","HKCU\\Control Panel\\Colors","/v","Hilight"]))
+        _ => linux_mark(setting_of("gsettings",["get","org.gnome.desktop.interface","accent-color"]))
+    }
+    let ease = match std.os.target() {
         .MacOs => mac_ease(setting_of("/usr/bin/defaults",["read","com.apple.universalaccess"]))
         .Windows => windows_ease(setting_of("reg",["query","HKCU\\Control Panel\\Desktop","/v","UserPreferencesMask"]),setting_of("reg",["query","HKCU\\Control Panel\\Accessibility\\HighContrast","/v","Flags"]))
         _ => SystemEase { still: setting_of("gsettings",["get","org.gnome.desktop.interface","enable-animations"]).trim() == "false", stark: setting_of("gsettings",["get","org.gnome.desktop.a11y.interface","high-contrast"]).trim() == "true" }
     }
+    SystemEase { mark, ..ease }
+}
+
+/// The color for chosen text is said as shares of red, green and blue with a name. Without one it goes by the accent color.
+priv fn mac_mark(chosen: str, accent: str) -> u32 {
+    let parts = chosen.trim().replace("\"","").split(" ")
+    if parts.len() >= 3 {
+        let rgb: u32 = 0
+        let good = true
+        for i in 0..3u64 {
+            let .Ok(share) = try std.num.parse_f64(parts[i]) else { good = false; break }
+            rgb = (rgb << 8) | std.f64.round(std.num.clamp(share,0.0,1.0)*255.0).to_u64().to_u32()
+        }
+        if good { return rgb }
+    }
+    match accent.trim() { "-1" => 0xd8d8dc, "0" => 0xffbbb8, "1" => 0xffdfb3, "2" => 0xffefb0, "3" => 0xc0f6ad, "5" => 0xf7d4ff, "6" => 0xffbfd2, _ => MARK_BLUE }
+}
+
+/// Windows says the color for white text on it. Behind the black text of a page it is lighter, as in the PDF viewer of Edge.
+priv fn windows_mark(said: str) -> u32 {
+    let rgb: u32 = 0
+    if !said.contains("REG_SZ") { return paler(0x0078d7) }
+    let parts = said.split("REG_SZ")[1].trim().split(" ")
+    if parts.len() != 3 { return paler(0x0078d7) }
+    for part in parts {
+        let share: Option<u64> = try std.num.parse_u64(part.trim())
+        let .Some(n) = share else { return paler(0x0078d7) }
+        rgb = (rgb << 8) | std.num.min(n,255).to_u32()
+    }
+    paler(rgb)
+}
+
+priv fn linux_mark(said: str) -> u32 {
+    paler(match said.trim().replace("'","") { "teal" => 0x2190a4, "green" => 0x3a944a, "yellow" => 0xc88800, "orange" => 0xed5b00, "red" => 0xe62d42, "pink" => 0xd56199, "purple" => 0x9141ac, "slate" => 0x6f8396, _ => 0x3584e4 })
+}
+
+/// Much of the way to white.
+priv fn paler(rgb: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32,8,0] { let c = (rgb >> shift) & 255; out = (out << 8) | (255-(255-c)*2/5) }
+    out
+}
+
+test "the color of chosen text is that of the system" {
+    assert mac_mark("0.968627 0.831373 1.000000 Purple\n","4\n") == 0xf7d4ff && mac_mark("","") == MARK_BLUE && mac_mark("","0\n") == 0xffbbb8 && mac_mark("odd words here","4") == MARK_BLUE
+    assert windows_mark("\r\nHKEY_CURRENT_USER\\Control Panel\\Colors\r\n    Hilight    REG_SZ    0 120 215\r\n\r\n") == 0x99c9ef && windows_mark("") == 0x99c9ef
+    assert linux_mark("'blue'\n") == linux_mark("") && linux_mark("'red'\n") != linux_mark("")
 }
 
 priv fn setting_of(move program: str, move args: Vec<str>) -> str needs { std.sys.Process } {

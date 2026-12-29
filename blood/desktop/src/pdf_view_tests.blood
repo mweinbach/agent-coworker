@@ -87,6 +87,115 @@ test "words of a PDF are chosen and copied, and links go to pages and ask before
     }
 }
 
+/// The place in the pane of a character of these words on a page, at a share of its width.
+priv fn PdfTry.at_words(t: PdfTry, page: u64, words: str, into: u64, share: f64) -> (f32,f32) {
+    let d: view PdfDoc = t.s.pdf.doc[0]
+    let .Some(layer) = d.layer_of(page) else { assert false; return (0.0,0.0) }
+    let at = layer.text.find(words) catch { NotFound {} => 0 }
+    let c = layer.chars[layer.char_at(at+into)].rect
+    let spot = d.spot(page)
+    ((spot.x+(c.x+c.w*share)*d.scale).to_f32(),(spot.y+(c.y+c.h/2.0)*d.scale).to_f32())
+}
+
+priv fn PdfTry.chosen(mut t: PdfTry) -> str needs { std.sys.Clock } {
+    t.s.copy_request = .None
+    t.does(.Copy)
+    std.mem.take(mut t.s.copy_request) ?? ""
+}
+
+priv fn PdfTry.click(mut t: PdfTry, at: (f32,f32), clicks: u32 = 1, extends: bool = false) needs { std.sys.Clock } {
+    let (x,y) = at
+    t.does(.Press { x, y, clicks, extends })
+    t.does(.Release)
+}
+
+test "a press with Shift chooses from where the last one was, again and again" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.click(t.at_words(0,"showed us",0,0.1))
+        assert t.chosen() == ""
+        t.click(t.at_words(0,"showed us",8,0.9),1,true)
+        assert t.chosen() == "showed us" && t.s.marks.quiet
+        // To the other side of where it began.
+        t.click(t.at_words(0,"Films",0,0.1),1,true)
+        assert t.chosen() == "Films"
+        // After a double click by words.
+        t.click(t.at_words(0,"showed us",2,0.5),2)
+        t.click(t.at_words(0,"rooms",1,0.5),1,true)
+        assert t.chosen() == "showed us two rooms"
+        t.click(t.at_words(0,"Finch",1,0.5),1,true)
+        assert t.chosen() == "Finch Films showed"
+        t.click(t.at_words(0,"Finch",1,0.5),3)
+        assert t.chosen().starts_with("Finch Films showed") && t.chosen().ends_with("for a week.")
+    }
+}
+
+test "Shift and the arrow keys make a selection in a PDF longer and shorter" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.click(t.at_words(0,"Films",1,0.5),2)
+        t.does(.Reach { by: .Word, forward: true })
+        assert t.chosen() == "Films showed"
+        t.does(.Reach { by: .Letter, forward: false })
+        assert t.chosen() == "Films showe"
+        t.does(.Reach { by: .Word, forward: false })
+        t.does(.Reach { by: .Word, forward: false })
+        t.does(.Reach { by: .Word, forward: false })
+        assert t.chosen() == "Finch Films"
+        t.click(t.at_words(0,"Finch",0,0.1))
+        t.does(.Reach { by: .Line, forward: true })
+        assert t.chosen().starts_with("Finch Films") && t.chosen().ends_with("for a week.")
+        t.does(.Reach { by: .Line, forward: false })
+        assert t.chosen() == ""
+        // Over the end of the page.
+        t.does(.All)
+        assert t.chosen().contains("Studio visit") && t.chosen().contains("from 9 to 5.")
+        let shift = ui.Mods { shift: true }
+        assert t.s.pdf.doc[0].reach_key(.Right,shift) is .Some(.Reach { by: .Letter, forward: true }) && t.s.pdf.doc[0].reach_key(.Right,ui.Mods {}).is_none()
+        t.does(.Escape)
+        assert t.s.pdf.doc[0].reach_key(.Right,shift).is_none()
+    }
+}
+
+test "a drag held beyond the edge moves the pages along, and the pointer shows where text is" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        let (x,y) = t.at_words(0,"showed us",0,0.1)
+        assert t.s.pdf.doc[0].over(x,y) == .Text && t.s.pdf.doc[0].over(x,t.at_words(0,"Rooms",0,0.5).1+400.0) == .Nothing
+        let (lx,ly) = t.at_words(0,"the photos",2,0.5)
+        assert t.s.pdf.doc[0].over(lx,ly) == .Link
+        t.does(.Press { x, y, clicks: 1, extends: false })
+        t.does(.Pull)
+        assert t.s.pdf.doc[0].top == 0.0
+        t.does(.Drag { x, y: 730.0 })
+        let first = t.s.pdf.doc[0].top
+        assert first > 0.0 && t.s.pdf.doc[0].pulls()
+        for _ in 0..40 { t.does(.Pull) }
+        assert t.s.pdf.doc[0].top > first+600.0 && t.s.pdf.doc[0].range is .Some(r) && r.to.page > 0
+        t.does(.Release)
+        assert !t.s.pdf.doc[0].pulls()
+    }
+}
+
+test "the menu of a PDF is about what is under the pointer" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        let (x,y) = t.at_words(0,"showed us",2,0.5)
+        t.s.pdf.doc[0].choose_under(x,y)
+        assert t.chosen() == "showed"
+        // What is chosen already stays.
+        t.click(t.at_words(0,"Films",1,0.5),3)
+        let line = t.chosen()
+        t.s.pdf.doc[0].choose_under(x,y)
+        assert t.chosen() == line && line != "showed"
+        let (lx,ly) = t.at_words(0,"the photos",2,0.5)
+        t.does(.Menu { x: lx, y: ly, at: ui.Rect.new(40.0,40.0,0.0,0.0) })
+        assert t.s.popup.is_open() && t.s.popup.items.any({ i => i.label == "Copy link" })
+        t.does(.CopyLink("https://example.com/rooms"))
+        assert t.s.copy_request == .Some("https://example.com/rooms")
+    }
+}
+
 test "marks can be undone, and saving writes them unless the file changed" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("pdf-view-")?

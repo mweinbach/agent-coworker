@@ -1,0 +1,158 @@
+/// Choosing text in a PDF as the viewer of the system does: where a selection began, how the keyboard makes it longer, and what
+/// a menu is about.
+namespace desktop
+
+/// What the last press chose, and whether it chose by characters, words or lines. A press with Shift goes on from there.
+@derive(Copy)
+struct PdfHold { at: PdfRange, grain: u32 }
+
+/// How far Shift and an arrow go.
+@derive(Copy,Eq)
+enum PdfReach { Letter, Word, Line }
+
+/// How often the pages move along while the pointer is held beyond their edge, in milliseconds.
+const PULL_EVERY: i64 = 30
+
+fn earlier(a: PdfPlace, b: PdfPlace) -> bool { a.page < b.page || (a.page == b.page && a.at < b.at) }
+
+/// From one of two chosen pieces to the end of the other, or none when there is nothing between them.
+fn reach_over(a: PdfRange, b: PdfRange) -> Option<PdfRange> {
+    let from = if earlier(b.from,a.from) { b.from } else { a.from }
+    let to = if earlier(a.to,b.to) { b.to } else { a.to }
+    if earlier(from,to) { .Some(PdfRange { from, to }) } else { .None }
+}
+
+/// Whether there is text at a place of the pane, or so near that a press there chooses it.
+fn PdfDoc.on_text(d: PdfDoc, x: f32, y: f32) -> bool {
+    if d.tops.is_empty() { return false }
+    let (page,px,py) = d.place(x,y)
+    let .Some(layer) = d.layer_of(page) else { return false }
+    let .Some(i) = layer.near(px,py) else { return false }
+    let c = layer.chars[i].rect
+    let size = std.num.min(c.h,if c.h > c.w*4.0 { c.h } else { std.num.max(c.w,c.h) })
+    px >= c.x-size*0.4 && px <= c.x+c.w+size*0.4 && py >= c.y-size*0.1 && py <= c.y+c.h+size*0.1
+}
+
+/// Whether a place of the pane is in the chosen text.
+fn PdfDoc.in_range(d: PdfDoc, x: f32, y: f32) -> bool {
+    let .Some(r) = d.range else { return false }
+    let (page,px,py) = d.place(x,y)
+    if page < r.from.page || page > r.to.page { return false }
+    let .Some(layer) = d.layer_of(page) else { return false }
+    layer.lines(if page == r.from.page { r.from.at } else { 0 },if page == r.to.page { r.to.at } else { std.u64.MAX })
+        .any({ l => px >= l.x && px <= l.x+l.w && py >= l.y && py <= l.y+l.h })
+}
+
+/// Before a menu opens on a Mac, the word under the pointer is chosen, unless the pointer is on what is chosen already.
+fn PdfDoc.choose_under(mut d: PdfDoc, x: f32, y: f32) {
+    if d.is_noting || d.in_range(x,y) || !d.on_text(x,y) { return }
+    let .Some(word) = d.piece_at(x,y,2) else { return }
+    d.range = .Some(word)
+    d.hold = .Some(PdfHold { at: word, grain: 2 })
+}
+
+/// Makes the selection longer or shorter at the end that isn't where it began.
+fn PdfDoc.reach(mut d: PdfDoc, by: PdfReach, forward: bool) {
+    let start = if d.hold is .Some(h) { h.at } else if d.range is .Some(r) { PdfRange { from: r.from, to: r.from } } else { return }
+    let r = d.range ?? start
+    // On the first word itself, either end can go on.
+    let is_after = if r == start { forward } else { !earlier(r.from,start.from) }
+    let end = if is_after { r.to } else { r.from }
+    let now = d.reached(end,is_after,by,forward)
+    d.range = reach_over(start,PdfRange { from: now, to: now })
+    d.hold = .Some(PdfHold { at: start, grain: 1 })
+    d.show_place(now)
+}
+
+/// The place that is one step on. `is_after` says that it belongs to the character before it, which matters at the end of a line.
+priv fn PdfDoc.reached(d: PdfDoc, from: PdfPlace, is_after: bool, by: PdfReach, forward: bool) -> PdfPlace {
+    let .Some(layer) = d.layer_of(from.page) else { return from }
+    let n = layer.chars.len()
+    let at = std.num.min(from.at,n)
+    if by == .Line {
+        let i = if is_after && at > 0 { at-1 } else { std.num.min(at,std.num.max(n,1)-1) }
+        if n == 0 { return d.beyond(from.page,forward) }
+        let x = if is_after && at > 0 { layer.chars[i].rect.x+layer.chars[i].rect.w } else { layer.chars[i].rect.x }
+        let (first,last) = layer.line_at(i)
+        if forward && last < n { return PdfPlace { page: from.page, at: layer.nearest_in(last,x) } }
+        if !forward && first > 0 { return PdfPlace { page: from.page, at: layer.nearest_in(first-1,x) } }
+        let next = d.beyond(from.page,forward)
+        if next.page == from.page { return next }
+        let .Some(other) = d.layer_of(next.page) else { return next }
+        if other.chars.is_empty() { return next }
+        return PdfPlace { page: next.page, at: other.nearest_in(if forward { 0 } else { other.chars.len()-1 },x) }
+    }
+    if forward && at >= n || !forward && at == 0 { return d.beyond(from.page,forward) }
+    if by == .Letter { return PdfPlace { page: from.page, at: if forward { at+1 } else { at-1 } } }
+    let i = at
+    if forward {
+        while i < n && layer.is_blank(i) { i += 1 }
+        return PdfPlace { page: from.page, at: if i < n { let (_,to) = layer.word_at(i); to } else { n } }
+    }
+    while i > 0 && layer.is_blank(i-1) { i -= 1 }
+    PdfPlace { page: from.page, at: if i > 0 { let (first,_) = layer.word_at(i-1); first } else { 0 } }
+}
+
+/// The nearest place of the next page with text or the one before, or the end of this one when there is none.
+priv fn PdfDoc.beyond(d: PdfDoc, page: u64, forward: bool) -> PdfPlace {
+    let count = if d.layer_of(page) is .Some(layer) { layer.chars.len() } else { 0 }
+    if forward { return if page+1 < d.status.pages.len() { PdfPlace { page: page+1, at: 0 } } else { PdfPlace { page, at: count } } }
+    if page == 0 { return PdfPlace { page, at: 0 } }
+    PdfPlace { page: page-1, at: if d.layer_of(page-1) is .Some(layer) { layer.chars.len() } else { std.u64.MAX } }
+}
+
+/// The place between two characters in the line of character `i` that is nearest to `x`.
+priv fn pdf_tools.PageLayer.nearest_in(p: pdf_tools.PageLayer, i: u64, x: f64) -> u64 {
+    let (first,last) = p.line_at(i)
+    let best = first
+    let least = std.f64.INFINITY
+    for k in first..last {
+        let c = p.chars[k].rect
+        if std.f64.abs(c.x-x) < least { least = std.f64.abs(c.x-x); best = k }
+        if k+1 == last && std.f64.abs(c.x+c.w-x) < least { best = last }
+    }
+    best
+}
+
+/// Brings a place of the text into view.
+priv fn PdfDoc.show_place(mut d: PdfDoc, to: PdfPlace) {
+    let spot = d.spot(to.page)
+    let at = if d.layer_of(to.page) is .Some(layer) && !layer.chars.is_empty() { layer.chars[std.num.min(to.at,layer.chars.len()-1)].rect } else { drawing.Rect.new(0.0,0.0,1.0,12.0) }
+    let (y,h) = (spot.y+at.y*d.scale,at.h*d.scale)
+    let (x,w) = (spot.x+at.x*d.scale,at.w*d.scale)
+    let (high,wide) = (d.pane.h.to_f64(),d.pane.w.to_f64())
+    if y < 12.0 { d.top += y-12.0 } else if y+h > high-12.0 { d.top += y+h-high+12.0 }
+    if x < 12.0 { d.left += x-12.0 } else if x+w > wide-12.0 { d.left += x+w-wide+12.0 }
+    d.scrolled()
+}
+
+/// Whether the pointer is held beyond the upper or lower edge of the pages, which move along then.
+fn PdfDoc.pulls(d: PdfDoc) -> bool { d.press is .Some(p) && p.is_moved && !p.on_field && (p.to_y < 0.0 || p.to_y > d.pane.h) }
+
+/// What Shift and a key do to the selection. Everything else, and typing into a field, goes on as before.
+fn PdfDoc.reach_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
+    if !m.shift || d.entry.is_some() || (d.range.is_none() && d.hold.is_none()) { return .None }
+    let mac = std.os.macos()
+    if if mac { m.cmd || m.ctrl } else { m.cmd || m.opt } { return .None }
+    let side: PdfReach = if if mac { m.opt } else { m.ctrl } { .Word } else { .Letter }
+    match key {
+        .Left => .Some(.Reach { by: side, forward: false })
+        .Right => .Some(.Reach { by: side, forward: true })
+        .Up => .Some(.Reach { by: .Line, forward: false })
+        .Down => .Some(.Reach { by: .Line, forward: true })
+        _ => .None
+    }
+}
+
+/// Whether a place is on the pin of a note, which lies over the text.
+fn PdfDoc.on_pin(d: PdfDoc, x: f32, y: f32) -> bool {
+    for spot in d.shown(0.0) {
+        let .Some(layer) = d.layer_of(spot.index) else { continue }
+        for note in layer.notes {
+            if note.kind != "Text" { continue }
+            let at = d.pin(spot,note)
+            if x >= at.x && y >= at.y && x <= at.x+at.w && y <= at.y+at.h { return true }
+        }
+    }
+    false
+}

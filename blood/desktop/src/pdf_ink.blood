@@ -1,0 +1,162 @@
+/// The pages of a PDF without their white paper, so that a selection lies under the text as it does in the viewers of the system.
+///
+/// A drawn page has no see-through places. [[ink_of]] takes the white out of it: what is left looks the same over white, and over
+/// a colored ground the letters stay as dark as they were. Where a page has a dark or colored ground of its own, a selection under
+/// it would not show. [[PdfCover]] knows these places, and the selection is drawn over them too.
+namespace desktop
+
+/// The side of a square whose cover is known, in pixels.
+priv const COVER_CELL: u64 = 8
+/// From this cover on, of 255, what lies under a page can't be seen well. Bold text has less, and a colored ground more.
+priv const COVERED: u64 = 150
+
+/// How much of a drawn strip hides what is under it, for each square of [[COVER_CELL]] pixels.
+struct PdfCover { wide: u64 = 0, cells: Vec<u8> = [] }
+
+priv fn light_of(byte: u64) -> f64 {
+    let c = byte.to_f64()/255.0
+    if c <= 0.04045 { c/12.92 } else { std.f64.pow((c+0.055)/1.055,2.4) }
+}
+
+/// The byte for a share of light. The steps of the table are fine enough for all but the very darkest colors.
+priv const LIGHT_STEPS: u64 = 4096
+
+priv fn shade_of(light: f64) -> u8 {
+    let c = if light <= 0.0031308 { light*12.92 } else { 1.055*std.f64.pow(light,1.0/2.4)-0.055 }
+    std.f64.round(std.num.clamp(c,0.0,1.0)*255.0).to_u64().to_u8()
+}
+
+/// Takes the white out of a picture that covers its whole ground. The window blends in linear light, and so does this.
+fn ink_of(mut picture: drawing.Picture) -> PdfCover {
+    let (width,height) = (picture.width,picture.height)
+    let wide = (width+COVER_CELL-1)/COVER_CELL
+    let tall = (height+COVER_CELL-1)/COVER_CELL
+    let light: Vec<f64> = [light_of(i) for i in 0..256u64]
+    let bytes: Vec<u8> = [shade_of(i.to_f64()/LIGHT_STEPS.to_f64()) for i in 0..LIGHT_STEPS+1]
+    let sums: Vec<u64> = Vec.filled(wide*tall,0u64)
+    let px = picture.rgba.items.slice_mut(0,width*height*4)
+    for y in 0..height {
+        let row = (y/COVER_CELL)*wide
+        for x in 0..width {
+            let i = (y*width+x)*4
+            let (r,g,b) = (px[i].to_u64(),px[i+1].to_u64(),px[i+2].to_u64())
+            let least = std.num.min(r,std.num.min(g,b))
+            if least == 255 { px[i] = 0u8; px[i+1] = 0u8; px[i+2] = 0u8; px[i+3] = 0u8; continue }
+            let cover = std.num.min(std.f64.ceil((1.0-light[least])*255.0-0.000001).to_u64(),255)
+            sums[row+x/COVER_CELL] += cover
+            px[i+3] = cover.to_u8()
+            if cover == 255 { continue }
+            let a = cover.to_f64()/255.0
+            // What the color has to be so that it and the white that shines through make the one of the page.
+            px[i] = bytes[(std.num.max(light[r]-1.0+a,0.0)/a*LIGHT_STEPS.to_f64()+0.5).to_u64()]
+            px[i+1] = if g == r { px[i] } else { bytes[(std.num.max(light[g]-1.0+a,0.0)/a*LIGHT_STEPS.to_f64()+0.5).to_u64()] }
+            px[i+2] = if b == r { px[i] } else { bytes[(std.num.max(light[b]-1.0+a,0.0)/a*LIGHT_STEPS.to_f64()+0.5).to_u64()] }
+        }
+    }
+    let cells: Vec<u8> = Vec.with_capacity(sums.len())
+    for i in 0..sums.len() {
+        let w = std.num.min(COVER_CELL,width-(i%wide)*COVER_CELL)
+        let h = std.num.min(COVER_CELL,height-(i/wide)*COVER_CELL)
+        cells.push((sums[i]/(w*h)).to_u8())
+    }
+    PdfCover { wide, cells }
+}
+
+/// The parts of a stretch of a line, in pixels of the strip, that a selection has to lie over because it can't be seen under them.
+fn PdfCover.hidden_in(c: PdfCover, x: f64, y: f64, w: f64, h: f64) -> Vec<(f64,f64)> {
+    let out: Vec<(f64,f64)> = []
+    if c.wide == 0 || w <= 0.0 || h <= 0.0 || x+w <= 0.0 || y+h <= 0.0 { return out }
+    let side = COVER_CELL.to_f64()
+    let tall = c.cells.len()/c.wide
+    let (top,low) = ((std.num.max(y,0.0)/side).to_u64(),std.num.min(std.f64.ceil((y+h)/side).to_u64(),tall))
+    if top >= low { return out }
+    // Pieces of about the height of the line, so that one letter doesn't decide.
+    let count = std.num.max(std.f64.round(w/std.num.max(h,2.0*side)).to_u64(),1)
+    let step = w/count.to_f64()
+    for i in 0..count {
+        let from = x+i.to_f64()*step
+        if from+step <= 0.0 { continue }
+        let (left,right) = ((std.num.max(from,0.0)/side).to_u64(),std.num.min(std.f64.ceil((from+step)/side).to_u64(),c.wide))
+        if left >= right { continue }
+        let sum: u64 = 0
+        for row in top..low { for at in left..right { sum += c.cells[row*c.wide+at].to_u64() } }
+        if sum < COVERED*(low-top)*(right-left) { continue }
+        if !out.is_empty() {
+            let (start,size) = out[out.len()-1]
+            if std.f64.abs(start+size-from) < 0.01 { out[out.len()-1] = (start,size+step); continue }
+        }
+        out.push((from,step))
+    }
+    out
+}
+
+/// A colored ground behind text of the page, in points of the pane.
+@derive(Copy)
+struct PdfGround { page: u64, at: ui.Rect, rgb: u32, radius: f32 = 0.0 }
+
+/// What lies over a place whose own ground hides the selection: the same hue, but strong, so that it shows on dark and on light
+/// grounds, and neither dark nor light letters fade.
+fn veil_of(rgb: u32) -> ui.Color {
+    let out: u32 = 0
+    for shift in [16u32,8,0] { out = (out << 8) | (255-std.num.min((255-((rgb >> shift) & 255))*10/3,255)) }
+    ui.Color.from_rgb(out,0.4)
+}
+
+/// The selection and the hits of a search on the pages in view, from the back to the front.
+fn PdfDoc.grounds(d: PdfDoc, spots: Vec<PageSpot>, mark: u32) -> Vec<PdfGround> {
+    let out: Vec<PdfGround> = []
+    for spot in spots {
+        let .Some(layer) = d.layer_of(spot.index) else { continue }
+        if d.range is .Some(r) && spot.index >= r.from.page && spot.index <= r.to.page {
+            for line in layer.lines(if spot.index == r.from.page { r.from.at } else { 0 },if spot.index == r.to.page { r.to.at } else { std.u64.MAX }) {
+                let at = pdf_place(d,spot,line,0.0)
+                if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
+                out.push(PdfGround { page: spot.index, at, rgb: mark })
+            }
+        }
+        let .Some(find) = d.find else { continue }
+        for i in find.first_on(spot.index)..find.found.len() {
+            let hit = find.found[i]
+            if hit.page != spot.index { break }
+            for line in layer.lines(hit.from,hit.to) {
+                let at = pdf_place(d,spot,line,1.0)
+                if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
+                out.push(PdfGround { page: spot.index, at, rgb: if i == find.at { 0xffceb8 } else { 0xffeac8 }, radius: 2.0 })
+            }
+        }
+    }
+    out
+}
+
+/// The first hit on this page or a later one. They are sorted, and a document can have many.
+fn PdfFind.first_on(f: PdfFind, page: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.found.len()
+    while lo < hi { let mid = (lo+hi)/2; if f.found[mid].page < page { lo = mid+1 } else { hi = mid } }
+    lo
+}
+
+test "the ink of a page looks the same over white and leaves white places open" {
+    let rgba: Vec<u8> = [255,255,255,255, 0,0,0,255, 128,128,128,255, 250,251,252,255, 255,240,120,255, 30,60,200,255, 255,255,0,255, 254,255,255,255]
+    let picture = drawing.Picture { width: 8, height: 1, rgba: rgba.clone() }
+    let _ = ink_of(mut picture)
+    assert picture.rgba[3] == 0u8 && picture.rgba[7] == 255u8 && picture.rgba[11] < 230u8
+    for i in 0..8u64 {
+        let a = picture.rgba[i*4+3].to_f64()/255.0
+        for k in 0..3u64 {
+            let seen = shade_of(light_of(picture.rgba[i*4+k].to_u64())*a+1.0-a)
+            assert std.i64.abs(seen.to_i64()-rgba[i*4+k].to_i64()) <= 1
+        }
+    }
+}
+
+test "a dark ground hides what lies under it, and a line of text does not" {
+    let rgba: Vec<u8> = []
+    // White with some black on the left, all dark on the right.
+    for _ in 0..16u64 { for x in 0..64u64 { let c: u8 = if x >= 32 { 20 } else if x%4 == 0 { 0 } else { 255 }; for _ in 0..3u64 { rgba.push(c) }; rgba.push(255u8) } }
+    let picture = drawing.Picture { width: 64, height: 16, rgba: move rgba }
+    let cover = ink_of(mut picture)
+    assert cover.hidden_in(0.0,0.0,32.0,16.0).is_empty()
+    assert cover.hidden_in(0.0,0.0,64.0,16.0) == [(32.0,32.0)]
+    assert cover.hidden_in(0.0,40.0,64.0,16.0).is_empty() && (PdfCover {}).hidden_in(0.0,0.0,9.0,9.0).is_empty()
+}

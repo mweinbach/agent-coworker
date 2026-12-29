@@ -782,17 +782,20 @@ test "code_mode search forwards structured options, filters unknown keys, and va
             r#"
             const byStr = await tools.search("gmail");
             const byNs = await tools.search({ namespace: "executor", limit: 25, offset: 5, includeSchema: false, extra: "drop" });
+            const byNsNullQuery = await tools.search({ query: null, namespace: "executor" });
+            const byNsNumQuery = await tools.search({ query: 123, namespace: "executor" });
             const bads: string[] = [];
             for (const fn of [
               () => tools.search(),
               () => tools.search({}),
               () => tools.search({ namespace: "   " }),
               () => tools.search({ namespace: "\u00a0" }),
+              () => tools.search({ query: 123 }),
               () => tools.search(123 as any),
             ]) {
               try { await fn(); bads.push("ok"); } catch (e) { bads.push(String(e.message)); }
             }
-            return { byStr, byNs, bads };
+            return { byStr, byNs, byNsNullQuery, byNsNumQuery, bads };
             "#,
             CodeModeOptions.default(),
         )?
@@ -800,6 +803,13 @@ test "code_mode search forwards structured options, filters unknown keys, and va
         let want_ns = r#"{"includeSchema":false,"limit":25,"namespace":"executor","offset":5,"query":"*"}"#
         if canonicalize_json(res.value.get("byNs")?) != want_ns {
             failures.push("byNs: ${canonicalize_json(res.value.get("byNs")?)}")
+        }
+        let want_ns_default = r#"{"namespace":"executor","query":"*"}"#
+        if canonicalize_json(res.value.get("byNsNullQuery")?) != want_ns_default {
+            failures.push("byNsNullQuery: ${canonicalize_json(res.value.get("byNsNullQuery")?)}")
+        }
+        if canonicalize_json(res.value.get("byNsNumQuery")?) != want_ns_default {
+            failures.push("byNsNumQuery: ${canonicalize_json(res.value.get("byNsNumQuery")?)}")
         }
         let bads = res.value.get("bads")?
         for i in 0..bads.len() {

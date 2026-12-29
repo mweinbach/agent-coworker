@@ -512,9 +512,14 @@ priv fn cm_search_payload(args: Vec<ps.Value>) -> Result<std.json.Value, str> {
     if !has_query && !has_namespace {
         return .Err("tools.search requires a string query or an options object with query/namespace")
     }
-    if seen.get_cloned("query") is .None {
-        out_keys.push("query")
-        out_vals.push(std.json.Value.Str { value: "*" })
+    if !has_query {
+        let default_query = std.json.Value.Str { value: "*" }
+        if seen.get_cloned("query") is .Some(pos) {
+            std.buf.set(mut out_vals, pos, move default_query)
+        } else {
+            out_keys.push("query")
+            out_vals.push(move default_query)
+        }
     }
     .Ok(std.json.Value.Object { keys: move out_keys, values: move out_vals })
 }

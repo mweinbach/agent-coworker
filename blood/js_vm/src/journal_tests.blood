@@ -290,7 +290,10 @@ test "journal read and append enforce size bounds, regular files, and symlink re
         }
 
         let link = std.path.join_in(flavor, tmp.path(), "link.jsonl")
-        if std.os.target() is .Windows { return }
+        if std.os.target() is .Windows {
+            assert std.text.join(failures, "; ") == ""
+            return
+        }
         std.sys.Fs.symlink(file, link)?
         if !read_journal_entries_bounded(link, MAX_WORKFLOW_JOURNAL_BYTES).is_empty() {
             failures.push("symlink read should be empty")

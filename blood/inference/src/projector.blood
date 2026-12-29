@@ -353,7 +353,8 @@ priv fn TurnProjector.open_tool(mut p: TurnProjector, key: str, name: str) -> u6
 /// Tells the app how a tool call is now.
 priv fn TurnProjector.show_tool(mut p: TurnProjector, at: u64, mut out: Vec<protocol.Notice>) {
     if p.tools[at].read != p.tools[at].raw.len() {
-        p.tools[at].args = .Some(config_core.object_value(partial_object(p.tools[at].raw)))
+        let parsed = partial_json(p.tools[at].raw)
+        p.tools[at].args = .Some(if parsed.is_object() { parsed } else { std.json.object().finish() })
         p.tools[at].read = p.tools[at].raw.len()
     }
     let t = p.tools[at].clone()

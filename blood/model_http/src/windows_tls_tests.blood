@@ -139,11 +139,9 @@ priv fn cut_windows_handshake(listener: std.os.Fd) -> bool needs { std.sys.Net }
     hello.byte(0) == 22
 }
 
-priv fn is_windows_tls() -> bool { std.os.target() is .Windows }
-
 test "on Windows Schannel sends a ClientHello and refuses an incomplete server handshake" {
     provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
-        if !is_windows_tls() { return }
+        if !(std.os.target() is .Windows) { return }
         let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = check_endpoint("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")?

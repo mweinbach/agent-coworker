@@ -503,7 +503,6 @@ test "Antigravity asks for every tool, but the user isn't asked for all" {
         defer tmp.close_quiet()
         let dir = tmp.path()
         std.sys.write_text(std.path.join(dir, "a.txt"), "a")?
-        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("/etc/hosts", std.path.join(dir, "link"))?
         let turn = r#"
 may() { ask "$1" "{\"toolCallId\":\"$1\",\"name\":\"$2\",\"kind\":\"$3\",\"rawInput\":$4}"; hear; }

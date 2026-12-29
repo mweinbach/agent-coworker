@@ -580,7 +580,7 @@ test "saving credentials with several fields" {
         assert d.save(.Bedrock, "aws_keys", "k")?.ok == false
         values.insert("secretAccessKey", SUBSCRIPTION.clone())
         assert d.fill_in("aws_keys", values)?.message == sign_in.NO_SUBSCRIPTION_TOKENS
-        let .Some(kept) = config.read_connections(d.paths)?.services.get_cloned("bedrock") else { return }
+        let .Some(kept) = config.read_connections(d.paths)?.services.get_cloned("bedrock") else { assert false; return }
         assert kept == c
     }
 }

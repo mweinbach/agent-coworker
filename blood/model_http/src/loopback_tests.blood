@@ -19,7 +19,6 @@ test "default HTTP listeners and their callers stay on numeric IPv4 loopback" {
     }
 }
 
-/// What a client gets that sends `pieces` one after the other. It hangs up `hold_ms` later, or once the answer ends.
 priv fn heard_after(port: u16, pieces: Vec<str>) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)

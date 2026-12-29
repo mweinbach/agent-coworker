@@ -11,7 +11,7 @@ sha_stdin() {
 
 stamp="src/.inter.blood.sha256"
 fonts=(fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf fonts/Inter-Italic.ttf fonts/Inter-SemiBoldItalic.ttf)
-want_hash="$(cat "${fonts[@]}" | sha_stdin)"
+want_hash="$({ printf '%s\n' embed.sh "${fonts[@]}"; cat embed.sh "${fonts[@]}"; } | sha_stdin)"
 if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/inter.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want_hash" ]; then
   exit 0
 fi

@@ -70,30 +70,49 @@ case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; *) windows= ;; esac
 if [ -n "$windows" ]; then
   root="${BLOOD_HOME:-$(cygpath -u "$LOCALAPPDATA")/Programs/Blood}"
   blood="$root/bin/blood.exe"
-  if [ "$no_toolchain" -eq 0 ] || [ ! -x "$blood" ]; then
-    cur_ver=""
-    [ -x "$blood" ] && cur_ver="$(read_version "$blood" || true)"
-    if [ "$force" -eq 1 ] || [ -z "$cur_ver" ] || { [ -n "${BLOOD_VERSION:-}" ] && [ "$cur_ver" != "$BLOOD_VERSION" ]; } || [ -z "${BLOOD_VERSION:-}" ]; then
-      curl -fsSL --retry 3 -o "$tmp/install.ps1" "$installers/install.ps1"
-      powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/install.ps1")" \
-        -Version "${BLOOD_VERSION:-latest}" -InstallRoot "$(cygpath -w "$root")"
+  cur_ver=""
+  [ -x "$blood" ] && cur_ver="$(read_version "$blood" || true)"
+  if [ "$no_toolchain" -eq 1 ]; then
+    if [ ! -x "$blood" ]; then
+      echo "--no-toolchain was passed, but $blood is not installed" >&2
+      exit 1
     fi
+    if [ -n "${BLOOD_VERSION:-}" ] && [ "$cur_ver" != "$BLOOD_VERSION" ]; then
+      echo "--no-toolchain was passed with BLOOD_VERSION=$BLOOD_VERSION, but $blood is $cur_ver" >&2
+      exit 1
+    fi
+  elif [ "$force" -eq 1 ] || [ -z "$cur_ver" ] || { [ -n "${BLOOD_VERSION:-}" ] && [ "$cur_ver" != "$BLOOD_VERSION" ]; } || [ -z "${BLOOD_VERSION:-}" ]; then
+    curl -fsSL --retry 3 -o "$tmp/install.ps1" "$installers/install.ps1"
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/install.ps1")" \
+      -Version "${BLOOD_VERSION:-latest}" -InstallRoot "$(cygpath -w "$root")"
   fi
 else
   blood="$root/default/blood"
   need_install=1
-  if [ "$force" -eq 0 ] && [ -x "$blood" ]; then
+  if [ "$no_toolchain" -eq 1 ]; then
+    if [ -n "${BLOOD_VERSION:-}" ]; then
+      if [ -x "$root/toolchains/v$BLOOD_VERSION/blood" ]; then
+        blood="$root/toolchains/v$BLOOD_VERSION/blood"
+        need_install=0
+      elif [ -x "$blood" ] && [ "$(read_version "$blood" || true)" = "$BLOOD_VERSION" ]; then
+        need_install=0
+      else
+        echo "--no-toolchain was passed with BLOOD_VERSION=$BLOOD_VERSION, but that toolchain is not installed under $root" >&2
+        exit 1
+      fi
+    elif [ -x "$blood" ] && is_semver "$(read_version "$blood" || true)"; then
+      need_install=0
+    else
+      echo "--no-toolchain was passed, but no valid Blood toolchain is installed at $blood" >&2
+      exit 1
+    fi
+  elif [ "$force" -eq 0 ] && [ -x "$blood" ]; then
     cur_ver="$(read_version "$blood" || true)"
     if [ -n "${BLOOD_VERSION:-}" ] && [ "$cur_ver" = "$BLOOD_VERSION" ]; then
       need_install=0
-    elif [ -n "${BLOOD_VERSION:-}" ] && [ "$no_toolchain" -eq 1 ] && [ -x "$root/toolchains/v$BLOOD_VERSION/blood" ]; then
-      blood="$root/toolchains/v$BLOOD_VERSION/blood"
-      need_install=0
-    elif [ -z "${BLOOD_VERSION:-}" ] && [ "$no_toolchain" -eq 1 ] && is_semver "$cur_ver"; then
-      need_install=0
     elif [ -z "${BLOOD_VERSION:-}" ] && is_semver "$cur_ver"; then
-      # `blood update --check` uses ETag/If-None-Match (exits 0 when current, 1 when available, 2 on error).
-      if BLOOD_HOME="$root" "$blood" update --check >/dev/null 2>&1; then
+      latest_url="$(curl -fsS --max-time 5 -o /dev/null -w '%{redirect_url}' https://github.com/anomalyco/blood/releases/latest 2>/dev/null || true)"
+      if [ "${latest_url##*/}" = "v$cur_ver" ] && BLOOD_HOME="$root" "$blood" update --check >/dev/null 2>&1; then
         need_install=0
       fi
     fi
@@ -137,6 +156,11 @@ pkg_dir_complete() {
   for name in "${required_pkgs[@]}"; do
     [ -d "$dir/$name" ] || return 1
   done
+  if [ -f "$dir/.blood-manifest" ]; then
+    while IFS= read -r name; do
+      [ -z "$name" ] || [ -d "$dir/$name" ] || return 1
+    done < "$dir/.blood-manifest"
+  fi
   return 0
 }
 
@@ -181,26 +205,31 @@ stage_pkgs() {
   # this one includes wchar.h. A package of the workspace may. Names that start with `ui.` belong to `ui`.
   mv "$tmp/blood-$version/pkg/ui/desktop" "$staged/ui_desktop"
   perl -pi -e 's/\bui\.desktop/ui_desktop/g; s{pkg/ui/desktop/}{pkg/ui_desktop/}g' "$staged/ui_desktop"/*.blood
+  printf '%s\n' "${required_pkgs[@]}" > "$staged/.blood-manifest"
   if [ "$has_git_config" -eq 1 ] && [ -d "$tmp/blood-$version/pkg/git/config" ]; then
     mv "$tmp/blood-$version/pkg/git/config" "$staged/git_config"
+    printf 'git_config\n' >> "$staged/.blood-manifest"
   fi
   printf '%s\n' "$version" > "$staged/.blood-version"
 
   rm -rf pkg
   mv "$staged" pkg
 
-  # Populate a shared versioned cache (best-effort, atomic rename) so fresh worktrees skip the download & tar.
+  # Populate a shared versioned cache (best-effort, lock-guarded atomic rename so two concurrent
+  # runs cannot nest a temp directory inside an already-published cache dir).
   if mkdir -p "$cache_root" 2>/dev/null; then
-    local cache_tmp="$cache_root/.pkg-v$version.$$"
-    rm -rf "$cache_tmp"
-    if copy_tree pkg "$cache_tmp" 2>/dev/null; then
+    local cache_lock="$cache_root/.pkg-v$version.lock"
+    if mkdir "$cache_lock" 2>/dev/null; then
       if [ ! -e "$cached" ]; then
-        mv "$cache_tmp" "$cached" 2>/dev/null || rm -rf "$cache_tmp"
-      else
+        local cache_tmp="$cache_root/.pkg-v$version.$$"
         rm -rf "$cache_tmp"
+        if copy_tree pkg "$cache_tmp" 2>/dev/null; then
+          mv "$cache_tmp" "$cached" 2>/dev/null || rm -rf "$cache_tmp"
+        else
+          rm -rf "$cache_tmp"
+        fi
       fi
-    else
-      rm -rf "$cache_tmp"
+      rmdir "$cache_lock" 2>/dev/null || true
     fi
   fi
 }

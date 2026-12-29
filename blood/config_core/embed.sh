@@ -13,7 +13,7 @@ sha_stdin() {
 
 stamp="src/.bundled.blood.sha256"
 inputs=(../../config/defaults.json ../../config/providers.json ../../config/models-dev.json ../../config/models/*/*.json)
-want_hash="$({ printf '%s\n' "${inputs[@]}"; cat "${inputs[@]}"; } | sha_stdin)"
+want_hash="$({ printf '%s\n' embed.sh "${inputs[@]}"; cat embed.sh "${inputs[@]}"; } | sha_stdin)"
 if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/bundled.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want_hash" ]; then
   exit 0
 fi

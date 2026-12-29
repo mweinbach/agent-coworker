@@ -20,7 +20,7 @@ files=()
 while IFS= read -r file; do files+=("$file"); done < <(cd ../.. && find skills workflows -type f ! -name '.*' | sort)
 
 stamp="src/.bundled.blood.sha256"
-want_hash="$({ printf '%s\n' "${files[@]}"; for file in "${files[@]}"; do cat "../../$file"; done; } | sha_stdin)"
+want_hash="$({ printf '%s\n' embed.sh "${files[@]}"; cat embed.sh; for file in "${files[@]}"; do cat "../../$file"; done; } | sha_stdin)"
 if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/bundled.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want_hash" ]; then
   exit 0
 fi

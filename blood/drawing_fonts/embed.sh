@@ -25,7 +25,8 @@ must_be() {
 }
 
 stamp="src/.noto_sans.blood.sha256"
-if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/noto_sans.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$crate_sha" ]; then
+want_hash="$(printf '%s\n' "$crate_sha" "$(sha embed.sh)" | (if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi) | cut -d ' ' -f 1)"
+if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/noto_sans.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want_hash" ]; then
   exit 0
 fi
 
@@ -60,4 +61,4 @@ if cmp -s src/noto_sans.blood.tmp src/noto_sans.blood 2>/dev/null; then
 else
   mv src/noto_sans.blood.tmp src/noto_sans.blood
 fi
-printf '%s\n' "$crate_sha" >"$stamp"
+printf '%s\n' "$want_hash" >"$stamp"

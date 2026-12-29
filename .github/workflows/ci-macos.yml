@@ -29,8 +29,72 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos_smoke: ${{ steps.filter.outputs.macos_smoke }}
+      blood: ${{ steps.filter.outputs.blood }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          emit_all_true() {
+            echo "macos_smoke=true" >> "$GITHUB_OUTPUT"
+            echo "blood=true" >> "$GITHUB_OUTPUT"
+          }
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            emit_all_true
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)"; then
+            emit_all_true
+            exit 0
+          fi
+          macos_smoke=false blood=false
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              .github/workflows/ci-macos.yml)
+                emit_all_true
+                exit 0
+                ;;
+              .github/actions/setup-rust-cache/*|.github/actions/setup-bun/*)
+                macos_smoke=true ;;
+              .github/*)
+                ;;
+              blood/*)
+                blood=true ;;
+              crates/cowork-protocol/src/ws_jsonrpc_schema.json|crates/*/tests/fixtures/interop/*|crates/cowork-office/tests/fixtures/*)
+                macos_smoke=true; blood=true ;;
+              config/*|prompts/*|skills/*|workflows/*)
+                macos_smoke=true; blood=true ;;
+              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|src/*|packages/*|scripts/*|test/*|apps/mobile/*|package.json|bun.lock|.bun-version|tsconfig.json)
+                macos_smoke=true ;;
+              *.md|docs/*|agent_docs/*|.opencode/*|.codex/*|.claude/*|.agents/*|.gitignore|LICENSE*)
+                ;;
+              *)
+                macos_smoke=true ;;
+            esac
+          done <<< "$changed"
+          echo "macos_smoke=$macos_smoke" >> "$GITHUB_OUTPUT"
+          echo "blood=$blood" >> "$GITHUB_OUTPUT"
+
   macos-smoke:
     name: macOS ARM64 smoke
+    needs: changes
+    if: needs.changes.outputs.macos_smoke == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -81,6 +145,8 @@ jobs:
 
   blood:
     name: Blood (macos-arm64)
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
     runs-on: macos-15
     timeout-minutes: 35
     defaults:
@@ -112,6 +178,8 @@ jobs:
 
   blood-test:
     name: Blood tests (macos-arm64, ${{ matrix.part }})
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
     runs-on: macos-15
     # Compiling the server and harness tests needs far more memory than the runner has, so it takes about three
     # times as long as on Linux.

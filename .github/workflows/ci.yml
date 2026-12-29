@@ -28,9 +28,105 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      blood: ${{ steps.filter.outputs.blood }}
+      rust: ${{ steps.filter.outputs.rust }}
+      ts: ${{ steps.filter.outputs.ts }}
+      lint: ${{ steps.filter.outputs.lint }}
+      mobile: ${{ steps.filter.outputs.mobile }}
+      linux_media: ${{ steps.filter.outputs.linux_media }}
+      shell_diff: ${{ steps.filter.outputs.shell_diff }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          emit_all_true() {
+            for key in blood rust ts lint mobile linux_media shell_diff; do
+              echo "$key=true" >> "$GITHUB_OUTPUT"
+            done
+          }
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            emit_all_true
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)"; then
+            emit_all_true
+            exit 0
+          fi
+          blood=false rust=false ts=false lint=false mobile=false linux_media=false shell_diff=false
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              .github/workflows/ci.yml)
+                emit_all_true
+                exit 0
+                ;;
+              .github/actions/setup-rust-cache/*)
+                rust=true; ts=true; linux_media=true; shell_diff=true; lint=true ;;
+              .github/actions/setup-bun/*)
+                ts=true; rust=true; mobile=true; lint=true ;;
+              .github/actions/setup-linux-sandbox/*)
+                rust=true; ts=true; blood=true; lint=true ;;
+              .github/actions/setup-linux-desktop/*)
+                rust=true; linux_media=true; lint=true ;;
+              .github/actions/setup-linux-media/*)
+                linux_media=true; lint=true ;;
+              .github/*)
+                ts=true; lint=true ;;
+              blood/protocol/src/versions.blood)
+                blood=true; lint=true ;;
+              blood/*)
+                blood=true ;;
+              crates/cowork-protocol/src/ws_jsonrpc_schema.json)
+                rust=true; ts=true; blood=true; lint=true ;;
+              crates/*/tests/fixtures/interop/*|crates/cowork-office/tests/fixtures/*)
+                rust=true; blood=true; lint=true ;;
+              crates/cowork-desktop/*)
+                rust=true; ts=true; linux_media=true; lint=true ;;
+              crates/cowork-sandbox/*|crates/cowork-tools/*|crates/cowork-env/*|crates/cowork-harness/*|crates/cowork-server/*)
+                rust=true; ts=true; shell_diff=true; lint=true ;;
+              crates/*)
+                rust=true; ts=true; lint=true ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*)
+                rust=true; ts=true; linux_media=true; shell_diff=true; lint=true ;;
+              scripts/linux_media.ts)
+                ts=true; linux_media=true; lint=true ;;
+              config/*|prompts/*|skills/*|workflows/*)
+                rust=true; ts=true; blood=true; lint=true ;;
+              apps/mobile/*)
+                mobile=true; ts=true; lint=true ;;
+              src/*|packages/*|package.json|bun.lock|.bun-version|tsconfig.json)
+                ts=true; rust=true; mobile=true; lint=true ;;
+              scripts/*|test/*|biome.json|knip.*)
+                ts=true; lint=true ;;
+              *.md|docs/*|agent_docs/*|.opencode/*|.codex/*|.claude/*|.agents/*|.gitignore|LICENSE*)
+                lint=true ;;
+              *)
+                rust=true; ts=true; lint=true ;;
+            esac
+          done <<< "$changed"
+          for key in blood rust ts lint mobile linux_media shell_diff; do
+            echo "$key=${!key}" >> "$GITHUB_OUTPUT"
+          done
+
   complexity:
     name: Complexity comparison
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: github.event_name == 'pull_request' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts == 'true' || needs.changes.outputs.blood == 'true' || needs.changes.outputs.mobile == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -66,6 +162,8 @@ jobs:
 
   lint:
     name: Lint
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -117,6 +215,8 @@ jobs:
 
   test:
     name: Tests
+    needs: changes
+    if: needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -154,6 +254,8 @@ jobs:
 
   rust-lint:
     name: Rust lint
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -176,6 +278,8 @@ jobs:
 
   rust-test:
     name: Rust tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -214,6 +318,8 @@ jobs:
   # (glibc 2.39) job from restoring `ubuntu-latest`'s (`ubuntu-26.04`, glibc 2.42) `linux-dev` cache.
   linux-sandbox:
     name: Linux native sandbox (arm64)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -249,6 +355,8 @@ jobs:
   # Puts the GStreamer and FFmpeg of the AppImage together as a release does, on the same Ubuntu.
   linux-media:
     name: Linux media bundle (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.linux_media == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -292,7 +400,8 @@ jobs:
   # Plays with Cowork's own player, on a newer Ubuntu that has no GStreamer.
   linux-media-playback:
     name: Linux media playback
-    needs: linux-media
+    needs: [changes, linux-media]
+    if: needs.changes.outputs.linux_media == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -333,6 +442,8 @@ jobs:
 
   shell-differential:
     name: Native shell approval vs real shells
+    needs: changes
+    if: needs.changes.outputs.shell_diff == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -400,6 +511,8 @@ jobs:
 
   windows-smoke:
     name: Windows smoke (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -469,7 +582,8 @@ jobs:
 
   remote-mcp-smoke:
     name: Remote MCP smoke
-    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -490,6 +604,8 @@ jobs:
 
   build-smoke:
     name: Build smoke tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -515,6 +631,8 @@ jobs:
 
   mobile:
     name: Mobile
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -558,6 +676,8 @@ jobs:
 
   blood:
     name: Blood (${{ matrix.host }})
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
     runs-on: ${{ matrix.runner }}
     # Compiling everything for Windows takes most of this.
     timeout-minutes: 35
@@ -606,6 +726,8 @@ jobs:
   # time and the parts run side by side.
   blood-test:
     name: Blood tests (${{ matrix.host }}, ${{ matrix.part }})
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -652,6 +774,8 @@ jobs:
   # Blood itself doesn't run. So one machine builds the program that tries the sandbox, and the other runs it.
   blood-windows-sandbox-build:
     name: Blood Windows sandbox (build)
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -682,7 +806,8 @@ jobs:
 
   blood-windows-sandbox:
     name: Blood Windows sandbox
-    needs: blood-windows-sandbox-build
+    needs: [changes, blood-windows-sandbox-build]
+    if: needs.changes.outputs.blood == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 20
     steps:

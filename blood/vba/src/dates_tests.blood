@@ -11,7 +11,7 @@ test "dates are read and written" {
         let .Some(date) = parse_date(c.0, 2030) else { assert c.0 == "a date"; continue }
         assert date_text(date) == c.1
     }
-    for bad in ["", "abc", "2/30/2026", "13/13/2026", "25:00", "1234", "1.5", "é", "1/2/3/4", "13 PM", "1:2:3:4", "-1/2/2020x"] {
+    for bad in ["", "abc", "2/30/2026", "13/13/2026", "25:00", "1234", "1.5", "é", "1/2/3/4", "13 PM", "1:2:3:4", "-1/2/2020x", "1/366/2025", "2/367/2024", "2025-01-366", "366 May"] {
         assert parse_date(bad, 2030).is_none()
     }
     assert parse_date("3/1/1900", 2030) == .Some(61.0)

@@ -459,11 +459,10 @@ priv fn arithmetic(mut h: Heap, op: Operator, a: Value, b: Value, mixed: Mixed) 
         let less = std.num.min(first, second)
         // A price times a number with a fraction is no price any more.
         if op == .Multiply && (less == 5 || less == 6) { return .Double(v) }
+        if op == .Multiply && first != second { return .Currency(to_currency(h, .Double(v))?) }
         let x = to_currency(h, a)?
         let y = to_currency(h, b)?
-        if op == .Multiply {
-            return .Currency(if first == second { currency_product(x, y)? } else { to_currency(h, .Double(v))? })
-        }
+        if op == .Multiply { return .Currency(currency_product(x, y)?) }
         let .Some(exact) = checked(op, x, y) else { fail overflow() }
         return .Currency(exact)
     }
@@ -712,7 +711,12 @@ pub fn calculate(mut h: Heap, op: Operator, a: Value, b: Value, ignores_case: bo
             let y = long_side(to_whole(h, b)?, size)?
             if y == 0 { fail Fault.new(11) }
             // The smallest number has no positive neighbor.
-            let v = if y == -1 { if op == .Modulo { 0 } else { x.wrapping_mul(-1) } } else if op == .Modulo { x % y } else { x / y }
+            let v = if y == -1 {
+                if op == .Modulo { 0 } else {
+                    if x == std.i64.MIN { fail overflow() }
+                    0 - x
+                }
+            } else if op == .Modulo { x % y } else { x / y }
             whole_result(a, b, v)?
         }
         .Like => {

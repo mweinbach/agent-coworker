@@ -92,7 +92,8 @@ priv fn arrange<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Cal
     let count = m.routines[at].parameters.len()
     let has_list = count > 0 && m.routines[at].parameters[count - 1].is_list
     let is_written = c.site != NONE && !m.sites[c.site.to_u64()].written.is_empty()
-    if has_list || is_written || c.count > count { arrange_named(mut m, ask, c, has_list)? }
+    let omitted: Vec<bool> = []
+    if has_list || is_written || c.count > count { omitted = arrange_named(mut m, ask, c, has_list)? }
     let given = m.stack.len() - c.base - 1
     for i in 0..count {
         let p = m.routines[at].parameters[i]
@@ -101,7 +102,7 @@ priv fn arrange<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Cal
         if p.problem != 0 { fail m.problems[(p.problem - 1).to_u64()].clone() }
         let kind = p.kind
         if v is .Long(_) && kind == LONG { continue }
-        if v is .Missing && (p.is_optional || i >= given || c.is_member) {
+        if v is .Missing && (p.is_optional || i >= given || c.is_member || (i < omitted.len() && omitted[i])) {
             if !p.is_optional {
                 let shown = m.names.shown(m.modules[m.routines[at].module.to_u64()].procedures[m.routines[at].at.to_u64()].name)
                 fail Fault.with(449, "\"$shown\" needs the argument \"${m.names.shown(p.name)}\".")
@@ -131,7 +132,7 @@ priv fn passed_variable<A: Application>(mut m: Machine<A>, ask: Request -> Reply
 }
 
 /// The same when arguments have names, are left out, or belong to a list.
-priv fn arrange_named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call, has_list: bool) fails { Fault } {
+priv fn arrange_named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call, has_list: bool) -> Vec<bool> fails { Fault } {
     let at = c.routine.to_u64()
     let count = m.routines[at].parameters.len()
     let given: Vec<Value> = []
@@ -140,7 +141,8 @@ priv fn arrange_named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, 
     let written: Vec<SiteArgument> = []
     if c.site != NONE { written = m.sites[c.site.to_u64()].written.clone() }
     let out: Vec<Value> = []
-    for i in 0..count { out.push(.Missing) }
+    let omitted: Vec<bool> = []
+    for i in 0..count { out.push(.Missing); omitted.push(true) }
     let list: Vec<Value> = []
     for i in 0..given.len() {
         let place = i
@@ -164,16 +166,19 @@ priv fn arrange_named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, 
             fail Fault.with(450, "\"$shown\" has only $count arguments.")
         }
         out[place] = given[i]
+        omitted[place] = i < written.len() && written[i].is_omitted
     }
     if has_list {
         let array = m.heap.new_list(0, move list)?
         let box = new_box(mut m.heap, array)
         out[count - 1] = .Ref(Ref { kind: m.heap.kind_of(.List, "", 0, VARIANT), at: 0, object: box })
+        omitted[count - 1] = false
         for i in m.arguments.len() - std.num.min(m.arguments.len(), given.len())..m.arguments.len() {
             if m.arguments[i].list == LISTED { m.arguments[i].list = box }
         }
     }
     for v in out { m.stack.push(v) }
+    omitted
 }
 
 /// Says that an argument is part of a list that is not made yet.

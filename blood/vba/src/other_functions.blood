@@ -162,12 +162,15 @@ priv fn call_by_name<A: Application>(mut m: Machine<A>, ask: Request -> Reply, f
     let how = plain(mut m, ask, m.stack[first + 2])?
     let values: Vec<Value> = []
     for i in first + 3..m.stack.len() { values.push(m.stack[i]) }
-    match to_long(m.heap, how)? {
+    let call_type = to_long(m.heap, how)?
+    match call_type {
         1 | 2 => { let args = Args.new(values); member_value(mut m, ask, id, name, mut args)? }
         4 | 8 => {
+            let is_set = call_type == 8
             let value = values.pop() catch { NotFound { .. } => { fail Fault.new(450) } }
+            if is_set && !value.is_object() { fail Fault.new(424) }
             let args = Args.new(values)
-            put_member(mut m, ask, id, name, mut args, value, value.is_object())?
+            put_member(mut m, ask, id, name, mut args, value, is_set)?
             .Empty
         }
         _ => { fail Fault.new(5) }

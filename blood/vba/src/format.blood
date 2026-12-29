@@ -133,9 +133,9 @@ priv fn is_date_format(signs: str) -> bool {
 priv fn shown_text(raw: str, whole: str, all_signs: str) -> str {
     let code = whole.clone()
     let signs = all_signs.clone()
-    let end = whole.find(";") catch { NotFound { .. } => whole.len() }
-    if end < whole.len() {
-        code = if raw.is_empty() { whole[end + 1..whole.len()].clone() } else { whole[0..end].clone() }
+    let parts = format_sections(whole)
+    if parts.len() > 1 {
+        code = if raw.is_empty() { parts[1].clone() } else { parts[0].clone() }
         signs = signs_of(code)
     }
     let value = if code.contains("<") { std.text.lower(raw) } else if code.contains(">") { std.text.upper(raw) } else { raw.clone() }

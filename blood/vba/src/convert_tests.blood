@@ -102,3 +102,25 @@ test "bytes that make no letters stay bytes" {
     assert to_str(h, half)? == "\u{fffd}"
     assert encode_units("aé😀") == [0x61, 0, 0xe9, 0, 0x3d, 0xd8, 0x00, 0xde]
 }
+
+test "currency multiplication and LongLong whole division edge cases" {
+    let h = Heap.new()
+    let zero = calculate(mut h, .Multiply, .Currency(0), .LongLong(1_000_000_000_000_000), false, .ByKind)?
+    assert to_currency(h, zero)? == 0
+    let prod = calculate(mut h, .Multiply, .Currency(1), .LongLong(1_000_000_000_000_000), false, .ByKind)?
+    assert to_currency(h, prod)? == 1_000_000_000_000_000
+    let over = try calculate(mut h, .WholeDivide, .LongLong(std.i64.MIN), .LongLong(-1), false, .ByKind)
+    assert over is .Err(e) && e.number == 6
+    let rem = calculate(mut h, .Modulo, .LongLong(std.i64.MIN), .LongLong(-1), false, .ByKind)?
+    assert to_whole(h, rem)? == 0
+}
+
+test "text format keeps quoted and escaped semicolons" {
+    let h = Heap.new()
+    let abc = h.text("abc")
+    let empty = h.text("")
+    assert format_value(mut h, abc, "\";\"@", USUAL_WEEKS)? == ";abc"
+    assert format_value(mut h, abc, "\\;@", USUAL_WEEKS)? == ";abc"
+    assert format_value(mut h, abc, "\";\"@;\"-\"&", USUAL_WEEKS)? == ";abc"
+    assert format_value(mut h, empty, "\";\"@;\"-\"&", USUAL_WEEKS)? == "-"
+}

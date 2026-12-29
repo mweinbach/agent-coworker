@@ -163,3 +163,53 @@ test "functions that macros must not use are refused inside of calculations" {
     ])
     assert run_lines("x = Shell(\"x\") + 1").contains("(error 70)")
 }
+
+priv fn typed_part_case(body: str) -> str {
+    let dog = Source { name: "Dog", kind: .Class, text: "" }
+    let cat = Source { name: "Cat", kind: .Class, text: "" }
+    let main = Source { name: "Module1", text: "Type RecA\nX As Long\nEnd Type\nType RecB\nY As Long\nEnd Type\nType Holder\nItems(1 To 2) As Long\nEnd Type\nSub Test()\n$body\nEnd Sub" }
+    run_sources([dog, cat, main])
+}
+
+test "typed array and record parts validate class, record, object, and array kinds" {
+    assert typed_part_case("Dim a(1) As Dog\nSet a(0) = New Cat").contains("(error 13)")
+    assert typed_part_case("Dim a(1) As Dog\na(0) = 5").contains("(error 424)")
+    assert typed_part_case("Dim o(1) As Object\no(0) = 5").contains("(error 424)")
+    assert typed_part_case("Dim rs(1) As RecA, b As RecB\nrs(0) = b").contains("(error 13)")
+    assert typed_part_case("Dim rs(1) As RecA\nSet rs(0) = New Dog").contains("(error 13)")
+    assert typed_part_case("Dim h As Holder\nh.Items = 5").contains("(error 13)")
+}
+
+test "standard module Property Set runs even when Property Let comes first" {
+    let thing = Source { name: "Thing", kind: .Class, text: "" }
+    let main = Source {
+        name: "Module1"
+        text: "Public Log As String\nProperty Let P(v)\nLog = Log & \"let\"\nEnd Property\nProperty Set P(v As Object)\nLog = Log & \"set\"\nEnd Property\nSub Test()\nP = 5\nSet P = New Thing\nDebug.Print Log\nEnd Sub"
+    }
+    assert run_sources([thing, main]) == "letset"
+}
+
+test "omitted required arguments fail with error 449" {
+    let base = "Sub Foo(a, b)\nDebug.Print IsMissing(a); b\nEnd Sub\nSub Bar(Optional x)\nFoo (x), 2\nEnd Sub\n"
+    assert run_text("${base}Sub Test()\nFoo b:=2\nEnd Sub").contains("(error 449)")
+    assert run_text("${base}Sub Test()\nFoo , 2\nEnd Sub").contains("(error 449)")
+    assert run_text("${base}Sub Test()\nBar\nEnd Sub") == "True 2 "
+}
+
+test "CallByName distinguishes VbLet and VbSet" {
+    let thing = Source { name: "Thing", kind: .Class, text: "" }
+    let holder = Source {
+        name: "Holder", kind: .Class
+        text: "Public Log As String\nProperty Set P(v As Object)\nLog = Log & \"set\"\nEnd Property\nProperty Let P(v)\nLog = Log & \"let\"\nEnd Property"
+    }
+    let main = Source {
+        name: "Module1"
+        text: "Sub Test()\nDim h As New Holder\nCallByName h, \"P\", VbLet, New Thing\nCallByName h, \"P\", VbSet, New Thing\nDebug.Print h.Log\nEnd Sub"
+    }
+    assert run_sources([thing.clone(), holder.clone(), main]) == "letset"
+    let bad = Source {
+        name: "Module1"
+        text: "Sub Test()\nDim h As New Holder\nCallByName h, \"P\", VbSet, 5\nEnd Sub"
+    }
+    assert run_sources([thing, holder, bad]).contains("(error 424)")
+}

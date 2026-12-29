@@ -275,7 +275,9 @@ priv fn parse_day(parts: Vec<str>, this_year: i64) -> Option<f64> {
     } else {
         return .None
     }
-    if year < 0 || month < 1 || month > 12 || day < 1 { return .None }
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
     let .Some(serial) = date_from_parts(year, month, day) else { return .None }
-    if date_parts(serial).month == month { .Some(serial) } else { .None }
+    let full = if year <= 29 { year + 2000 } else if year <= 99 { year + 1900 } else { year }
+    let p = date_parts(serial)
+    if p.year == full && p.month == month && p.day == day { .Some(serial) } else { .None }
 }

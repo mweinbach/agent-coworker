@@ -272,7 +272,7 @@ priv fn constant_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply,
             let first = m.stack.len()
             for i in 0..node.c.to_u64() {
                 let argument = m.trees.written[node.b.to_u64() + i].node
-                if argument == NONE { continue }
+                if argument == NONE { m.stack.push(.Missing); continue }
                 let v = try constant_value(mut m, ask, module, argument, locals)
                 match v { .Ok(value) => { m.stack.push(value) }, .Err(e) => { cut_stack(mut m, first); fail e } }
             }

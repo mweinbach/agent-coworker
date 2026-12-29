@@ -289,18 +289,36 @@ priv fn assign_part<A: Application>(mut m: Machine<A>, ask: Request -> Reply, ro
     let last = path[path.len() - 1]
     // The place must be there before its kind can be known.
     let _ignored = part(m.heap, container, last)?
-    new = as_part(mut m.heap, new, kind_of_part(m.heap, container, last))?
+    let kind = kind_of_part(m.heap, container, last)
+    new = as_part(mut m, new, kind)?
     set_part(mut m.heap, container, last, new)?
 }
 
 /// A value as a part of an array or record takes it.
-priv fn as_part(mut h: Heap, v: Value, kind: Kind) -> Value fails { Fault } {
-    if needs_set(h, kind) {
-        if v.is_object() || v is .Record(_) { return v }
-        fail Fault.new(13)
+priv fn as_part<A: Application>(mut m: Machine<A>, v: Value, kind: Kind) -> Value fails { Fault } {
+    if kind == VARIANT { return v }
+    if kind == OBJECT {
+        if v.is_object() { return v }
+        fail Fault.new(424)
     }
-    if h.form(kind) == .List { return v }
-    coerce(mut h, v, kind)?
+    match m.heap.form(kind) {
+        .Class | .New => {
+            let .Object(id) = v else { if v is .Nothing { return v } else { fail Fault.new(424) } }
+            let name = m.heap.kinds[kind.at.to_u64()].name.clone()
+            if !is_a(m, id, name) { fail Fault.with(13, "Type mismatch: this is not a $name.") }
+            v
+        }
+        .Record => {
+            let .Record(id) = v else { fail Fault.new(13) }
+            if m.heap.records[id.to_u64()].value.kind != m.heap.kinds[kind.at.to_u64()].count { fail Fault.new(13) }
+            v
+        }
+        .List => {
+            if v is .Array(_) { return v }
+            fail Fault.new(13)
+        }
+        _ => coerce(mut m.heap, v, kind)?
+    }
 }
 
 /// Whole numbers for the dimensions of an array.
@@ -409,7 +427,7 @@ priv fn put_or_default<A: Application>(mut m: Machine<A>, ask: Request -> Reply,
 priv fn put_property<A: Application>(mut m: Machine<A>, ask: Request -> Reply, site: u32, module: u32, move args: Args, value: Value, is_set: bool) fails { Fault } {
     let name = m.sites[site.to_u64()].name
     let e = members_of(m, module.to_u64(), m.names.key(name))
-    let at = if is_set && e.set != 0 && (e.let_ == 0 || e.set < e.let_) { e.set } else { e.let_ }
+    let at = if is_set && e.set != 0 { e.set } else { e.let_ }
     if at == 0 { fail invalid(m, "\"${m.names.shown(name)}\" cannot be given a value.") }
     let _ignored = invoke_with(mut m, ask, routine_of(m, module.to_u64(), at - 1), NONE, args, .Some(value))?
 }

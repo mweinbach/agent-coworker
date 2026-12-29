@@ -10,3 +10,8 @@ test "constants are found by name" {
     assert !is_enumeration("xlup")
     assert text_constant(known_text("vbverticaltab") ?? 0) == "\x0b"
 }
+
+test "constant calls keep omitted arguments in place" {
+    let code = "Const C = Replace(\"abcabc\", \"a\", \"x\", , 1)\nConst D = Replace(\"abca\", \"A\", \"x\", , , 1)\nSub Test()\nDebug.Print C & \",\" & D\nEnd Sub"
+    assert run_text(code) == "xbcabc,xbcx"
+}

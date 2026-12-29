@@ -73,13 +73,16 @@ priv fn condition_result(mut c: Conditions, names: Names, at: u32) -> Value fail
 }
 
 priv fn condition_is_true(mut c: Conditions, mut names: Names, text: str, line: u32) -> bool fails { SyntaxError } {
-    let end = std.text.find(text, "'") catch { NotFound { .. } => text.len() }
-    let check = std.text.trim(text[0..end])
-    if check.len() >= 4 {
-        let at = check.len() - 4
-        if check.is_char_boundary(at) && std.text.eq_ignore_ascii_case(check[at..check.len()], "then") { check = check[0..at].clone() }
+    let words: Vec<Token> = []
+    let _ignored = read_line(mut names, text, line, false, mut words)?
+    if !words.is_empty() {
+        let last = words.len() - 1
+        if words[last].kind == .Word && words[last].suffix == 0 && words[last].text == "then" {
+            let _popped = words.pop() catch { NotFound { .. } => { return false } }
+        }
     }
-    let value = condition_value(mut c, mut names, check, line)?
+    let node = parse_expression(mut names, mut c.trees, move words)?
+    let value = condition_result(mut c, names, node) catch { Fault { .. } => { fail SyntaxError { line, text: "This #If condition cannot be read." } } }
     // Null and what is not a truth value leave the part out.
     to_bool(c.heap, value) catch { Fault { .. } => false }
 }

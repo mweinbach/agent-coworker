@@ -47,23 +47,23 @@ test "photos stand upright on slides, whatever side of the camera was up" {
         let ed = build("[{ 'layout': 'blank' }]")?
         provide { drawing_fonts.FontFiles.Nothing } {
             // With one side given, the other one follows from the photo as it's seen.
-            let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 100, 'y': 50, 'width': 120, 'ref': 'own' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 100, 'y': 50, 'width': 120, 'ref': 'own' }]")?, files)?
             let box = drawing.Rect.new(100.0, 50.0, 120.0, if turn.is_sideways() { 240.0 } else { 60.0 })
             assert quarters(mut ed, box)? == wanted
             // In a box of another form, its sides are cut off and nothing is stretched.
-            let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 300, 'y': 50, 'width': 100, 'height': 100, 'fit': 'cover' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 300, 'y': 50, 'width': 100, 'height': 100, 'fit': 'cover' }]")?, files)?
             assert quarters(mut ed, drawing.Rect.new(300.0, 50.0, 100.0, 100.0))? == wanted
             // A fill of a shape can't be turned, so the picture is.
-            let _ = say_done(mut ed, json_of("[{ 'op': 'add_shape', 'slide': 1, 'geometry': 'rectangle', 'x': 500, 'y': 50, 'width': 100, 'height': 100, 'fill': { 'picture': 'camera.png' }, 'line': 'none' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'add_shape', 'slide': 1, 'geometry': 'rectangle', 'x': 500, 'y': 50, 'width': 100, 'height': 100, 'fill': { 'picture': 'camera.png' }, 'line': 'none' }]")?, files)?
             assert quarters(mut ed, drawing.Rect.new(500.0, 50.0, 100.0, 100.0))? == wanted
             // A plain one in its place takes the turn away, and the photo brings it back.
             let part = part_at(mut ed, 1)?
             let tree = ed.deck.package.open_xml(part)?
             let first = list_shapes(ed.deck.package.trees[tree])[0].id.clone()
-            let _ = say_done(mut ed, json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'plain.png' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'plain.png' }]")?, files)?
             let plain = colors_of(drawing_raster.decode(camera_photo(1)?)?, drawing.Rect.new(0.0, 0.0, 80.0, 40.0))
             assert quarters(mut ed, box)? == plain
-            let _ = say_done(mut ed, json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'camera.png' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'camera.png' }]")?, files)?
             assert quarters(mut ed, box)? == wanted
         }
     }
@@ -78,18 +78,11 @@ test "what somebody turned by hand stays when its photo changes" {
             let done = ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 100, 'y': 50, 'width': 120 }]")?, files)?
             let id = done[0].get_view("shape")
             let own = if id is .Some(text) { text.as_str() ?? "" } else { "" }
-            let _ = say_done(mut ed, json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '$own', $turn }, { 'op': 'replace_picture', 'slide': 1, 'shape': '$own', 'path': 'camera.png' }]")?, files)?
+            let _ = ed.edit(json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '$own', $turn }, { 'op': 'replace_picture', 'slide': 1, 'shape': '$own', 'path': 'camera.png' }]")?, files)?
         }
         let part = part_at(mut ed, 1)?
         assert ed.deck.package.text(part)?.contains(wanted)
     }
-}
-
-fn say_done(mut ed: Editor, operations: std.json.Value, files: Files) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
-    ed.edit(operations, files) catch { office_files.Error { message } => {
-        let _ = dbg(message.clone())
-        fail error(message)
-    } }
 }
 
 test "a picture that PowerPoint doesn't know becomes a PNG" {
@@ -98,7 +91,7 @@ test "a picture that PowerPoint doesn't know becomes a PNG" {
     files.add("note.heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec())
     let ed = build("[{ 'layout': 'blank' }]")?
     provide { drawing_fonts.FontFiles.Nothing } {
-        let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'mark.svg', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?
+        let _ = ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'mark.svg', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?
         let shown = quarters(mut ed, drawing.Rect.new(100.0, 50.0, 200.0, 100.0))?
         assert shown[0] == drawing.Color.rgb(200, 0, 0) && shown[3] == drawing.Color.rgb(0, 0, 200)
         let (png, svg): (u64, u64) = (0, 0)
@@ -107,7 +100,7 @@ test "a picture that PowerPoint doesn't know becomes a PNG" {
             if name.ends_with(".svg") { svg += 1 }
         }
         assert png == 1 && svg == 0
-        let said = try { say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'note.heic', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?; "" } catch { office_files.Error { message } => message.clone() }
+        let said = try { ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'note.heic', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?; "" } catch { office_files.Error { message } => message.clone() }
         assert said.contains("HEIC pictures are not supported. Save it as JPEG or PNG first.")
     }
 }

@@ -14,7 +14,6 @@ Package {
         Dep { name: "office_html" }
         Dep { name: "markdown" }
         Dep { name: "regex", caps: [] }
-        Dep { name: "wire" }
     ]
     test_caps: [.Fs]
     test_deps: [

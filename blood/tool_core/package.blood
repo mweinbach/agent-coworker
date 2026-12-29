@@ -4,7 +4,6 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
-        Dep { name: "config_core" }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "js_vm", caps: [.Clock, .Fs] }

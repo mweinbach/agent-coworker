@@ -13,7 +13,6 @@ Package {
         Dep { name: "loose" }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "protocol" }
-        Dep { name: "wire" }
     ]
     test_caps: [.Env, .Tty]
     ffi: Ffi {}

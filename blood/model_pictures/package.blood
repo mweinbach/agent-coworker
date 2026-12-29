@@ -4,7 +4,6 @@ Package {
     src: "src"
     caps: []
     deps: [
-        Dep { name: "drawing" }
         Dep { name: "drawing_raster" }
         Dep { name: "image" }
     ]

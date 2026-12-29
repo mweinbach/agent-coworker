@@ -62,7 +62,6 @@ Package {
         Dep { name: "ui_desktop", allow_ffi: true }
         Dep { name: "markdown" }
         Dep { name: "native_shell", allow_ffi: true }
-        Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "motion", source: .Blood }
         Dep { name: "protocol" }
         Dep { name: "wire" }

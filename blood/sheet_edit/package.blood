@@ -19,7 +19,6 @@ Package {
         Dep { name: "sheet_drawings" }
         Dep { name: "sheet_layout" }
         Dep { name: "vba_projects" }
-        Dep { name: "wire" }
     ]
     test_caps: [.Fs, .Stdio]
     test_deps: [

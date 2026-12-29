@@ -13,6 +13,8 @@ Package {
         Dep { name: "model_pictures" }
         Dep { name: "protocol" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [
         Dep { name: "wire" }
     ]
 }

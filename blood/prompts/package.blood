@@ -5,7 +5,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "config_core" }
-        Dep { name: "protocol" }
     ]
     test_caps: [.Env, .Fs]
 }

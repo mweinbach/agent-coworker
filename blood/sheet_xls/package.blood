@@ -14,7 +14,6 @@ Package {
         Dep { name: "vba_projects" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
-        Dep { name: "sheet_parts" }
         Dep { name: "sheet_pivots" }
         Dep { name: "sheet_older" }
         Dep { name: "slide_older" }

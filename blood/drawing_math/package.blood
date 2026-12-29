@@ -12,8 +12,4 @@ Package {
         Dep { name: "office_files" }
     ]
     test_caps: [.Env, .Fs, .Scheduler]
-    test_deps: [
-        Dep { name: "system_fonts", caps: [.Fs] }
-        Dep { name: "drawing_raster" }
-    ]
 }

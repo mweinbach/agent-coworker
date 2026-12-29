@@ -13,6 +13,5 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     test_deps: [
         Dep { name: "drawing" }
-        Dep { name: "office_fixtures", caps: [.Fs] }
     ]
 }

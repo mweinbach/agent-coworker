@@ -13,7 +13,6 @@ Package {
         Dep { name: "js_vm", caps: [.Clock, .Fs] }
         Dep { name: "loose" }
         Dep { name: "protocol" }
-        Dep { name: "sandbox_core" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "wire" }
     ]

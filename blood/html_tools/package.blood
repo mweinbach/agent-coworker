@@ -8,7 +8,6 @@ Package {
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "protocol" }
-        Dep { name: "sandbox_core" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "visualization" }

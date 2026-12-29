@@ -1,0 +1,89 @@
+/// `self_update`: the installed app looks for a newer build of its channel, downloads it, and takes its place.
+///
+/// [[look]] gets the signed feed and compares. [[Offer.prepare]] downloads the package beside the app, checks it against the
+/// signature and unpacks it. Until then nothing of the app has changed. [[Ready.apply]] renames the old app away and the new
+/// one into its place, and [[Ready.start]] opens it. Both are for the moment when the app is about to end.
+///
+/// - The key that signs the feeds comes from `cowork-package.json` of the copy that runs. On a Mac the app's own signature
+///   covers that file.
+/// - The new app is unpacked on the same disk, so that taking its place is only a rename. The old one is removed by the new
+///   one, as Windows doesn't let go of a program that still runs.
+/// - A Mac keeps its permissions, because both apps have the same identifier and the same developer.
+/// - `COWORK_UPDATE_FEED` names another address for the feed and the packages, for tests. The signature has to be right there
+///   too.
+namespace self_update
+
+pub struct Failure { pub message: str }
+
+fn failed(message: str) -> Failure { Failure { message: message.clone() } }
+
+/// The copy that runs.
+pub struct Own {
+    /// The path of its program, before anything was renamed.
+    pub program: str,
+    pub package: config.Installed,
+    pub channel: updater.Channel,
+    pub env: std.sys.EnvMap,
+}
+
+/// Nothing for a build from the sources.
+pub fn Own.find(env: std.sys.EnvMap) -> Option<Own> needs { std.sys.Fs, std.sys.Process } {
+    let program = config.canonicalize(std.sys.Process.self_path() ?? "")
+    let .Some(package) = config.installed(program) else { return .None }
+    .Some(Own { program, channel: updater.Channel.parse(package.channel) ?? .Stable, package, env: env.clone() })
+}
+
+/// What `updater` compares an offer with.
+pub fn Own.config(o: Own) -> updater.Config {
+    updater.Config {
+        packaged: true, current_version: o.package.version.clone(), target: o.package.target.clone(), public_key: o.package.public_key.clone(),
+        line: o.channel.line(), sequence: o.package.sequence,
+    }
+}
+
+/// The folder that an update replaces, with its name in an unpacked package.
+fn Own.root(o: Own) -> str fails { Failure } {
+    let flavor = std.path.host_flavor()
+    // How deep the program is: Contents/MacOS/Cowork, usr/bin/cowork-desktop, or right in the folder.
+    let steps: u64 = if o.package.target.starts_with("windows-") { 1 } else { 3 }
+    let at = o.program.clone()
+    for _ in 0..steps { at = std.path.parent_in(flavor, at) ?? fail failed("This copy of Cowork isn't in a folder that an update could replace.") }
+    if o.package.target.starts_with("darwin-") {
+        if !at.ends_with(".app") { fail failed("This copy of Cowork isn't in a folder that an update could replace.") }
+        // macOS starts an app that was never moved out of Downloads from a hidden copy that nobody can write.
+        if at.contains("/AppTranslocation/") || at.starts_with("/Volumes/Cowork Blood") {
+            fail failed("Cowork can't update itself from here. Move it to your Applications folder, open it there and try again.")
+        }
+    }
+    at
+}
+
+/// A name for the folder of an update. A file manager doesn't show it on a Mac or on Linux.
+priv const WORK: str = ".cowork-update-"
+
+/// Where that folder is: beside an app that is replaced as a whole, but inside a folder of Windows, which can't be renamed
+/// while one of its programs runs.
+fn work_parent(root: str, in_place: bool) -> str { if in_place { root.clone() } else { std.path.parent_in(std.path.host_flavor(), root) ?? root.clone() } }
+
+fn new_work(parent: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail failed("Cowork couldn't prepare the update.") }
+    let dir = config.join(parent, "${WORK}${std.enc.hex_str(bytes.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { .. } => fail failed("Cowork can't write to ${parent}, so it can't update itself there. Download the new version from the release page.")
+    }
+    dir
+}
+
+/// Removes what earlier updates left: the old app, and downloads that nobody finished.
+pub fn Own.tidy(o: Own) needs { std.sys.Fs, std.sys.Clock } {
+    let root = o.root() catch { Failure { .. } => return }
+    let parent = work_parent(root, o.package.target.starts_with("windows-"))
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(parent) ?? [] {
+        if !(e.kind is .Dir) || !e.name.starts_with(WORK) { continue }
+        let dir = config.join(parent, e.name)
+        let st = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => continue }
+        // Another copy may be downloading right now.
+        if (std.sys.Fs.exists(config.join(dir, OLD)) ?? false) || now - st.modified.ns > 24 * 3600 * 1_000_000_000 { std.sys.Fs.remove_tree(dir) ?? () }
+    }
+}

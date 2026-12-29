@@ -1,0 +1,18 @@
+/// Replaces the installed app by a newer one: gets the signed feed of a channel, downloads and checks the package, puts it in
+/// the place of the old one and starts it. What an offer has to fulfil is in `updater`, which never opens a connection.
+///
+/// The `caps` are what `model_http` declares.
+Package {
+    name: "self_update"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "runtime_core" }
+        Dep { name: "updater", caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }]
+    ffi: Ffi {}
+}

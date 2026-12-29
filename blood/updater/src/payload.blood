@@ -52,13 +52,14 @@ pub struct Verification {
     pub expected_version: Option<str> = .None,
     pub expected_prefix: str = "",
     pub require_targets: Vec<str> = [],
+    pub line: Line = Line {},
 }
 
 pub struct Report { pub version: str, pub targets: Vec<str> }
 
 /// Authenticate the entire feed before opening any local payload. Require the named subset, but check every file.
 pub fn verify(raw: str, dir: str, params: Verification) -> Report needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let m = verify_manifest(raw, params.public_key, params.expected_prefix)?
+    let m = verify_manifest(raw, params.public_key, params.expected_prefix, params.line)?
     if params.expected_version is .Some(want) && m.version != version_of(want)? { fail refused("Unexpected release version ${m.version}") }
     for key in params.require_targets {
         if !m.targets.contains(key) { fail refused("Missing required target ${key}") }

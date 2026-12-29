@@ -47,6 +47,7 @@ fn collect(r: Request, p: Platform, dir: str, archive: str, expected: updater.St
     if updater.unpack(updater.join(dir,archive),preview,p.prefix())? != expected { fail updater.refused("Changed Linux archive") }
     let _ = discover(updater.join(preview,p.prefix()),r.platform)?
     let result: Vec<Asset> = []
+    if !r.origin.is_none() { result.push(asset(dir,"${r.platform}-appdir",archive)?) }
     for (file,kind,arch,mode) in [
         ("Cowork.AppImage","appimage",p.cpu.clone(),0o755u32),
         ("Cowork.deb","deb",if p.cpu == "aarch64" { "arm64" } else { "amd64" },0o644u32),

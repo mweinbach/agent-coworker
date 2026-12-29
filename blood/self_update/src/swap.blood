@@ -1,0 +1,95 @@
+/// The new app takes the place of the old one.
+namespace self_update
+
+const NEW: str = "new"
+/// The app that was replaced. It tells [[Own.tidy]] that its folder is done with.
+const OLD: str = "old"
+
+/// An update that is unpacked beside the app.
+@derive(Eq, Show)
+pub struct Ready { pub root: str, pub work: str, pub version: str, pub target: str }
+
+/// Leaves either the new app or the old one, never a mix.
+pub fn Ready.apply(r: Ready) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let problem = "The update couldn't take the place of the old version, which is still there."
+    if r.target.starts_with("darwin-") && !is_sealed(config.join(config.join(r.work, NEW), "Cowork.app")) { fail failed("macOS didn't accept the signature of the update, so Cowork kept the old version.") }
+    let old = config.join(r.work, OLD)
+    let tree = config.join(r.work, NEW)
+    try {
+        if r.target.starts_with("windows-") { swap_entries(tree, r.root, old)?; return }
+        swap_whole(config.join(tree, if r.target.starts_with("darwin-") { "Cowork.app" } else { "Cowork.AppDir" }), r.root, old)?
+    } catch { std.sys.IoError { .. } => fail failed(problem) }
+}
+
+priv fn swap_whole(next: str, root: str, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.lstat(next)?.kind is .Dir) { fail std.sys.io(.Invalid, next) }
+    std.sys.Fs.rename(root, old)?
+    std.sys.Fs.rename(next, root) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.rename(old, root)?
+            fail std.sys.io(kind, path)
+        }
+    }
+}
+
+/// Windows lets one rename a program that runs, but not its folder. Files that didn't come with Cowork stay.
+priv fn swap_entries(next: str, root: str, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(old, 0o700)?
+    let done: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(next)? {
+        let place = config.join(root, e.name)
+        let was_there = std.sys.Fs.exists(place)?
+        let moved = try {
+            if was_there { std.sys.Fs.rename(place, config.join(old, e.name))? }
+            std.sys.Fs.rename(config.join(next, e.name), place) catch {
+                std.sys.IoError { kind, path } => {
+                    if was_there { std.sys.Fs.rename(config.join(old, e.name), place)? }
+                    fail std.sys.io(kind, path)
+                }
+            }
+        }
+        if moved is .Err(why) {
+            for i in 0..done.len() {
+                let (name, had) = done[done.len() - 1 - i].clone()
+                let at = config.join(root, name)
+                std.sys.Fs.rename(at, config.join(next, name)) ?? ()
+                if had { std.sys.Fs.rename(config.join(old, name), at) ?? () }
+            }
+            fail why
+        }
+        done.push((e.name.clone(), was_there))
+    }
+}
+
+/// The signature of the package has been checked. This is about the files on the disk, which macOS would refuse to start.
+priv fn is_sealed(app: str) -> bool needs { std.sys.Process } {
+    if !std.os.macos() { return true }
+    ran("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.clone()])
+}
+
+priv fn ran(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
+    out.status is .Code { code: 0 }
+}
+
+/// Opens the app in the place of the one that ends. `args` are for its program.
+pub fn start(root: str, target: str, args: [str]) -> bool needs { std.sys.Process } {
+    if target.starts_with("darwin-") {
+        // Through the system, so that it's an app of its own and not a part of the one that ends.
+        let all: Vec<str> = ["-n", root.clone()]
+        if !args.is_empty() { all.push("--args") }
+        for a in args { all.push(a.clone()) }
+        return ran("/usr/bin/open", all)
+    }
+    let program = if target.starts_with("windows-") { config.join(root, "cowork-desktop.exe") } else { config.join(root, "usr/bin/cowork-desktop") }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return false }
+    match child.detach() {
+        .Ok(_) => true
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort(); false }
+    }
+}

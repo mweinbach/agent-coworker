@@ -7,6 +7,39 @@ pub const APP: str = "cowork"
 pub const ARTIFACT: str = "desktop"
 pub const CHANNEL: str = "stable"
 
+/// The Blood app has updates of its own, so that neither app ever takes a package of the other for its own.
+pub const BLOOD_ARTIFACT: str = "desktop-blood"
+
+/// What a feed is for. Every signature covers it: a build of one channel can't pass for one of another.
+@derive(Eq, Show)
+pub struct Line { pub artifact: str = ARTIFACT, pub channel: str = CHANNEL }
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Stable, Dev }
+
+pub const CHANNELS: [Channel; 2] = [.Stable, .Dev]
+
+pub fn Channel.id(c: Channel) -> str { match c { .Stable => "stable", .Dev => "dev" } }
+
+pub fn Channel.name(c: Channel) -> str { match c { .Stable => "Stable", .Dev => "Dev" } }
+
+pub fn Channel.parse(id: str) -> Option<Channel> {
+    for c in CHANNELS { if c.id() == id { return .Some(c) } }
+    .None
+}
+
+pub fn Channel.line(c: Channel) -> Line { Line { artifact: BLOOD_ARTIFACT, channel: c.id() } }
+
+/// The signed file with the newest build of a channel. GitHub never takes a prerelease for the latest release, so the
+/// file of the dev builds lies in a release that stays.
+pub fn Channel.feed_url(c: Channel) -> str {
+    let releases = "https://github.com/${OWNER}/${REPO}/releases"
+    match c {
+        .Stable => "${releases}/latest/download/cowork-blood-stable.json"
+        .Dev => "${releases}/download/blood-dev-channel/cowork-blood-dev.json"
+    }
+}
+
 /// One full update payload. The file name comes from the URL and can never be a directory.
 pub struct Target {
     pub url: str,
@@ -132,12 +165,12 @@ fn file_name(url: str, expected_prefix: str) -> str fails { Error } {
 }
 
 /// Verify every target before exposing any of them. An empty URL prefix is for the offline release auditor only.
-pub fn verify_manifest(raw: str, public_key: str, expected_prefix: str) -> Manifest fails { Error } {
+pub fn verify_manifest(raw: str, public_key: str, expected_prefix: str, line: Line = Line {}) -> Manifest fails { Error } {
     let key = decode_public_key(public_key)?
     let doc = document(raw)?
     let root = doc.root()
-    if number_field(root, "schema")? != 1 || text_field(root, "app")? != APP || text_field(root, "artifact")? != ARTIFACT || text_field(root, "channel")? != CHANNEL {
-        fail refused("Expected a schema 1 Cowork desktop manifest on the stable channel")
+    if number_field(root, "schema")? != 1 || text_field(root, "app")? != APP || text_field(root, "artifact")? != line.artifact || text_field(root, "channel")? != line.channel {
+        fail refused("Expected a schema 1 Cowork ${line.artifact} manifest on the ${line.channel} channel")
     }
     let .Some(release) = root.get("release") else { fail refused("Missing release") }
     let .Some(targets) = release.get("targets") else { fail refused("Missing release targets") }
@@ -156,7 +189,7 @@ pub fn verify_manifest(raw: str, public_key: str, expected_prefix: str) -> Manif
             url: url.clone(), file_name: file_name(url, expected_prefix)?, size: number_field(node, "size")?,
             sha256: digest(text_field(node, "sha256")?)?, signature: text_field(node, "signature")?,
         }
-        let bytes = signing_message(manifest.sequence, manifest.version, name, target.size, target.sha256)?
+        let bytes = signing_message(manifest.sequence, manifest.version, name, target.size, target.sha256, line)?
         check_signature(key, bytes, target.signature)?
         manifest.targets.insert(move name, move target)
     }

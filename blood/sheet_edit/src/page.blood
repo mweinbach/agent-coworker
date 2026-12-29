@@ -51,26 +51,63 @@ fn Editor.page_setup(mut e: Editor, op: PageChange) -> str fails { Error } {
     }
     if op.repeat_rows.is_some() || op.repeat_columns.is_some() {
         let name = e.quoted_name(sheet)
-        let parts: Vec<str> = []
-        if op.repeat_columns is .Some(columns) {
-            if columns != "none" {
-                let area = sheet_model.Area.parse(if columns.contains(":") { columns.clone() } else { "$columns:$columns" })
-                if area is .Some(own) && own.is_all_rows() { parts.push("$name!${absolute(own)}") } else {
+        let kept: (Option<str>, Option<str>) = if op.repeat_columns.is_none() || op.repeat_rows.is_none() { e.print_titles(sheet) } else { (.None, .None) }
+        let columns: Option<str> = kept.0
+        let rows: Option<str> = kept.1
+        if op.repeat_columns is .Some(text) {
+            if text == "none" {
+                columns = .None
+            } else {
+                let area = sheet_model.Area.parse(if text.contains(":") { text.clone() } else { "$text:$text" })
+                if area is .Some(own) && own.is_all_rows() { columns = .Some("$name!${absolute(own)}") } else {
                     fail error("\"repeat_columns\" is written like \"A:B\".")
                 }
             }
         }
-        if op.repeat_rows is .Some(rows) {
-            if rows != "none" {
-                let area = sheet_model.Area.parse(if rows.contains(":") { rows.clone() } else { "$rows:$rows" })
-                if area is .Some(own) && own.is_all_cols() { parts.push("$name!${absolute(own)}") } else {
+        if op.repeat_rows is .Some(text) {
+            if text == "none" {
+                rows = .None
+            } else {
+                let area = sheet_model.Area.parse(if text.contains(":") { text.clone() } else { "$text:$text" })
+                if area is .Some(own) && own.is_all_cols() { rows = .Some("$name!${absolute(own)}") } else {
                     fail error("\"repeat_rows\" is written like \"1:2\".")
                 }
             }
         }
+        let parts: Vec<str> = []
+        if columns is .Some(own) { parts.push(own.clone()) }
+        if rows is .Some(own) { parts.push(own.clone()) }
         let _ = e.set_name("_xlnm.Print_Titles", .Some(sheet), if parts.is_empty() { .None } else { .Some(std.text.join(parts, ",")) })
     }
     "Changed the page setup of sheet \"${e.sheet_name(sheet)}\"."
+}
+
+/// The repeating columns and rows currently stored in `_xlnm.Print_Titles` for a sheet.
+fn Editor.print_titles(e: Editor, sheet: u64) -> (Option<str>, Option<str>) {
+    let columns: Option<str> = .None
+    let rows: Option<str> = .None
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    let .Some(list) = x.child(x.root(), "definedNames") else { return (columns, rows) }
+    for item in x.elements(list) {
+        if x.whole(item, "localSheetId") != .Some(sheet) || !sheet_formulas.same_name(x.attr(item, "name") ?? "", "_xlnm.Print_Titles") { continue }
+        let text = x.text(item)
+        let from: u64 = 0
+        let is_quoted = false
+        for i in 0..text.len() + 1 {
+            if i < text.len() {
+                if text.byte(i) == '\'' { is_quoted = !is_quoted }
+                if is_quoted || text.byte(i) != ',' { continue }
+            }
+            let part = sheet_model.trim(text[from..i]).to_owned()
+            from = i + 1
+            let pieces = sheet_parts.split_range(part) catch { sheet_parts.Error { .. } => continue }
+            let .Some(area) = sheet_model.Area.parse(pieces.cells) else { continue }
+            if area.is_all_rows() && columns.is_none() { columns = .Some(part) }
+            else if area.is_all_cols() && rows.is_none() { rows = .Some(part) }
+        }
+        break
+    }
+    (columns, rows)
 }
 
 /// The areas to print in the form of the file.
@@ -155,8 +192,8 @@ fn set_page(mut x: office_files.Xml, op: PageChange, paper: Option<u32>) fails {
     if op.column_breaks is .Some(columns) {
         let at: Vec<u32> = []
         for i in 0..std.num.min(columns.len(), MAX_BREAKS + 1) {
-            let area = sheet_model.Area.parse("${columns[i]}1") ?? fail error("\"${columns[i]}\" is not a column. Write it in letters, such as \"D\".")
-            at.push(area.left)
+            let col = sheet_model.parse_col(sheet_model.trim(columns[i])) ?? fail error("\"${columns[i]}\" is not a column. Write it in letters, such as \"D\".")
+            at.push(col)
         }
         set_breaks(mut x, "colBreaks", move at, sheet_model.MAX_ROWS)?
     }

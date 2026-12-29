@@ -536,6 +536,14 @@ test "removing a filter shows only the rows it covered" {
     assert hidden == "19 "
 }
 
+test "replacing a filter shows the rows the old one hid" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"S!A1","values":[["Val"],[20],[30]]},{"op":"set","range":"S!C5","value":"=SUBTOTAL(109,A2:A3)"},{"op":"auto_filter","range":"S!A1:A3","columns":[{"column":"A","values":["30"]}]}"#)?
+    assert e.hidden_rows(0, 0, 2) == [false, true, false] && e.row("S", "C5") == "30"
+    let _ = e.does(r#"{"op":"auto_filter","range":"S!B1:B2"}"#)?
+    assert e.hidden_rows(0, 0, 2) == [false, false, false] && e.row("S", "C5") == "50"
+}
+
 test "many array formulas can be overwritten at once" {
     let rows = ""
     for r in 1..=5000 { rows.push("<row r=\"$r\"><c r=\"A$r\"><f t=\"array\" ref=\"A$r\">1+1</f><v>2</v></c><c r=\"B$r\"><f t=\"shared\" si=\"$r\" ref=\"B$r\">A$r</f><v>2</v></c></row>") }

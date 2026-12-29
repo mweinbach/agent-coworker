@@ -353,8 +353,27 @@ fn Editor.show_levels(mut e: Editor, sheet: u64, kind: LineKind, shown: u32) fai
             if !is_after && line.first > 0 && known.at(line.first - 1).is_none() { known.close_beside(mut changed, line.first - 1, is_after, level) }
         }
         let group = known.group_of(if is_after { line.first } else { line.last }, is_after)
-        line.collapsed = group > 0 && group >= level
-        if line != known.all[i] { changed.push(line) }
+        let is_collapsed = group > 0 && group >= level
+        if is_collapsed && line.first < line.last {
+            let edge = if is_after { line.first } else { line.last }
+            let mark = Line { first: edge, last: edge, level: line.level, hidden: line.hidden, collapsed: true }
+            let rest = Line {
+                first: if is_after { line.first + 1 } else { line.first }
+                last: if is_after { line.last } else { line.last - 1 }
+                level: line.level, hidden: line.hidden, collapsed: false
+            }
+            let update_rest = rest.hidden != known.all[i].hidden || known.all[i].collapsed
+            if is_after {
+                changed.push(mark)
+                if update_rest { changed.push(rest) }
+            } else {
+                if update_rest { changed.push(rest) }
+                changed.push(mark)
+            }
+        } else {
+            line.collapsed = is_collapsed
+            if line != known.all[i] { changed.push(line) }
+        }
         if line.level > 0 && is_after && line.last + 1 < kind.count() && known.at(line.last + 1).is_none() {
             known.close_beside(mut changed, line.last + 1, is_after, level)
         }

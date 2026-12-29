@@ -524,6 +524,19 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     if place == 0 || place > old.cols() + 1 { fail error("\"at\" is between 1 and ${old.cols() + 1}.") }
     if old.right + 1 >= sheet_model.MAX_COLS { fail error("The sheet has no room for another column.") }
     e.check_size(old)?
+    if table.header_rows == 0 {
+        if op.header is .Some(header) {
+            if sheet_model.trim(header).is_empty() { fail error("A column of a table needs a name.") }
+            let letters: u64 = 0
+            for _ in header.chars() { letters += 1 }
+            if letters > MAX_COLUMN_NAME { fail error("The name of a column has at most $MAX_COLUMN_NAME characters.") }
+            for own in table.columns {
+                if std.text.lower(own) == std.text.lower(header) {
+                    fail error("The columns of table \"${table.name}\" need different names, and \"$own\" is there already.")
+                }
+            }
+        }
+    }
     let col = old.left + place - 1
     let new = old
     new.right = old.right + 1
@@ -548,6 +561,15 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     if table.header_rows > 0 {
         e.set_cell(sheet, new.top, col, .Value(.Text(text.clone())))?
         e.sync_tables()?
+    } else if op.header.is_some() {
+        let root = e.file.package.trees[at].root()
+        let list = e.file.package.trees[at].child(root, "tableColumns") ?? fail error("A table has no list of columns.")
+        let columns = e.file.package.trees[at].elements(list)
+        let slot = (place - 1).to_u64()
+        if slot >= columns.len() { fail error("A table has no list of columns.") }
+        e.file.package.trees[at].set_attr(columns[slot], "name", sheet_parts.escape_text(text))
+        e.states[sheet].tables = .None
+        e.old.slicers = true
     }
     e.touch_table_users(table.name)
     "Added column \"$text\" to table \"${table.name}\", which now covers ${e.name_of(sheet, new)}."

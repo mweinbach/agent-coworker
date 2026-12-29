@@ -497,8 +497,12 @@ fn Faults.format(mut f: Faults, v: std.json.Value) -> Option<Look> {
 }
 
 fn Faults.condition_place(mut f: Faults, v: std.json.Value) -> ConditionPlace {
-    let _ = f.need(v, "number")
-    ConditionPlace { number: f.place_number(v, "number") ?? 1, sheet: f.text(v, "sheet") }
+    let number: u64 = 1
+    if f.need(v, "number") {
+        if v.get_view("number") is .Some(found) { if found.is_null() { f.note("number", wrong_type(found, "u32")) } }
+        number = f.place_number(v, "number") ?? 1
+    }
+    ConditionPlace { number, sheet: f.text(v, "sheet") }
 }
 
 fn condition_from(v: std.json.Value) -> Condition fails { Error } {

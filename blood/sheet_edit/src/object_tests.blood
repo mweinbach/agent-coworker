@@ -120,6 +120,15 @@ test "table columns come and go" {
     assert e.book.sheets[0].tables.is_empty() && e.row("Budget", "F2") == "421" && e.formula(0, "F2").contains(r"D$4")
 }
 
+test "adding a column to a headerless table keeps its header name" {
+    let e = costs()?
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","header_row":false},{"op":"add_table_column","name":"Costs","at":2,"header":"Room"}"#)?
+    let table = e.book.sheets[0].tables[0].clone()
+    assert table.header_rows == 0 && table.columns == ["Item", "Room", "Qty", "Price", "Total"]
+    assert e.row("Budget", "B2") == ""
+    assert e.failure(r#"{"op":"add_table_column","name":"Costs","header":"room"}"#).contains("already")
+}
+
 test "names belong to a sheet or to all" {
     let e = budget()?
     let _ = e.does(r#"{"op":"define_name","name":"Rate","refers_to":"=Budget!$B$2","comment":"All"},{"op":"define_name","name":"Rate","refers_to":"=Budget!$B$3","sheet":"Notes","hidden":true},{"op":"set","range":"Budget!G1","value":"=Rate"},{"op":"set","range":"Notes!G1","value":"=Rate"}"#)?
@@ -158,6 +167,21 @@ test "pages are set up in full" {
     let after = e.book.sheets[0].page.clone()
     assert after.row_breaks.is_empty() && after.first_page is .None
     assert !e.part("xl/workbook.xml")?.contains("Print_Titles")
+}
+
+test "page setup keeps the other repeat title and validates column breaks" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","repeat_rows":"1:2"}"#)?
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","repeat_columns":"A:B"}"#)?
+    assert e.part("xl/workbook.xml")?.contains(r#"Budget!$A:$B,Budget!$1:$2"#)
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","repeat_rows":"none"}"#)?
+    let after = e.part("xl/workbook.xml")?
+    assert after.contains(r#"Budget!$A:$B"#) && !after.contains(r#"$1:$2"#)
+    for bad in ["A1", "A1:B2", "1", "XFE"] {
+        assert e.failure("{\"op\":\"page_setup\",\"sheet\":\"Budget\",\"column_breaks\":[\"$bad\"]}").contains("is not a column")
+    }
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","column_breaks":[" c "]}"#)?
+    assert e.book.sheets[0].page.col_breaks == [2]
 }
 
 test "protection needs its password to end" {

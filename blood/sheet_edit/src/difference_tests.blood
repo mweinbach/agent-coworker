@@ -122,6 +122,26 @@ test "groups of columns that overlap are tidied" {
     assert !e.part(SHEET1)?.contains("outlineLevel")
 }
 
+test "show_levels collapses only the summary column of a multi-column span" {
+    let e = open_book(sheets_with(["<cols><col min=\"5\" max=\"7\" width=\"12\" customWidth=\"1\"/></cols><sheetData/>"])?)?
+    e.does(r#"{"op":"outline","columns":"B:D"}"#)?
+    e.does(r#"{"op":"outline","show_columns":1}"#)?
+    let lines = e.lines_of(0, .Columns, (0, 7))?
+    let .Some(col_e) = lines.at(4) else { assert false }
+    let .Some(col_f) = lines.at(5) else { assert false }
+    let .Some(col_g) = lines.at(6) else { assert false }
+    assert col_e.collapsed && !col_f.collapsed && !col_g.collapsed
+    let left = open_book(sheets_with(["<cols><col min=\"1\" max=\"3\" width=\"12\" customWidth=\"1\"/></cols><sheetData/>"])?)?
+    left.does(r#"{"op":"outline","sheet":"Page1","summary_right":false}"#)?
+    left.does(r#"{"op":"outline","columns":"D:F"}"#)?
+    left.does(r#"{"op":"outline","show_columns":1}"#)?
+    let left_lines = left.lines_of(0, .Columns, (0, 6))?
+    let .Some(col_a) = left_lines.at(0) else { assert false }
+    let .Some(col_b) = left_lines.at(1) else { assert false }
+    let .Some(col_c) = left_lines.at(2) else { assert false }
+    assert !col_a.collapsed && !col_b.collapsed && col_c.collapsed
+}
+
 test "sparklines that lose their cells leave no empty groups" {
     let ext = r#"<sheetData/><extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup type="column"><x14:sparklines><x14:sparkline><xm:f>Page1!B2:C2</xm:f><xm:sqref>F2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"#
     let e = open_book(sheets_with([ext])?)?

@@ -89,7 +89,13 @@ fn Editor.auto_filter(mut e: Editor, range: Option<str>, name: Option<str>, remo
     if e.has_table(sheet, area)? { fail error("The range has a table, which comes with its own filter.") }
     let at = e.change_frame(sheet)?
     let root = e.file.texts[at].frame.root()
+    let old = area_of_filter(e.file.texts[at].frame)
     e.file.texts[at].frame.remove_all(root, ["autoFilter"])
+    if old is .Some(prev) {
+        // Rows the replaced filter hid would stay out of sight for good.
+        e.show_rows(sheet, prev)?
+        if prev != area { e.look_again(sheet, prev) }
+    }
     add_filter(mut e.file.texts[at].frame, area, sheet_files.ORDER)
     e.look_again(sheet, area)
     let _ = e.set_name(FILTER_NAME, .Some(sheet), .Some("${e.quoted_name(sheet)}!${absolute(area)}"))

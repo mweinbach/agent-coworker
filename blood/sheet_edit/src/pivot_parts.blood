@@ -145,17 +145,31 @@ fn Editor.drop_from_slicers(mut e: Editor, sheet: u64, name: str) fails { Error 
         let gone: Vec<office_files.NodeId> = []
         let left: u64 = 0
         let x: view office_files.Xml = e.file.package.trees[at]
-        let .Some(list) = local_child(x, x.root(), "pivotTables") else { continue }
-        for entry in x.elements(list) {
-            if x.attr_is(entry, "tabId", id) && x.has_attr(entry, "name") && sheet_formulas.same_name(plain_attr(x, entry, "name"), name) {
-                gone.push(entry)
-            } else {
-                left += 1
+        if local_child(x, x.root(), "pivotTables") is .Some(list) {
+            for entry in x.elements(list) {
+                if x.attr_is(entry, "tabId", id) && x.has_attr(entry, "name") && sheet_formulas.same_name(plain_attr(x, entry, "name"), name) {
+                    gone.push(entry)
+                } else {
+                    left += 1
+                }
             }
         }
-        if gone.is_empty() { continue }
+        let stale_state: Option<office_files.NodeId> = .None
+        if local_child(x, x.root(), "state") is .Some(state) {
+            if x.attr_is(state, "filterTabId", id) && x.has_attr(state, "filterPivotName") && sheet_formulas.same_name(plain_attr(x, state, "filterPivotName"), name) {
+                stale_state = .Some(state)
+            }
+        }
+        if gone.is_empty() && stale_state.is_none() { continue }
         e.old.slicers = true
-        if left == 0 { let _ = e.remove_slicer_cache(part)? } else { for entry in gone { e.file.package.trees[at].detach(entry) } }
+        if !gone.is_empty() && left == 0 {
+            let _ = e.remove_slicer_cache(part)?
+        } else {
+            for entry in gone { e.file.package.trees[at].detach(entry) }
+            if stale_state is .Some(state) {
+                for attr in ["filterId", "filterPivotName", "filterTabId"] { e.file.package.trees[at].remove_attr(state, attr) }
+            }
+        }
     }
 }
 

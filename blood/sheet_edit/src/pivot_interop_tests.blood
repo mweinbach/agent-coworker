@@ -104,7 +104,7 @@ fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
             let d = office_fixtures.difference(done.failure, wanted_error)
             if d.is_empty() && done.failure.is_empty() {
                 d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n"))
-                if d.is_empty() { d = compare_parts(timeless(e.save_as_rust()?, known)?, result, mut parts, .With) }
+                if d.is_empty() { d = compare_parts(timeless(e.save_as_rust()?, known)?, result, mut parts, .With, RustGaps {}) }
             }
             if OWN_PIVOT_CALLS.to_vec().contains((i, c)) {
                 if d.is_empty() { out.push("case $i, call $c is as in Rust") }

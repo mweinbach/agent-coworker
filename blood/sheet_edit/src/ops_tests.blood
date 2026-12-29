@@ -47,6 +47,8 @@ test "null is not the same as nothing where it matters" {
     assert null.value.is_some()
     let .Note(note) = read_op("{\"op\":\"note\",\"range\":\"A1\",\"text\":null}")?.action else { fail error("another one") }
     assert note.text.is_some()
+    refuses(r#"{"op":"delete_conditional_format","number":null}"#, "invalid type: null, expected u32.")
+    refuses(r#"{"op":"change_conditional_format","number":null,"stop":true}"#, "invalid type: null, expected u32.")
 }
 
 test "rows after an operation" {

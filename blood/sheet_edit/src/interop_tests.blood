@@ -203,6 +203,9 @@ fn Editor.save_as_rust(mut e: Editor) -> Vec<u8> fails { Error } { e.file.save()
 fn compare_call(
     mut e: Editor, ops: std.json.Value, wanted: std.json.Value, known: std.BTreeSet<str>, mut parts: std.BTreeMap<str, Vec<str>>, formats: SeenFormats,
 ) -> str fails { Error } {
+    let unhidden = unhidden_by_filter(mut e, ops)
+    let kept_titles = kept_print_titles(e, ops)
+    let gaps = RustGaps { unhidden, kept_titles }
     let failure = ""
     let report = run_value(mut e, ops) catch {
         Error { message } => {
@@ -227,11 +230,11 @@ fn compare_call(
     let d = office_fixtures.difference(std.text.join(report.lines(), "\n"), std.text.join(report_lines(wanted), "\n"))
     if !d.is_empty() { return "report: $d" }
     let made = tidy_file(e.save_as_rust()?, known)?
-    if stale.is_empty() { return compare_parts(made, wanted, mut parts, formats) }
+    if stale.is_empty() { return compare_parts(made, wanted, mut parts, formats, gaps) }
     let own = e.uncalculated()
     if !own.is_empty() { return own }
     // The sheets with these cells are the only parts that may be different.
-    for line in compare_parts(made, wanted, mut parts, formats).split("\n") {
+    for line in compare_parts(made, wanted, mut parts, formats, gaps).split("\n") {
         let is_known = line.is_empty() || line.starts_with("made: ") || line.starts_with("wanted: ")
         for sheet in e.file.sheets {
             for cell in stale { if cell.starts_with("${sheet_formulas.quote_sheet(sheet.name)}!") && line.starts_with("${sheet.part}: ") { is_known = true } }
@@ -362,12 +365,120 @@ fn without_formats(lines: [str]) -> Vec<str> {
 /// Whether a call gives a name that Rust takes and Excel doesn't.
 fn has_cell_name(ops: std.json.Value) -> bool { std.json.encode(ops.clone()).contains("\"define_name\",\"name\":\"R1C1\"") }
 
+/// An existing `_xlnm.Print_Titles` half that `page_setup` keeps when only one side is passed.
+struct KeptTitle { sheet: u64, kept: str, is_rows: bool }
+
+/// Known Rust bugs whose frozen interop output differs from Blood's fixed behavior.
+struct RustGaps {
+    /// `(sheet_part, xml_row)` pairs that Blood unhid when `auto_filter` replaced an existing filter.
+    unhidden: Vec<(str, u32)> = []
+    /// Existing `_xlnm.Print_Titles` halves that Blood kept when `page_setup` passed only one side.
+    kept_titles: Vec<KeptTitle> = []
+}
+
+priv fn op_has_value(op: std.json.Value, key: str) -> bool {
+    let .Some(v) = op.get_view(key) else { return false }
+    if v is .Null { return false }
+    true
+}
+
+/// Rows that a replaced filter hid: Rust leaves them hidden until the filter is removed, while Blood unhides them.
+fn unhidden_by_filter(mut e: Editor, ops: std.json.Value) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if ops.len() != 1 { return out }
+    let op = ops.at_view(0) ?? return out
+    if word_in(op, "op") != "auto_filter" || op_has_value(op, "columns") { return out }
+    if op.get_view("remove") is .Some(flag) { if flag.as_bool() ?? false { return out } }
+    let range: Option<str> = if word_in(op, "range") == "" { .None } else { .Some(word_in(op, "range")) }
+    let name: Option<str> = if word_in(op, "sheet") == "" { .None } else { .Some(word_in(op, "sheet")) }
+    let (sheet, area) = e.filter_place(range, name) catch { Error { .. } => return out }
+    if area.is_none() { return out }
+    let at = e.text(sheet) catch { Error { .. } => return out }
+    let .Some(prev) = area_of_filter(e.file.texts[at].frame) else { return out }
+    if prev.top >= prev.bottom { return out }
+    let part = e.file.sheets[sheet].part.clone()
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    for place in rows.range(prev.top + 1, prev.bottom) {
+        if rows.row(place).hidden { out.push((part.clone(), place.number + 1)) }
+    }
+    out
+}
+
+/// Strips `hidden` from Rust's output on the exact rows that Blood unhid when replacing an auto filter.
+fn without_unhidden(lines: [str], part: str, unhidden: [(str, u32)]) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_empty = false
+    for i in 0..lines.len {
+        let line = lines[i].clone()
+        if is_empty { is_empty = false; continue }
+        if line.starts_with("<row ") {
+            for j in 0..unhidden.len {
+                if unhidden[j].0 == part && line.contains(" r=\"${unhidden[j].1}\"") {
+                    line = without_attr(line, "hidden")
+                    if line == "<row r=\"${unhidden[j].1}\"" && i + 1 < lines.len && lines[i + 1] == ">" { is_empty = true }
+                    break
+                }
+            }
+        }
+        if !is_empty { out.push(line) }
+    }
+    out
+}
+
+/// The existing half of `_xlnm.Print_Titles` that `page_setup` keeps when only one of `repeat_columns` or `repeat_rows`
+/// is passed; Rust wipes it.
+fn kept_print_titles(e: Editor, ops: std.json.Value) -> Vec<KeptTitle> {
+    let out: Vec<KeptTitle> = []
+    if ops.len() != 1 { return out }
+    let op = ops.at_view(0) ?? return out
+    if word_in(op, "op") != "page_setup" { return out }
+    let has_cols = op_has_value(op, "repeat_columns")
+    let has_rows = op_has_value(op, "repeat_rows")
+    if has_cols == has_rows { return out }
+    let name: Option<str> = if word_in(op, "sheet") == "" { .None } else { .Some(word_in(op, "sheet")) }
+    let sheet = e.sheet_for(name) catch { Error { .. } => return out }
+    let (cols, rows) = e.print_titles(sheet)
+    if has_cols {
+        if rows is .Some(own) { out.push(KeptTitle { sheet, kept: own.clone(), is_rows: true }) }
+    } else if cols is .Some(own) {
+        out.push(KeptTitle { sheet, kept: own.clone(), is_rows: false })
+    }
+    out
+}
+
+/// Adds back the half of `_xlnm.Print_Titles` that Rust drops when `page_setup` passes only one side.
+fn with_kept_titles(lines: [str], kept: [KeptTitle]) -> Vec<str> {
+    let out: Vec<str> = []
+    let next: Option<str> = .None
+    for i in 0..lines.len {
+        if next is .Some(own) {
+            out.push(own.clone())
+            next = .None
+            continue
+        }
+        let line = lines[i].clone()
+        out.push(line)
+        if i + 2 >= lines.len || lines[i + 2] != ">" || !lines[i].starts_with("<definedName ") { continue }
+        for j in 0..kept.len {
+            if !lines[i].contains(" localSheetId=\"${kept[j].sheet}\"") || !lines[i].contains(" name=\"_xlnm.Print_Titles\"") { continue }
+            let parsed = std.json.Value.parse(lines[i + 1]) catch { _ => continue }
+            let .Some(text) = parsed.as_str() else { continue }
+            let merged = if kept[j].is_rows { "$text,${kept[j].kept}" } else { "${kept[j].kept},$text" }
+            next = .Some(std.json.encode(merged))
+            break
+        }
+    }
+    out
+}
+
 /// Whether conditional formats are the same as in Rust.
 @derive(Copy, Eq)
 enum SeenFormats { With, Without }
 
 /// Compares the parts of a file after a call with those before it and what changed in Rust.
-fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut parts: std.BTreeMap<str, Vec<str>>, formats: SeenFormats) -> str {
+fn compare_parts(
+    made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut parts: std.BTreeMap<str, Vec<str>>, formats: SeenFormats, gaps: RustGaps,
+) -> str {
     let changes = wanted.get_view("parts") ?? return "no parts"
     if changes is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -382,6 +493,8 @@ fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut 
         let own: Vec<str> = parts.get_cloned(name) ?? []
         // What is in it is compared by the tests of `vba_projects`.
         if own == ["a project"] { return }
+        if !gaps.unhidden.is_empty() { own = without_unhidden(own, name, gaps.unhidden) }
+        if name == "xl/workbook.xml" && !gaps.kept_titles.is_empty() { own = with_kept_titles(own, gaps.kept_titles) }
         let both = (lines.clone(), own)
         if formats == .Without { both = (without_formats(both.0), without_formats(both.1)) }
         let d = office_fixtures.difference(without_leftovers(both.0), without_leftovers(both.1))

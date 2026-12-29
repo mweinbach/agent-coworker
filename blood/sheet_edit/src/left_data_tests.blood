@@ -69,3 +69,9 @@ test "a refresh can forget names that are gone" {
     for name in e.part_list()? { if name.contains("pivot") && name.ends_with(".xml") { assert !e.part(name)?.contains("North") } }
     assert e.run_text(r#"{"op":"refresh_pivot"}"#)?.steps[0] == "Refreshed the pivot table \"PivotTable1\"."
 }
+
+test "a failed refresh with forget clears the forgets flag" {
+    let e = simple()?
+    assert !e.failure(r#"{"op":"refresh_pivot","name":"NoSuchPivot","forget":true}"#).is_empty()
+    assert !e.forgets
+}

@@ -422,3 +422,26 @@ test "a slicer needs room among the drawings of its sheet" {
     let _ = full.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product"}"#)?
     assert full.failure(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Sales"}"#).contains("The sheet has too many drawings.")
 }
+
+test "deleting a pivot clears stale timeline state references" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true}"#)?
+    e.pivots_with_ops(r#"{"op":"create_pivot","source":"Data!A1:E6","at":"Pivot!H1","name":"Second","rows":["Product"],"values":["Units"]}"#)?
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Day","pivots":["PivotTable1","Second"]}"#)?
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","from":"2024-02-01","to":"2024-04-30"}"#)?
+    let part = ""
+    for name in e.part_list()? { if name.starts_with("xl/timelineCaches/") { part = name.clone() } }
+    assert e.part(part)?.contains("filterPivotName=\"PivotTable1\"")
+    let start = e.version()
+    e.pivots_with_ops(r#"{"op":"delete_pivot","name":"PivotTable1"}"#)?
+    let after = e.part(part)?
+    assert !after.contains("filterPivotName=") && !after.contains("filterTabId=") && !after.contains("filterId=")
+    assert !after.contains("PivotTable1") && after.contains("Second")
+    assert e.restore(start)
+    let xml = e.part(part)?
+    let tables = "<pivotTables>${between(xml, "<pivotTables>", "</pivotTables>")}</pivotTables>"
+    let lone = e.reopened([Swap { part: part.clone(), old: tables, new: "" }])?
+    lone.pivots_with_ops(r#"{"op":"delete_pivot","name":"PivotTable1"}"#)?
+    let cleared = lone.part(part)?
+    assert !cleared.contains("filterPivotName=") && !cleared.contains("filterTabId=") && !cleared.contains("filterId=")
+}

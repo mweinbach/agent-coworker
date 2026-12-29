@@ -189,9 +189,12 @@ fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepa
 
 fn Editor.refresh_pivot(mut e: Editor, op: PivotRefresh) -> str fails { Error } {
     e.forgets = op.forget
-    let done = if op.from_file is .Some(file) { e.refresh_from_file(op, file)? } else { e.update_pivots(op)? }
+    let result: Result<str, Error> = try { if op.from_file is .Some(file) { e.refresh_from_file(op, file)? } else { e.update_pivots(op)? } }
     e.forgets = false
-    done
+    match result {
+        .Ok(done) => done
+        .Err(Error { message }) => fail Error { message }
+    }
 }
 
 /// Reads the data of pivot tables again.

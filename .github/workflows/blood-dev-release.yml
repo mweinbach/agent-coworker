@@ -154,13 +154,13 @@ jobs:
       - name: Build the programs
         run: |
           mkdir -p "$OUT/bin"
-          blood build delivery.main -o "$OUT/delivery$EXE"
+          blood build delivery.main --dev -o "$OUT/delivery$EXE"
           blood build cli.main -o "$OUT/bin/cowork$EXE"
           blood build server.main -o "$OUT/bin/cowork-server$EXE"
           blood build desktop.main -o "$OUT/bin/cowork-desktop$EXE"
           if [ "$RUNNER_OS" = Linux ]; then
             mkdir "$OUT/tool"
-            blood build release_tool.main -o "$OUT/tool/cowork-release"
+            blood build release_tool.main --dev -o "$OUT/tool/cowork-release"
           fi
 
       - name: Package them

@@ -30,7 +30,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 
 Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory and concurrent `blood test` processes contend on `~/.cache/blood/v1` (slower than sequential). `./check.sh test --shard 2/5` runs the second of five parts. CI runs the parts side by side. Parts are packed by measured compile time in `test_costs.txt` (test-file line count stacked `server/` with other long compiles into a 29-minute part while another part finished in 8 minutes). Do not pass a package folder (`blood test <pkg>/`), `src/lib.blood`, or `--all-reaching` during focused runs: Blood then compiles every reverse-dep of that package (use `./check.sh test --pkg <pkg>` instead).
 
-`.blood/` is the compiler's local store. `vendor/`, `pkg/`, `config_core/src/bundled.blood` and `prompts/src/bundled.blood` come from `update.sh`. Git ignores all five. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
+`.blood/` is the compiler's legacy local store; Blood 0.0.26 stores its workspace and object cache under `BLOOD_CACHE_DIR` (when set) or `${XDG_CACHE_HOME:-~/.cache}/blood`. When running `blood` under an isolated `HOME` (such as `env -i HOME=...`), forward `BLOOD_CACHE_DIR` (if set) and `XDG_CACHE_HOME` so it reuses the shared cache instead of compiling cold. `blood build` defaults to `--release` while `blood test` defaults to `--dev`; pass `--dev` to local smoke builds to reuse the test object cache, and pass `--failed` or `-x` while iterating on failing tests. `vendor/`, `pkg/`, `config_core/src/bundled.blood` and `prompts/src/bundled.blood` come from `update.sh`. Git ignores all five. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 
 ## Packages
 
@@ -247,7 +247,7 @@ The Blood server is a development build. Use a fresh home outside the workspace.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 scratch=$(mktemp -d)
-(cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
+(cd blood && blood build server.main --dev -o "$scratch/cowork-server" --all-errors)
 COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test \
   --test-name-pattern='serves /cowork/health|serves /cowork/fs|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools|discovers workspace skills|round-trips spreadsheet' \
   ./test/rust-server.extensions-and-office.integration.test.ts \
@@ -344,9 +344,9 @@ Run these from the repository root on macOS. The sidecar and the CLI live in the
 export PATH="$HOME/.blood/bin:$PATH"
 scratch=$(mktemp -d)
 mkdir "$scratch/home" "$scratch/work"
-(cd blood && blood build cli.main -o "$scratch/cowork" --all-errors)
-(cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
-(cd blood && blood build release_tool.main -o "$scratch/cowork-release" --all-errors)
+(cd blood && blood build cli.main --dev -o "$scratch/cowork" --all-errors)
+(cd blood && blood build server.main --dev -o "$scratch/cowork-server" --all-errors)
+(cd blood && blood build release_tool.main --dev -o "$scratch/cowork-release" --all-errors)
 "$scratch/cowork" --help
 "$scratch/cowork-release" --help
 "$scratch/cowork" --dir "$scratch/work" --home "$scratch/home"

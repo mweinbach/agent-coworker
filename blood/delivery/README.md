@@ -4,7 +4,7 @@
 
 ## Try a macOS build
 
-Run this from the repository root on Apple silicon after preparing the Blood workspace and adding the desktop package. The commands use a fresh home, build each executable and leave the opt-in bundle in the printed scratch tree. For Intel layout fixtures the target key is `macos-x86_64`.
+Run this from the repository root on Apple silicon after preparing the Blood workspace and adding the desktop package. The commands use a fresh home (forwarding `XDG_CACHE_HOME` so `blood` keeps its shared object cache instead of compiling cold), build each executable with `--dev` (omit `--dev` for an optimized `--release` preview), and leave the opt-in bundle in the printed scratch tree. For Intel layout fixtures the target key is `macos-x86_64`.
 
 ```sh
 (
@@ -14,20 +14,22 @@ Run this from the repository root on Apple silicon after preparing the Blood wor
   printf 'Scratch directory %s\n' "$scratch"
   mkdir -p "$scratch/bin" "$scratch/home/.blood/bin" "$scratch/tmp"
   ln -s "$HOME/.blood/default/blood" "$scratch/home/.blood/bin/blood"
-  env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" SCRATCH="$scratch" \
+  env -i HOME="$scratch/home" XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" \
+    ${BLOOD_CACHE_DIR:+"BLOOD_CACHE_DIR=$BLOOD_CACHE_DIR"} \
+    TMPDIR="$scratch/tmp" SCRATCH="$scratch" \
     PATH="$scratch/home/.blood/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local /bin/sh -eu -c '
-      blood build desktop.main -o "$SCRATCH/bin/cowork-desktop" --all-errors
-      blood build server.main -o "$SCRATCH/bin/cowork-server" --all-errors
-      blood build cli.main -o "$SCRATCH/bin/cowork" --all-errors
-      blood build delivery.main -o "$SCRATCH/cowork-delivery" --all-errors
+      blood build desktop.main --dev -o "$SCRATCH/bin/cowork-desktop" --all-errors
+      blood build server.main --dev -o "$SCRATCH/bin/cowork-server" --all-errors
+      blood build cli.main --dev -o "$SCRATCH/bin/cowork" --all-errors
+      blood build delivery.main --dev -o "$SCRATCH/cowork-delivery" --all-errors
       "$SCRATCH/cowork-delivery" --seal-macos macos-aarch64 1.4.0 "$SCRATCH/bin" "$SCRATCH/trial" \
         ../crates/cowork-desktop/packaging/icons/icon.icns
     '
 )
 ```
 
-For a workspace without `desktop.main`, run `blood test delivery/` in the prepared workspace. Tests supply nonempty, inert files for all three programs. They require no GUI, real installation, private signing key or account.
+For a workspace without `desktop.main`, run `./check.sh test --pkg delivery` in the prepared workspace. Tests supply nonempty, inert files for all three programs. They require no GUI, real installation, private signing key or account.
 
 ## Run a local Mac preview
 
@@ -91,4 +93,4 @@ The `assets` directory holds the development archive and, for supported updater 
 
 The disposable key and fixture feed are discarded. The unsigned fragment stays local. This flow never publishes, replaces a running app, uses a developer identity or contacts a notarization service. Remove the scratch directory after testing.
 
-Focused checks from `blood/` are `blood test delivery/`, `blood check delivery/`, `blood lint delivery/` and `blood build delivery.main -o "$scratch/cowork-delivery"`. Run tests sequentially in a private fixture home.
+Focused checks from `blood/` are `./check.sh test --pkg delivery`, `blood check --all-errors`, `./check.sh lint --pkg delivery` and `blood build delivery.main --dev -o "$scratch/cowork-delivery"`. Run tests sequentially in a private fixture home.

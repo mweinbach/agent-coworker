@@ -14,10 +14,12 @@ From the Blood workspace, after updating the toolchain and packages, run
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
-blood build desktop.main --release -o "$out/cowork-desktop"
-blood test desktop/
-blood lint desktop/
+blood build desktop.main --dev -o "$out/cowork-desktop"
+./check.sh test --pkg desktop
+./check.sh lint --pkg desktop
 ```
+
+Pass `--release` instead of `--dev` when measuring UI performance or keeping a preview build (`blood build` defaults to `--release`; `--dev` reuses `blood test`'s object cache).
 
 The workspace registers `desktop` alongside `client` and `updater`. Public
 platform dependencies include `pdf`, `ui`, `ui.app`, `ui_desktop`, `ui.tokens`. The generated graphics renderer also
@@ -226,11 +228,11 @@ check writes only temporary fixtures and inspects differences.
   export PATH="$HOME/.blood/bin:$PATH"
   scratch=$(mktemp -d)
   trap 'rm -f "$scratch/cowork-server" && rmdir "$scratch"' EXIT
-  blood build server.main --all-errors --release -o "$scratch/cowork-server"
+  blood build server.main --all-errors --dev -o "$scratch/cowork-server"
   COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" \
   COWORK_DESKTOP_BACKUP_TEST_SERVER="$scratch/cowork-server" \
-  BLOOD_TEST_NO_RESULT_CACHE=1 \
-  blood test desktop/ --engine native --timeout 540 --all-errors
+  BLOOD_NO_VERDICT_CACHE=1 \
+  ./check.sh test --pkg desktop --engine native --timeout 540 --all-errors
 )
 ```
 

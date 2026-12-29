@@ -146,8 +146,8 @@ impl Application for Shop {
                 "show" => {
                     m.app.dialogs.push(thing.a.to_u32())
                     if own_listener(m, thing.a.to_u32(), "ok_click") is .Some(l) {
-                        let args = Args.new([])
-                        call_listener(mut m, ask, l, mut args)?
+                        let call_args = Args.new([])
+                        call_listener(mut m, ask, l, mut call_args)?
                     }
                     return .Empty
                 }

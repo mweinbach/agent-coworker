@@ -248,7 +248,13 @@ priv fn rules_of(mut b: std.meta.Builder, s: std.meta.Schema, field: str, attrs:
     let named = std.meta.attr_variant(attrs, "format")? ?? "Any"
     let format = std.meta.enum_unit(mut b, helper(s, "Format")?, named)
     let rules = helper(s, "rules")?
-    quote { $rules($min, $max, $above, $format, $min_items, $max_items, $unique, $non_empty) }
+    let call = quote { $rules($min, $max, $above, $format, $min_items, $max_items, $unique) }
+    if non_empty {
+        let mark = helper(s, "non_empty_rules")?
+        quote { $mark($call) }
+    } else {
+        call
+    }
 }
 
 priv fn text_list(mut b: std.meta.Builder, words: Vec<str>) -> std.meta.Expr {

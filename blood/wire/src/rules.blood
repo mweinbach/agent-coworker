@@ -26,6 +26,11 @@ pub fn Rules.inside(r: Rules) -> Rules {
     Rules { min_items: .None, max_items: .None, unique: false, ..r }
 }
 
+/// Marks a rule set as rejecting whitespace-only strings. Called by derived code.
+pub fn non_empty_rules(r: Rules) -> Rules {
+    Rules { non_empty: true, ..r }
+}
+
 /// Called by derived code.
 pub fn rules(
     min: Option<i64>,
@@ -35,9 +40,8 @@ pub fn rules(
     min_items: Option<i64>,
     max_items: Option<i64>,
     unique: bool,
-    non_empty: bool,
 ) -> Rules {
-    Rules { min, max, above, format, min_items, max_items, unique, non_empty }
+    Rules { min, max, above, format, min_items, max_items, unique }
 }
 
 /// What `s` breaks, or nothing.

@@ -3,6 +3,7 @@
 namespace sheet_fixtures
 
 /// Which parts of a saved workbook [[what_is_wrong]] audits.
+@derive(Copy)
 pub enum AuditScope {
     Workbook,
     WorkbookAndPivots,

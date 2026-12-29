@@ -36,7 +36,7 @@ fn old_shapes_book(records: [Vec<u8>]) -> TestBook {
     TestBook { version: 0x500, before: joined_bytes(fonts), sheets: [TestSheet { records: joined_bytes(records) }] }
 }
 
-fn drawing_of(made: sheet_older.Converted) -> str fails { sheet_older.Error, office_files.Error } {
+fn drawing_of(made: sheet_older.Converted) -> str fails { office_files.Error } {
     let problems = what_is_wrong(made.bytes)?
     if problems != "" { return problems }
     part_of(made, "xl/drawings/drawing1.xml")?

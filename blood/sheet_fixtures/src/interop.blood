@@ -2,18 +2,21 @@
 namespace sheet_fixtures
 
 /// How [[quoted]] escapes strings in [[book_lines]].
+@derive(Copy)
 pub enum QuoteStyle {
     RustDebug,
     Json,
 }
 
 /// Which workbook notes [[book_lines]] emits.
+@derive(Copy)
 pub enum NoteFilter {
     KeepAll,
     SkipDamagedText,
 }
 
 /// Formatting options for [[book_lines]].
+@derive(Copy)
 pub struct BookLineStyle {
     pub quote: QuoteStyle,
     pub notes: NoteFilter,
@@ -346,9 +349,13 @@ priv fn named_part(text: str) -> FilePart {
 pub fn cases_in(all: str) -> Vec<FileCase> fails { std.NotFound } {
     let out: Vec<FileCase> = []
     for case in all[4..all.len() - 1].clone().split("\n=== ") {
+        let first: Option<FilePart> = .None
         let parts: Vec<FilePart> = []
-        for part in case.split("\n--- ") { parts.push(named_part(part)) }
-        let first = parts.remove(0)?
+        for part in case.split("\n--- ") {
+            let own = named_part(part)
+            if first is .None { first = .Some(own) } else { parts.push(own) }
+        }
+        let .Some(first) = first else { fail std.NotFound {} }
         out.push(FileCase { name: first.name.clone(), tables: first.text.clone(), parts })
     }
     out

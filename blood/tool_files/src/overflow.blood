@@ -4,6 +4,10 @@ namespace tool_files
 
 pub const DEFAULT_THRESHOLD: u64 = 25_000
 pub const PREVIEW_CHARS: u64 = 5_000
+/// What a script gets whole. It keeps the result to itself, and shows the model what it picks from it.
+pub const SCRIPT_THRESHOLD: u64 = 200_000
+/// Room for the answers of [[pages_itself]].
+priv const PAGED_THRESHOLD: u64 = 64_000
 priv const OVERFLOW: str = "toolOutputOverflow"
 priv const MAX_RESULT: u64 = 64 * 1024 * 1024
 
@@ -19,6 +23,19 @@ priv fn exempt(name: str) -> bool {
     name is "read" | "html_render" | "html_preview" | "skill" | "toolSearch" |
         "spawnAgent" | "listAgents" | "sendAgentInput" | "waitForAgent" | "inspectAgent" | "resumeAgent" | "closeAgent"
         || mcp_core.is_skill_content(name)
+}
+
+/// Tools that stop by themselves when an answer gets long, and say how to read on. The start of such an answer and a
+/// file with all of it would only cost the model more calls.
+priv fn pages_itself(name: str) -> bool { name is "sheet_read" | "slides_read" | "pdf_text" }
+
+/// How many characters of a result go out whole, or 0 for all. A limit that the user made smaller holds for everything
+/// but scripts.
+fn room_for(tool: str, threshold: u64, in_script: bool) -> u64 {
+    if threshold == 0 { return 0 }
+    if in_script { return std.num.max(threshold, SCRIPT_THRESHOLD) }
+    if threshold >= DEFAULT_THRESHOLD && pages_itself(tool) { return std.num.max(threshold, PAGED_THRESHOLD) }
+    threshold
 }
 
 pub fn wrapped_name(name: str, args: std.json.Value) -> Option<str> {
@@ -131,11 +148,12 @@ priv fn measured(s: str) -> (u64, u64, str) {
 }
 
 /// An optional threshold of zero turns spilling off. [[wrapped_name]] reports the tool a
-/// wrapper actually ran. A JSON result uses the same two-space indentation as Rust.
+/// wrapper actually ran. `in_script` is for a script that called the tool, see [[SCRIPT_THRESHOLD]]. A JSON result uses the same two-space indentation as Rust.
 pub fn spill(
     ctx: tool_core.Context, name: str, inner: Option<str>, call: str, move output: tool_core.Output, threshold: Option<u64>,
+    in_script: bool = false,
 ) -> tool_core.Output needs { std.sys.Fs, FileSys, tool_core.Host } fails { tool_core.Error } {
-    let limit = threshold ?? 0
+    let limit = room_for(inner ?? name.clone(), threshold ?? 0, in_script)
     if limit == 0 || is_exempt(name, inner) || (name is "codeMode" | "codeModeWait" && output.contains_media()) {
         return move output
     }

@@ -179,6 +179,7 @@ pub fn overview(book: sheet_model.Workbook, pivot_words: |sheet_model.Pivot| -> 
     for i in 0..std.num.min(book.sheets.len(), MAX_SHEETS) {
         push_sheet(mut out, book, book.sheets[i], i < MAX_PREVIEWS) { pivot => pivot_words(pivot) }
     }
+    if book.sheets.len() > MAX_SHEETS { out.push("${book.sheets.len() - MAX_SHEETS} more sheet(s) are not listed here.\n") }
     for note in book.notes { out.push("Note: $note\n") }
     out
 }

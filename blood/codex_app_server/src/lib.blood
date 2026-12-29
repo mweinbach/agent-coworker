@@ -11,6 +11,7 @@
 /// there each time it looks for a line from Codex.
 ///
 /// Different from Rust on purpose:
+/// - Codex's scripts are told how to show a picture in the result of one of our tools, and [[Ask.Run]] says whether a script calls.
 /// - The next turn of a session goes to the app server that has its thread loaded, if nothing about the thread has
 ///   changed. Rust starts a new one for every turn. That costs the start each time, and from the second turn on
 ///   the scripts of code mode don't show, because Codex only sends them for threads that it started itself.
@@ -40,8 +41,9 @@
 ///   itself. If it names none, it doesn't show when a tool of its shows.
 /// - If the settings or the lists of connectors can't be read, that is an error. Rust then shows all connectors as
 ///   enabled, or none.
+/// - Codex's own searches of the web show, with the pages that it opens and what it looks for in them.
 ///
-/// As in Rust, Codex's own searches of the web don't show, and the effort `ultra` isn't passed on.
+/// As in Rust, the effort `ultra` isn't passed on.
 namespace codex_app_server
 
 /// The provider's id, and the name of its section in the options.

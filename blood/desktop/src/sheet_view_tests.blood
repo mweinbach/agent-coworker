@@ -261,3 +261,64 @@ test "the pointer over a chart tells the values there, and leaving it, a click a
         assert s.sheet.hover.is_none()
     }
 }
+
+/// The place that the message box and the assistant are told.
+priv fn State.told_place(s: State) -> str { string(s.viewing(),"place") }
+
+test "Escape takes the selection away, and an arrow key brings it back where it was" {
+    let s = sample()
+    s.screen = .Preview
+    let before = s.cell_text("B2")
+    s.sheet.choose(CellSpot { row: 1, col: 1 },CellSpot { row: 3, col: 2 })
+    assert s.told_place() == "Budget!B2:C4" && !get(s.viewing(),"selection").is_null()
+    s.press_on(.Escape)
+    assert s.sheet.cleared && s.sheet.field.value == "" && s.sheet.handle_at().is_none()
+    assert s.told_place() == "Budget" && get(s.viewing(),"selection").is_null()
+    // Nobody sees which cells these would change.
+    s.act(.Sheet(.Type("7")))
+    s.press_on(.Delete)
+    s.press_on(.Char { ch: 'b' },ui.Mods { cmd: true })
+    s.press_on(.Char { ch: 'x' },ui.Mods { cmd: true })
+    provide { drawing_fonts.FontFiles.Nothing } { s.paste_cells("9",false) }
+    s.press_on(.Escape)
+    assert s.sheet.cleared && s.sheet.undo.is_empty() && s.sheet.copied.is_none() && s.cell_text("B2") == before
+    s.press_on(.Down)
+    assert !s.sheet.cleared && s.sheet.picked.at == CellSpot { row: 1, col: 1 } && s.told_place() == "Budget!B2"
+    s.press_on(.Down)
+    assert s.sheet.picked.at == CellSpot { row: 2, col: 1 }
+    s.press_on(.Escape)
+    s.press_on(.Char { ch: 'a' },ui.Mods { cmd: true })
+    assert !s.sheet.cleared && s.sheet.area().is_all_rows()
+}
+
+test "Escape first ends what is typed, copied, searched or opened, and only then takes the selection away" {
+    let s = sample()
+    let to = CellSpot { row: 1, col: 1 }
+    let before = s.cell_text("B2")
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type("1750")))
+    s.press_on(.Escape)
+    assert s.sheet.entry is .None && !s.sheet.cleared && s.cell_text("B2") == before
+    s.act(.Sheet(.Do(.Copy)))
+    s.press_on(.Escape)
+    assert s.sheet.copied.is_none() && !s.sheet.cleared
+    s.sheet.find.open = true
+    s.press_on(.Escape)
+    assert !s.sheet.find.open && !s.sheet.cleared
+    s.press_on(.F { n: 10 },ui.Mods { shift: true })
+    assert s.popup.is_open()
+    // As it comes from the window.
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    provide { drawing_fonts.FontFiles.Nothing } { s.sheet_update(.Key { key: .Escape, mods: ui.Mods {} },mut cmds) }
+    assert !s.popup.is_open() && !s.sheet.cleared
+    s.press_on(.Escape)
+    assert s.sheet.cleared
+}
+
+test "Escape on a chart leaves nothing selected" {
+    let s = sample()
+    s.act(.Sheet(.InsertChart("column")))
+    assert s.sheet.drawing.is_some()
+    s.press_on(.Escape)
+    assert s.sheet.drawing.is_none() && s.sheet.cleared
+}

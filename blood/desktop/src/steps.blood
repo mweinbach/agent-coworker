@@ -64,7 +64,7 @@ fn step_kind(tool: str) -> StepKind {
         "edit" | "edit_file" | "editfile" | "multiedit" | "multi_edit" | "str_replace" | "str_replace_editor" | "apply_patch" | "applypatch" | "filechange" | "file_change" => return .Edit
         "write" | "write_file" | "writefile" | "create" | "create_file" | "createfile" => return .Create
         "bash" | "commandexecution" | "command_execution" | "shell" | "exec" | "exec_command" | "run_command" => return .Command
-        "websearch" | "web_search" | "nativewebsearch" => return .WebSearch
+        "websearch" | "web_search" | "nativewebsearch" | "nativefindinpage" => return .WebSearch
         "webfetch" | "web_fetch" | "fetch" | "nativeurlcontext" => return .Fetch
         "grep" | "glob" | "find" | "nativefilesearch" => return .Search
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => return .Plan
@@ -99,6 +99,7 @@ fn tool_title(tool: str) -> str {
     match lower(tool) {
         "nativewebsearch" | "websearch" | "web_search" => return "Web Search"
         "nativeurlcontext" => return "URL Context"
+        "nativefindinpage" => return "Find in Page"
         "nativefilesearch" => return "File Search"
         "nativegooglemaps" => return "Google Maps"
         "nativemcpservertool" => return "MCP Tool"
@@ -243,6 +244,10 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
             let line = first_line(command_in(input))
             if line != "" { line } else { "a command" }
         }
+        .WebSearch if lower(tool) == "nativefindinpage" => {
+            let (words,url) = (first_line(pick(input,["pattern"])),pick(input,["url"]))
+            if words == "" { url } else if url == "" { "“$words”" } else { "“${shorten(words,80)}” in $url" }
+        }
         .WebSearch => { let many = queries(input); if many.is_empty() { pick(input,["query","q"]) } else { few(many) } }
         .Fetch => {
             let url = pick(input,["url"])
@@ -294,6 +299,7 @@ fn Step.verb(s: Step) -> str {
         .Create => if done { "Created" } else { "Creating" }
         .Command => match s.state { .Denied => "Attempted", .Done | .Failed => "Ran", _ => "Running" }
         .Search => if done { "Searched" } else { "Searching" }
+        .WebSearch if lower(s.tool) == "nativefindinpage" => if done { "Looked for" } else { "Looking for" }
         .WebSearch => if done { "Searched the web" } else { "Searching the web" }
         .Fetch => if done { "Fetched" } else { "Fetching" }
         .Plan => if done { "Updated plan" } else { "Updating plan" }
@@ -723,7 +729,12 @@ priv fn Detail.call_facts(mut d: Detail, name: str, input: std.json.Value) {
             let many = queries(input)
             if many.is_empty() { d.fact("Query",pick(input,["query","q"])) } else { d.fact("Queries",std.text.join(many,"\n")) }
         }
-        "nativeurlcontext" => d.fact("URLs",std.text.join(strings(input,"urls",64),"\n"))
+        "nativeurlcontext" => {
+            // Codex opens one page at a time.
+            d.fact("URL",pick(input,["url"]))
+            d.fact("URLs",std.text.join(strings(input,"urls",64),"\n"))
+        }
+        "nativefindinpage" => { d.fact("Pattern",pick(input,["pattern"])); d.fact("URL",pick(input,["url"])) }
         "webfetch" | "web_fetch" => d.fact("URL",pick(input,["url"]))
         "grep" | "glob" | "find" => { d.fact("Pattern",pick(input,["pattern","query"])); d.fact("Path",middle(pick(input,["path","cwd"]),56)) }
         "todowrite" | "todo_write" | "update_plan" => {

@@ -104,6 +104,22 @@ test "a model asks about a workbook" {
     }
 }
 
+test "a model asks about several ranges at once" {
+    provide { std.sys.Host } {
+        let book = read(office_fixtures.bytes("workbook.xls")?, "a.xls", NOON, going())?
+        let one = answer(book, Question { range: .Some("Sales!A1:B2") })?
+        let all = answer_ranges(book, Question {}, ["Sales!A1:B2", "Nothing!A1", "Sales"])?
+        assert all.starts_with(one.trim_end()) && all.contains("Revenue")
+        assert all.contains("Nothing!A1 could not be read: There is no sheet \"Nothing\".")
+        assert answer_ranges(book, Question { find: .Some("north") }, ["Sales!A1:A3"])?.contains("A2")
+        assert words(try { answer_ranges(book, Question {}, ["Nothing!A1", "Nothing!A2"])? }).starts_with("There is no sheet \"Nothing\".")
+    }
+    let long = read(long_text(200_000), "long.csv", NOON, going())?
+    let some = answer_ranges(long, Question {}, ["A1:C2", "A:C", "A5:C6", "B7"])?
+    assert some.len() < MAX_ANSWER + 1000 && some.contains("This answer is full. Read A")
+    assert some.contains("Read these ranges in another call: A5:C6, B7")
+}
+
 test "an answer about a large sheet is short and says what is left" {
     let book = read(long_text(200_000), "long.csv", NOON, going())?
     let started = std.perf.now_ns()

@@ -44,25 +44,70 @@ pub fn find_sheet(book: sheet_model.Workbook, name: Option<str>) -> u32 fails { 
     fail error("Say which sheet, as in \"Budget!A1:F40\". The sheets are ${std.text.join(names, ", ")}.")
 }
 
+/// Answers `question` for each of `ranges` instead of its own, in one text as long as [[answer]] gives. A range that can't be
+/// read says why in its place, unless none can.
+pub fn answer_ranges(book: sheet_model.Workbook, question: Question, ranges: [str]) -> str fails { Error } {
+    let out = ""
+    let good = false
+    for i in 0..ranges.len {
+        if out.len() >= MAX_ANSWER {
+            out.push("This answer is full. Read these ranges in another call: ${std.text.join(ranges[i..].to_vec(), ", ")}\n")
+            break
+        }
+        let part = try {
+            let place = place_of(book, .Some(ranges[i].clone()), question.sheet)?
+            if question.find is .Some(query) { "In ${ranges[i]}: ${found(book, query, place)?}" } else { cells(book, place, question, MAX_ANSWER - out.len())? }
+        }
+        if !out.is_empty() { out.push("\n") }
+        match part {
+            .Ok(text) => {
+                good = true
+                out.push(text)
+                if !text.ends_with("\n") { out.push("\n") }
+            }
+            .Err(e) => {
+                if !good && i + 1 == ranges.len { fail e }
+                out.push("${ranges[i]} could not be read: ${e.message}\n")
+            }
+        }
+    }
+    push_remarks(mut out, book)
+    out
+}
+
 /// Answers a question about a workbook as text. Of a large sheet, only the cells that fit into the answer are looked at.
 pub fn answer(book: sheet_model.Workbook, question: Question) -> str fails { Error } {
     let place = place_of(book, question.range, question.sheet)?
-    if question.find is .Some(query) {
-        let only: Option<sheet_parts.Within> = .None
-        if place.sheet.is_some() || place.area.is_some() {
-            only = .Some(sheet_parts.Within { sheet: find_sheet(book, place.sheet)?, area: place.area ?? sheet_model.Area.whole_sheet() })
-        }
-        return sheet_parts.find_text(book, query, only, MAX_MATCHES)
-    }
+    if question.find is .Some(query) { return found(book, query, place)? }
     if place.sheet.is_none() && place.area.is_none() {
         let out = overview(book)
         push_restrictions(mut out, book)
         return out
     }
+    let out = cells(book, place, question, MAX_ANSWER)?
+    push_remarks(mut out, book)
+    out
+}
+
+priv fn push_remarks(mut out: str, book: sheet_model.Workbook) {
+    for note in book.notes { out.push("Note: $note\n") }
+    push_restrictions(mut out, book)
+}
+
+priv fn found(book: sheet_model.Workbook, query: str, place: Place) -> str fails { Error } {
+    let only: Option<sheet_parts.Within> = .None
+    if place.sheet.is_some() || place.area.is_some() {
+        only = .Some(sheet_parts.Within { sheet: find_sheet(book, place.sheet)?, area: place.area ?? sheet_model.Area.whole_sheet() })
+    }
+    sheet_parts.find_text(book, query, only, MAX_MATCHES)
+}
+
+/// The cells of a place in about `room` bytes, and what else the question asks about them.
+priv fn cells(book: sheet_model.Workbook, place: Place, question: Question, room: u64) -> str fails { Error } {
     let sheet = book.sheets[find_sheet(book, place.sheet)?.to_u64()]
-    let used = sheet.used_area() ?? return "Sheet \"${sheet.name}\" is empty."
+    let used = sheet.used_area() ?? return "Sheet \"${sheet.name}\" is empty.\n"
     let area = place.area ?? used
-    let part = sheet_parts.grid(book, sheet, area, question.show, MAX_ANSWER)
+    let part = sheet_parts.grid(book, sheet, area, question.show, room)
     let out = "Sheet \"${sheet.name}\", used range $used. "
     if part.shown is .Some(shown) {
         out.push("Cells $shown, separated by tabs, without empty rows:\n${part.text.trim_end()}\n")
@@ -75,13 +120,15 @@ pub fn answer(book: sheet_model.Workbook, question: Question) -> str fails { Err
     }
     let merges: Vec<str> = []
     for m in sheet.merges {
-        if merges.len() == MAX_MERGES { break }
-        if m.intersect(area).is_some() { merges.push("$m") }
+        if !m.intersect(area).is_some() { continue }
+        if merges.len() == MAX_MERGES {
+            merges.push("and more")
+            break
+        }
+        merges.push("$m")
     }
     if !merges.is_empty() { out.push("Merged: ${std.text.join(merges, ", ")}\n") }
     if question.with_formats { out.push(sheet_parts.formats(book, sheet, area)) }
-    for note in book.notes { out.push("Note: $note\n") }
-    push_restrictions(mut out, book)
     out
 }
 

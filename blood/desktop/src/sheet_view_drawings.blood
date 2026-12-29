@@ -264,7 +264,7 @@ fn State.drawing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
         return true
     }
     let (dx,dy) = match key {
-        .Escape => { s.sheet.drawing = .None; s.sheet.read_field(); return true }
+        .Escape => { s.sheet.clear_selection(); return true }
         .Tab => {
             let n = s.sheet.page().drawings.len()
             let next = (i+if mods.shift { n-1 } else { 1 })%n
@@ -304,7 +304,7 @@ fn SheetView.copy_drawing(mut v: SheetView, cut: bool) {
     v.copied = .Some(SheetCopied { area: sheet_model.Area.cell(0,0), sheet: v.page().name.clone(), cut: cut && !v.read_only, text, path: v.path.clone(), picture: name })
 }
 
-/// Pastes a copied drawing at the selected cell, or a little beside the original while that is chosen.
+/// Pastes a copied drawing at the selected cell, or a little beside the original while no cell is chosen.
 fn State.paste_drawing(mut s: State, text: str) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(c) = s.sheet.copied else { return false }
     if c.picture == "" || c.text != text { return false }
@@ -316,7 +316,7 @@ fn State.paste_drawing(mut s: State, text: str) -> bool needs { drawing_fonts.Fo
     for i in 0..list.len() { if list[i].name == c.picture { at = .Some(i) } }
     let .Some(i) = at else { return true }
     let to = s.sheet.picked.at
-    if s.sheet.drawing.is_some() || (c.sheet == s.sheet.page().name && list[i].anchor.start.row == to.row && list[i].anchor.start.col == to.col) {
+    if !s.sheet.has_cells() || (c.sheet == s.sheet.page().name && list[i].anchor.start.row == to.row && list[i].anchor.start.col == to.col) {
         to = CellSpot { row: std.num.min(list[i].anchor.start.row+1,sheet_model.MAX_ROWS-1), col: std.num.min(list[i].anchor.start.col+1,sheet_model.MAX_COLS-1) }
     }
     let ops: Vec<str> = [sheet_op("copy_drawing").text("sheet",c.sheet).text("name",c.picture).text("to",s.sheet.place(sheet_model.Area.cell(to.row,to.col))).done()]
@@ -444,7 +444,7 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn card_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, field: ui.TextField, which: ChartField) {
     v.row(key,ui.Box {}) { mut v =>
-        filled_field(mut v,p,hint,hint,field,false) { move change => .ChartText { which, change: move change } }
+        filled_field(mut v,p,hint,hint,field,.Plain) { move change => .ChartText { which, change: move change } }
         v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.ChartDone)))
         v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.ChartReset)))
     }

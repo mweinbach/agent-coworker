@@ -35,8 +35,9 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
 }
 
 priv fn wire_tool(name: str, t: inference.ToolDefinition, is_hidden: bool) -> std.json.Value {
+    let about = if draws(t.name) { "${t.description} ${PICTURES_IN_SCRIPT}" } else { t.description.clone() }
     let fields: Vec<(str, std.json.Value)> = [
-        ("type", loose.text("function")), ("name", loose.text(name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone()),
+        ("type", loose.text("function")), ("name", loose.text(name)), ("description", loose.text(about)), ("inputSchema", t.parameters.clone()),
     ]
     if is_hidden { fields.push(("deferLoading", loose.flag(true))) }
     loose.object(fields)
@@ -49,6 +50,9 @@ priv fn wire_group(g: inference.ToolGroup) -> std.json.Value {
         ("tools", loose.list([wire_tool(name_in_group(g.name, t.name), t, true) for t in g.tools])),
     ])
 }
+
+/// The instructions say how, see [[instructions_of]], but models write scripts with the tool in view.
+priv const PICTURES_IN_SCRIPT: str = "In an `exec` script, pass each line of the result that starts with `data:image/` to `image()` to see it."
 
 /// `initialize`, the first request to the program. `version` is Cowork's.
 pub fn hello(version: str) -> std.json.Value {

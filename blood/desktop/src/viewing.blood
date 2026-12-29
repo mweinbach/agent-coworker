@@ -140,7 +140,7 @@ fn viewed_line(s: State, mut v: ui.View<Msg>, p: Paint) -> f32 {
     let place = if off { "" } else { s.viewed_place().label() }
     v.row("viewed",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 18.0, right: 8.0 } }) { mut v =>
         symbol(mut v,"icon",if off { "eye-off" } else { "eye" },14.0,if off { p.faint } else { p.dim })
-        caption(mut v,"words",if off { "$name · Only that it’s open" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
+        caption(mut v,"words",if off { "$name · place not shared" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
         glyph(mut v,p,"toggle",if off { "eye" } else { "x" },if off { "Also share where you are in $name" } else { "Only share that $name is open" },false,.Rail(.Unsee(if off { "" } else { path.clone() })))
     }
     24.0

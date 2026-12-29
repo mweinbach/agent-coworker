@@ -86,7 +86,7 @@ pub fn char_named(name: str) -> Option<u32> {
     if plain.is_empty() { return .None }
     for (known, char) in NAMES { if known == plain { return .Some(char) } }
     for (known, char) in MORE_NAMES { if known == plain { return .Some(char) } }
-    let digits = if plain.starts_with("uni") && plain.len() >= 7 { plain[3..7].clone() }
+    let digits = if plain.starts_with("uni") && plain.len() >= 7 && plain.is_char_boundary(7) { plain[3..7].clone() }
         else if plain.starts_with("u") && plain.len() >= 5 && plain.len() <= 7 { plain[1..].clone() } else { return .None }
     let char: u32 = 0
     for i in 0..digits.len() { char = char * 16 + (std.enc.hex_nibble(digits.byte(i))?).to_u32() }

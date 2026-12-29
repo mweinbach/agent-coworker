@@ -78,7 +78,11 @@ test "TIFF with ink on planes of its own, and with wide numbers" {
     // The black ink is gone, but the others are there.
     let cut = planes.clone()
     cut[3] = []
-    assert color_at(decode(tiff_with([tag_of(256, 2), tag_of(257, 1), tag_of(258, 8), tag_of(262, 5), tag_of(277, 4), tag_of(284, 2)], cut))?, 1) & 0xff == 255
+    assert color_at(decode(tiff_with([tag_of(256, 2), tag_of(257, 1), tag_of(258, 8), tag_of(262, 5), tag_of(277, 4), tag_of(284, 2)], cut))?, 1) == 0x00ffffff
+    // A missing final color plane in planar RGB stays 0 instead of being filled as alpha.
+    let rgb: Vec<Vec<u8>> = [[255, 0], [0, 128], []]
+    let made_rgb = decode(tiff_with([tag_of(256, 2), tag_of(257, 1), tag_of(258, 8), tag_of(262, 2), tag_of(277, 3), tag_of(284, 2)], rgb))?
+    assert color_at(made_rgb, 0) == 0xff0000ff && color_at(made_rgb, 1) == 0x008000ff
 
     let wide: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 128, 255, 255, 255, 255]
     let made = decode(tiff_with([tag_of(256, 3), tag_of(257, 1), tag_of(258, 32), tag_of(262, 1)], [wide]))?

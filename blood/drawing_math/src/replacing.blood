@@ -25,8 +25,11 @@ pub fn replace_letters(mut x: office_files.Xml, node: office_files.NodeId, find:
             let after = x.next_element(e)
             let goes_on = if after is .Some(other) { words_of(x, other).is_some() } else { false }
             if !goes_on {
+                let after_row = x.next_after(node, e)
                 count += replace_in_row(mut x, row, wanted, with, case)
                 row.clear()
+                next = after_row
+                continue
             }
         }
         next = x.next_inside(node, e)

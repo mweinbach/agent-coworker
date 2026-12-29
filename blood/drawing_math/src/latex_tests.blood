@@ -39,7 +39,22 @@ test "other ways to write the same" {
     }
     assert parse_latex(r"\[x\]")?.is_display
     assert !parse_latex(r"\(x\)")?.is_display
+    assert !parse_latex(r"\begin{aligned}a&=b\end{aligned}")?.is_display
+    assert !parse_latex(r"\begin{gathered}a\\b\end{gathered}")?.is_display
+    assert parse_latex(r"\begin{align}a&=b\end{align}")?.is_display
+    assert parse_latex(r"\begin{align*}a&=b\end{align*}")?.is_display
+    assert parse_latex(r"\begin{gather*}a\\b\end{gather*}")?.is_display
     assert parse_latex(r"a\\b")?.lines.len() == 2
+    for (env, open, close) in [("psmallmatrix", "(", ")"), ("bsmallmatrix", "[", "]")] {
+        let sm = parse_latex("\\begin{$env}a&b\\\\c&d\\end{$env}")?
+        assert sm.lines[0].items.len() == 1
+        if sm.lines[0].items[0] is .Sized(sized) {
+            assert sized.steps == -1 && sized.inner.len() == 1
+            if sized.inner[0] is .Fence(fence) {
+                assert fence.open == open && fence.close == close
+            } else { assert false }
+        } else { assert false }
+    }
 }
 
 test "what is wrong with LaTeX is said in plain words" {
@@ -107,6 +122,15 @@ test "text in an equation is replaced as it looks to people" {
     let before = x.outer(x.root())
     assert replace_letters(mut x, x.root(), "b2", "z", .Same) == 0 && replace_letters(mut x, x.root(), "", "z", .Same) == 0
     assert x.outer(x.root()) == before
-    // All of a row can go.
+    // All of a row can go, and removing it must not stop traversal of later rows.
     assert replace_letters(mut x, x.root(), "a+b", "", .Same) == 1 && read(x, x.root()).to_latex() == r"\frac{}{2}"
+    let two = office_files.Xml.parse(parse_latex(r"\frac{a}{a}")?.to_xml(XmlLook { flavor: .Slide }), .Word)?
+    assert replace_letters(mut two, two.root(), "a", "", .Same) == 2 && read(two, two.root()).to_latex() == r"\frac{}{}"
+}
+
+test "diamond is classified as a binary operator" {
+    assert sign_kind(0x22C4) == .Binary
+    assert sign_name(0x22C4) == Option.Some("\\diamond")
+    assert sign_named("diamond") == Option.Some(0x22C4u32)
+    assert sign_kind(0x25CA) == .Ordinary
 }

@@ -577,10 +577,13 @@ fn Chart.arrange_boxes(mut c: Chart, n: NewerChart) {
         if s.kind != .Box { continue }
         let names: Vec<str> = if s.levels.is_empty() { [] } else { s.levels[0].clone() }
         let parts: Vec<Vec<f64>> = []
+        let last = ""
         for i in 0..s.values.values.len() {
-            let .Some(v) = s.values.values[i] else { continue }
             // Numbers without a name belong to the one before, and all to one box when there are no names.
-            let name = names.get_cloned(i) ?? ""
+            let own = names.get_cloned(i) ?? ""
+            if own != "" { last = own }
+            let .Some(v) = s.values.values[i] else { continue }
+            let name = last.clone()
             let at = places.get_cloned(name) ?? c.categories.len()
             if at == c.categories.len() {
                 places.insert(name.clone(), at)

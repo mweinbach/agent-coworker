@@ -37,7 +37,9 @@ pub fn parse_latex(text: str) -> Math fails { Error } {
             break
         }
     }
-    for name in ["equation", "align", "gather", "displaymath", "multline", "eqnarray", "flalign", "alignat"] { if inner.starts_with("\\begin{$name") { is_display = true } }
+    for name in ["equation", "align", "gather", "displaymath", "multline", "eqnarray", "flalign", "alignat"] {
+        if inner.starts_with("\\begin{$name}") || inner.starts_with("\\begin{$name*}") { is_display = true }
+    }
     let p = Parser { text: inner, at: 0 }
     let items = p.row(Letters {}, .All)?
     match p.token() {
@@ -693,9 +695,9 @@ fn Parser.environment(mut p: Parser, letters: Letters) -> Vec<Item> fails { Erro
     if move brackets is .Some(signs) {
         if name == "cases" || name == "dcases" || name == "rcases" { places = [.Left] }
         let m: Item = .Matrix(Matrix { rows, places })
-        if name == "smallmatrix" { return [.Sized(Sized { steps: -1, inner: [m] })] }
-        if signs.0 == "" && signs.1 == "" { return [m] }
-        return [.Fence(Fence { open: signs.0, close: signs.1, parts: [[m]] })]
+        let inner: Item = if signs.0 == "" && signs.1 == "" { m } else { .Fence(Fence { open: signs.0, close: signs.1, parts: [[m]] }) }
+        if name == "smallmatrix" || name == "psmallmatrix" || name == "bsmallmatrix" { return [.Sized(Sized { steps: -1, inner: [inner] })] }
+        return [inner]
     }
     [.Stack(Stack { rows: joined_cells(move rows) })]
 }

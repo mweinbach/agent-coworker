@@ -148,3 +148,13 @@ test "digits of Arabic make numbers, and its comma has a space after it" {
     // Persian digits, those of Hindi, and wide ones.
     for text in ["۱۲۳", "१२३", "１２３"] { assert shown(set_latex(text)?.ops).len() == 1 }
 }
+
+test "multi-digit numbers after non-ASCII chars use word layout" {
+    let plain = set_latex(r"\mathfrak{12}")?
+    let after = set_latex(r"\mathfrak{α+12}")?
+    let plain_face: Option<u64> = .None
+    let after_face: Option<u64> = .None
+    for op in plain.ops { if op is .Glyphs(run) { if run.text == "12" { plain_face = .Some(run.face.at) } } }
+    for op in after.ops { if op is .Glyphs(run) { if run.text == "12" { after_face = .Some(run.face.at) } } }
+    assert plain_face.is_some() && after_face == plain_face
+}

@@ -306,9 +306,10 @@ fn Setter.add_run(mut s: Setter, mut r: drawing_text.FontReader, run: MathRun, l
                 next += 1
             } else { break }
         }
+        let is_multi = next > i + 1
         let text = "${run.text[from..chars[next].1]}"
         i = next
-        if is_word || is_number && (next > from + 1 || is_other_digit(c)) || is_name {
+        if is_word || is_number && (is_multi || is_other_digit(c)) || is_name {
             let p = if is_word { s.plain_text(mut r, text, run.look, level) } else { s.word(mut r, text, letters, run.look, level) }
             add(mut out, move p, depth)
             continue

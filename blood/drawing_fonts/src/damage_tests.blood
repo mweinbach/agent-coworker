@@ -126,3 +126,9 @@ test "a font of the program can be damaged" (seed: u64) {
         assert total > 1000.0
     }
 }
+
+test "char_named rejects non-ASCII glyph names without panicking" {
+    assert char_named("uniabc\u{fffd}").is_none()
+    assert char_named("uni00E9") == Option.Some(0x00e9u32)
+    assert char_named("uni0041\u{fffd}") == Option.Some(0x0041u32)
+}

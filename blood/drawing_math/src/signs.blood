@@ -20,7 +20,7 @@ enum Kind {
 }
 
 /// Signs with their names in LaTeX. The first name of a sign is the one that is written.
-const SIGNS: [(u32, str, Kind); 324] = [
+const SIGNS: [(u32, str, Kind); 323] = [
     (0x03B1, "\\alpha", .Ordinary), (0x03B2, "\\beta", .Ordinary), (0x03B3, "\\gamma", .Ordinary), (0x03B4, "\\delta", .Ordinary),
     (0x03B5, "\\varepsilon", .Ordinary), (0x03B6, "\\zeta", .Ordinary), (0x03B7, "\\eta", .Ordinary), (0x03B8, "\\theta", .Ordinary),
     (0x03B9, "\\iota", .Ordinary), (0x03BA, "\\kappa", .Ordinary), (0x03BB, "\\lambda", .Ordinary), (0x03BC, "\\mu", .Ordinary),
@@ -43,7 +43,7 @@ const SIGNS: [(u32, str, Kind); 324] = [
     (0x2662, "\\diamondsuit", .Ordinary), (0x2661, "\\heartsuit", .Ordinary), (0x2660, "\\spadesuit", .Ordinary),
     (0x0131, "\\imath", .Ordinary), (0x0237, "\\jmath", .Ordinary), (0x221A, "\\surd", .Ordinary), (0x00F0, "\\eth", .Ordinary),
     (0x00C5, "\\AA", .Ordinary), (0x00A3, "\\pounds", .Ordinary), (0x00A7, "\\S", .Ordinary), (0x00B6, "\\P", .Ordinary),
-    (0x2141, "\\Game", .Ordinary), (0x2132, "\\Finv", .Ordinary), (0x22C4, "", .Ordinary), (0x00B1, "\\pm", .Binary),
+    (0x2141, "\\Game", .Ordinary), (0x2132, "\\Finv", .Ordinary), (0x00B1, "\\pm", .Binary),
     (0x2213, "\\mp", .Binary), (0x00D7, "\\times", .Binary), (0x00F7, "\\div", .Binary), (0x22C5, "\\cdot", .Binary),
     (0x00B7, "\\centerdot", .Binary), (0x2217, "\\ast", .Binary), (0x22C6, "\\star", .Binary), (0x2218, "\\circ", .Binary),
     (0x2219, "\\bullet", .Binary), (0x2022, "", .Binary), (0x2229, "\\cap", .Binary), (0x222A, "\\cup", .Binary),

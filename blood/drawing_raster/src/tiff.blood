@@ -239,7 +239,8 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
                 if raw.len() < stride * lines { raw.push_bytes(Vec.zeroed_u8(stride * lines - raw.len())) }
                 undo_prediction(t, mut raw, stride, lines, in_chunk)
             } else {
-                raw = together(data, t, y * across + x, across * down, std.num.min(needed + if alpha == 0 { 0 } else { 1 }, planes), stride, lines, tables)?
+                let has_alpha = alpha != 0
+                raw = together(data, t, y * across + x, across * down, std.num.min(needed + if has_alpha { 1 } else { 0 }, planes), has_alpha, stride, lines, tables)?
                 if raw.is_empty() { continue }
             }
             shown = true
@@ -272,7 +273,7 @@ fn chunk_of(data: [u8], t: Tiff, at: u64) -> [u8] {
 
 /// A strip or tile of a file that stores each sample on its own, with the samples of a pixel next to each other. Those that
 /// nothing shows stay empty. Nothing when no sample is there.
-fn together(data: [u8], t: Tiff, at: u64, chunks: u64, planes: u64, stride: u64, rows: u64, fax: FaxTables) -> Vec<u8> fails { Error } {
+fn together(data: [u8], t: Tiff, at: u64, chunks: u64, planes: u64, has_alpha: bool, stride: u64, rows: u64, fax: FaxTables) -> Vec<u8> fails { Error } {
     let size = t.bits / 8
     let out = Vec.zeroed_u8(stride * rows * t.samples)
     let found = false
@@ -281,7 +282,7 @@ fn together(data: [u8], t: Tiff, at: u64, chunks: u64, planes: u64, stride: u64,
         let start = plane * size
         if raw.is_empty() {
             // A picture without its alpha is still one.
-            if plane + 1 == planes && planes > 1 { for i in 0..stride * rows / size { for j in 0..size { out[i * size * t.samples + start + j] = 255 } } }
+            if has_alpha && plane + 1 == planes && planes > 1 { for i in 0..stride * rows / size { for j in 0..size { out[i * size * t.samples + start + j] = 255 } } }
             continue
         }
         found = true

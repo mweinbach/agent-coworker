@@ -91,11 +91,8 @@ fn tidy_rows(text: str, from: u64, to: u64, prefix: str, most: u64) -> (str, boo
         out.push_str(prefix)
         out.push_str("row>")
     }
-    (written(move out), is_cut)
+    (std.bytes.Bytes.into_str_lossy(move out), is_cut)
 }
-
-/// The text in a buffer that was filled from texts.
-fn written(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
 
 /// Adds the attributes of the start tag in `tag`, with another value for one of them, which comes last when it is new.
 fn push_attributes(mut out: std.bytes.Bytes, tag: str, name: str, value: str) fails { Error } {

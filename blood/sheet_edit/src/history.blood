@@ -289,11 +289,12 @@ pub fn Editor.restore(mut e: Editor, version: EditorVersion) -> bool {
 pub fn Editor.forget_before(mut e: Editor, version: EditorVersion) {
     let .Some(place) = e.history.place_of(version) else { return }
     if place == 0 || place > e.history.at { return }
-    e.file.forget_before(e.history.points[place].file)
+    let file = e.history.points[place].file
+    e.file.forget_before(file)
     let points: Vec<Point> = []
     let changes: Vec<Change> = []
     for i in place..e.history.points.len() {
-        points.push(std.mem.replace(mut e.history.points[i], Point { id: 0, file: version_of(e.history.points[place].file) }))
+        points.push(std.mem.replace(mut e.history.points[i], Point { id: 0, file }))
         if i < e.history.changes.len() { changes.push(std.mem.replace(mut e.history.changes[i], Change.new())) }
     }
     e.history.points = points
@@ -317,8 +318,6 @@ pub fn Editor.tidy(mut e: Editor) {
         t.finish(mut e.book.sheets[i].rows)
     }
 }
-
-fn version_of(v: sheet_files.FileVersion) -> sheet_files.FileVersion { v }
 
 /// Roughly the bytes that are kept to go to other versions.
 pub fn Editor.history_bytes(e: Editor) -> u64 {

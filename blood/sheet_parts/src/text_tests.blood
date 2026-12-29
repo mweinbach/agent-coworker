@@ -276,7 +276,7 @@ test "a model learns what is where" {
     bad.set_error(.Div0)
     bad.formula_id = sheet.rows.add_text("B2/0")
     sheet.rows.put(2, bad)
-    let color = hex("112233") ?? return
+    let .Some(color) = hex("112233") else { assert false; return }
     book.styles.push(sheet_model.Style { font: sheet_model.Font { bold: true }, fill: .Some(.Solid(color)) })
     book.styles.push(sheet_model.Style { number_format: "0.00" })
     book.styles.push(sheet_model.Style {

@@ -270,7 +270,7 @@ fn OpenRows.put_cell(mut o: OpenRows, parts: u64, row: u32, col: u32, cell: Cell
     let out = std.bytes.Bytes.new()
     cell.push(mut out, prefix, sheet_model.cell_name(row, col))
     let from = o.text.len()
-    o.text.push(written(move out))
+    o.text.push(std.bytes.Bytes.into_str_lossy(move out))
     let place = CellPlace { col, own_row: row, own_col: col, from, to: o.text.len() }
     let at = o.parts[parts].place(col)
     if at < o.parts[parts].cells.len() && o.parts[parts].cells[at].col == col {

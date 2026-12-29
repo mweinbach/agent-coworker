@@ -78,5 +78,5 @@ fn without_items(text: str, numbers: std.BTreeSet<u64>) -> str fails { Error } {
         }
     }
     out.push_str(text[copied..])
-    written(move out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }

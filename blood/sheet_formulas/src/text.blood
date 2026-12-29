@@ -507,7 +507,7 @@ fn small_in_place(text: str) -> str {
     for letter in text.chars() {
         let one = ""
         one.push_scalar(letter)
-        let small = lower(one)
+        let small = std.text.lower(one)
         out.push(if small.len() == one.len() { small } else { one })
     }
     out

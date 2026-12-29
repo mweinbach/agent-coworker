@@ -107,7 +107,7 @@ fn repeats_in(pattern: str) -> (u64, bool) {
             is_in_class = true
         } else if c == '(' {
             open.push(false)
-            // Vec<Option<regex.Span>> that call others, as in `(?R)` and `(?1)`.
+            // Groups that call others, as in `(?R)` and `(?1)`.
             if i + 2 < b.len() && b[i + 1] == '?' && (b[i + 2] == 'R' || b[i + 2] == '&' || (b[i + 2] >= '0' && b[i + 2] <= '9')) { is_nested = true }
         } else if c == ')' {
             closed = open.pop() catch { NotFound { .. } => false }

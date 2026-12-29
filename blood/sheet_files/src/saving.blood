@@ -210,7 +210,7 @@ fn XlsxFile.new_strings(f: XlsxFile, prefix: str) -> str {
         push_text_element(mut out, prefix, ElementText { name: "t", attrs: space_of(text) }, text)
         out.push_str("</${prefix}si>")
     }
-    written(move out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// The attribute that a text needs so that nobody takes away the white space at its ends.

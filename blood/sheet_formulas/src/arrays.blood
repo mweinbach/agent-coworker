@@ -111,7 +111,6 @@ fn Calc.trimmed(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]
     let used: Option<sheet_model.Area> = .None
     let add = sheet_model.Area.cell(0, 0)
     if args[0] is .Area(place) {
-        let rows = c.open(book, place)?
         c.visit<Stop>(book, place) { row, cell =>
             if cell.has_content() {
                 add = sheet_model.Area.cell(row, cell.column())
@@ -119,7 +118,6 @@ fn Calc.trimmed(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]
             }
         }?
         let own = used ?? fail .Error(.Ref)
-        let _ = rows
         return .Area(Place { sheet: place.sheet, area: trimmed_area(place.area, own, trim_rows, trim_cols) })
     }
     let own_array = c.fetch(book, args[0])?

@@ -717,7 +717,7 @@ fn Calc.path_call(mut c: Calc, x: XmlItems, parts: [PathPart], name: str, args: 
             c.spend(text.len() / READ_BYTES * (from.len() / READ_BYTES + 1) + 1)?
             let out = ""
             for sign in text.chars() {
-                let letter = scalar_of(sign)
+                let letter = sign
                 let at: u64 = 0
                 while at < from.len() && from[at] != letter { at += 1 }
                 if at == from.len() { out.push_scalar(letter) } else if at < to.len() { out.push_scalar(to[at]) }

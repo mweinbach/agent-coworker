@@ -176,7 +176,7 @@ fn plain_attributes(tag: str) -> str fails { Error } {
     let x = office_files.Xml.parse(whole, .Sheet) catch { office_files.Error { message } => fail unreadable_cells(message) }
     let made = std.bytes.Bytes.new()
     for own in x.attrs(x.root()) { push_attribute(mut made, own.name, own.value) }
-    written(move made)
+    std.bytes.Bytes.into_str_lossy(move made)
 }
 
 /// Adds the text of a cell. `address` is where it stands.

@@ -227,7 +227,7 @@ fn SheetText.block_text(s: SheetText, block: u64, moved: i64) -> str fails { Err
     let size = s.block_size(block)
     let out = std.bytes.Bytes.with_capacity(size + size / 4 + 1024)
     s.push_block(mut out, block, moved, s.near)?
-    written(move out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Adds the text of a block, `moved` rows further down. `near` may have it already.
@@ -239,7 +239,7 @@ fn SheetText.push_block(s: SheetText, mut out: std.bytes.Bytes, block: u64, move
             } else {
                 let text = std.bytes.Bytes.new()
                 s.push_part(mut text, from, to, near)
-                push_moved_rows(mut out, written(move text), moved, s.tags)?
+                push_moved_rows(mut out, std.bytes.Bytes.into_str_lossy(move text), moved, s.tags)?
             }
         }
         .Text(text) => if moved == 0 { out.push_str(text) } else { push_moved_rows(mut out, text, moved, s.tags)? }

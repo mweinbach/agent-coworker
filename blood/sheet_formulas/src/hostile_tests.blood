@@ -55,19 +55,19 @@ test "no arguments break a function, fourth part" { check_arguments(12, 3, 4) }
 fn deep_formulas() -> Vec<str> {
     let all: Vec<str> = []
     for part in ["(", "-", "@", "{", "SUM(", "IF(1,", "A1:", "1+", "1^", "A1 ", "1,", "\"\"&", "LET(x,1,", "LAMBDA(x,", "-@", "[", "'", "#", "INDEX(A:A,", "NOT("] {
-        all.push(repeated(part, 8192 / part.len()))
-        let closed = repeated(part, 90)
+        all.push(std.text.repeat(part, 8192 / part.len()))
+        let closed = std.text.repeat(part, 90)
         closed.push("1")
-        if part.contains("(") { closed.push(repeated(")", 90)) }
+        if part.contains("(") { closed.push(std.text.repeat(")", 90)) }
         all.push(closed)
     }
     for part in ["%", "#", "+1", ":A1", " A1", ",A1", "(1)", "&\"x\"", "=1"] {
         let long = "A1"
-        long.push(repeated(part, 8100 / part.len()))
+        long.push(std.text.repeat(part, 8100 / part.len()))
         all.push(long)
     }
     let united = "SUM(("
-    united.push(repeated("A:XFD,", 1300))
+    united.push(std.text.repeat("A:XFD,", 1300))
     united.push("A1))")
     all.push(united)
     all
@@ -101,9 +101,9 @@ test "deep and long formulas are changed" {
         let _ = lose_column(formula, "", "")
         let _ = quote_sheet(formula)
     }
-    let signs = repeated("_xlfn.SINGLE(", 600)
+    let signs = std.text.repeat("_xlfn.SINGLE(", 600)
     signs.push("A1")
-    signs.push(repeated(")", 600))
+    signs.push(std.text.repeat(")", 600))
     assert to_file(from_file(signs), .None) == signs
 }
 
@@ -177,7 +177,7 @@ test "formulas that make too much stop" {
 
 test "numbers and dates past every limit stop" {
     let format = "TEXT(1,\""
-    format.push(repeated("[>=100]0.0#,;yyyy", 440))
+    format.push(std.text.repeat("[>=100]0.0#,;yyyy", 440))
     format.push("\")")
     let long_format = "TEXT(1,REPT(\"0.0#,;yyyy\",1000))"
     check_stops([

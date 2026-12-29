@@ -496,7 +496,7 @@ test "values are compared as by Rust" {
 fn enter(mut book: sheet_model.Workbook, mut calculator: Calculator, sheet: u64, at: str, text: str) {
     let area = sheet_model.Area.parse(at) ?? return
     let (row, col) = (area.top, area.left)
-    let is_array = text.starts_with("=") && calculator.array_need(book, Key.new(sheet.to_u32(), row, col), copied(text[1..text.len()])) != .No
+    let is_array = text.starts_with("=") && calculator.array_need(book, Key.new(sheet.to_u32(), row, col), text[1..text.len()].clone()) != .No
     let _ = book.sheets[sheet].rows.remove_cell(row, col)
     put_text(mut book, sheet, at, text)
     if is_array { book.sheets[sheet].rows.set_extra(row, col, sheet_model.CellExtra { array: .Some(area), spills: true }) }

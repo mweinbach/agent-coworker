@@ -95,7 +95,7 @@ fn long_sheet(rows: u64) -> SheetText fails { Error } {
         out.push_str("$first<c r=\"D$r\"><f>A$r*2</f><v>0</v></c></row>")
     }
     out.push_str("</sheetData></worksheet>")
-    SheetText.from_text(written(move out))?
+    SheetText.from_text(std.bytes.Bytes.into_str_lossy(move out))?
 }
 
 test "changes all over a long sheet are kept when its blocks go back to text" {
@@ -198,7 +198,7 @@ test "broken sheets never trap and stay as they are" {
 test "a change leaves all other blocks alone" {
     let rows = std.bytes.Bytes.new()
     for r in 1..=20_000u64 { rows.push_str("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"B$r\"><f>A$r</f><v>$r</v></c></row>") }
-    let text = written(move rows)
+    let text = std.bytes.Bytes.into_str_lossy(move rows)
     let s = SheetText.from_text(sheet_with(text))?
     let _ = packed_now(mut s)?
     let old = s.places.clone()

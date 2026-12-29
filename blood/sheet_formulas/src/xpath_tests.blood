@@ -27,9 +27,9 @@ test "XML and paths that are not valid" {
 }
 
 test "paths that are deep or long end" {
-    let open = repeated("(", 5000)
-    let sum = repeated("1+", 5000)
-    let cases: Vec<str> = [found("$open//item"), found("//item[${sum}1]"), found(repeated("//*", 3000)), found("//item${repeated("[1]", 3000)}")]
+    let open = std.text.repeat("(", 5000)
+    let sum = std.text.repeat("1+", 5000)
+    let cases: Vec<str> = [found("$open//item"), found("//item[${sum}1]"), found(std.text.repeat("//*", 3000)), found("//item${std.text.repeat("[1]", 3000)}")]
     for formula in cases {
         let book = sales()
         let _ = book.sheets[0].rows.set_formula(20, 10, formula)

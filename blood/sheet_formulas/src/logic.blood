@@ -19,12 +19,6 @@ fn Calc.lazy(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: En
 @inline
 fn is_array(operand: Operand, arrays: bool) -> bool { operand is .Held(_) || is_many(operand, arrays) }
 
-/// Calculates an argument and gives one value of it.
-fn Calc.single_of(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, arg: ArgPlace) -> sheet_model.Value fails { Stop } {
-    let made = c.evaluate(mut s, book, e, arg.from, arg.to)?
-    c.single(book, e, made)?
-}
-
 fn Calc.choose_if(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
     let check = c.arg(at + 1)
     let yes = c.arg(check.to)
@@ -248,7 +242,7 @@ fn Calc.make_lambda(mut c: Calc, e: Env, n: Node, at: u64) -> Operand fails { St
             params.push(c.code.add_small(name))
         } else if is_from_file {
             let written = c.code.text(own.a)
-            let name = copied(written[LEFT_OUT.len()..written.len()])
+            let name = written[LEFT_OUT.len()..written.len()].clone()
             params.push(c.code.add_small(name))
         } else { params.push(c.variable_name(next)?) }
         optional.push(is_optional || is_from_file)

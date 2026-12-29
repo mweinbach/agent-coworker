@@ -192,7 +192,7 @@ fn name_length(text: str, name: str) -> Option<u64> {
         if at >= text.len() { return .None }
         let a = std.text.decode_char(wanted, from)
         let b = std.text.decode_char(text, at)
-        if a.c != b.c && lower(wanted[from..from + a.len]) != lower(text[at..at + b.len]) { return .None }
+        if a.c != b.c && std.text.lower(wanted[from..from + a.len]) != std.text.lower(text[at..at + b.len]) { return .None }
         from += a.len
         at += b.len
     }

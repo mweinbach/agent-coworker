@@ -101,8 +101,6 @@ fn Shares.of_below(below: f64) -> Shares { Shares { below, above: 1.0 - below } 
 
 fn Shares.of_above(above: f64) -> Shares { Shares { below: 1.0 - above, above } }
 
-fn Shares.turned(s: Shares) -> Shares { Shares { below: s.above, above: s.below } }
-
 /// The gamma distribution with the scale 1.
 fn gamma_shares(shape: f64, x: f64) -> Shares {
     if x <= 0.0 { return Shares.of_below(0.0) }

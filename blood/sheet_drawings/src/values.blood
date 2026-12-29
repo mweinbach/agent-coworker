@@ -49,7 +49,7 @@ fn source_at(x: office_files.Xml, id: office_files.NodeId) -> Option<Source> { i
 fn formula_of(x: office_files.Xml, reference: office_files.NodeId) -> Option<str> { .Some("${x.all_text(x.child(reference, "f")?).trim()}") }
 
 /// The cells that a chart shows, on sheets that are there. `chart` is any element with all of the chart in it.
-pub fn shown_cells(x: office_files.Xml, chart: office_files.NodeId, book: sheet_model.Workbook) -> Vec<SheetArea> {
+fn shown_cells(x: office_files.Xml, chart: office_files.NodeId, book: sheet_model.Workbook) -> Vec<SheetArea> {
     let all: Vec<SheetArea> = []
     let left = MAX_SHOWN_CELLS
     let at: Option<office_files.NodeId> = .Some(chart)

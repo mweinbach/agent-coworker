@@ -24,7 +24,7 @@ pub fn bare_names(formula: str) -> Vec<str> {
     let found: Vec<str> = []
     let _ = has_token(formula) { token =>
         if token.tok is .Name && token.body == token.start {
-            let name = copied(token.name(formula))
+            let name = token.name(formula).to_owned()
             if !has_name_like(found, name) { found.push(name) }
         }
         false
@@ -225,7 +225,7 @@ pub fn plain_table(formula: str, table: str, place: |str| -> Option<str>) -> str
     let is_changed = each_token_into(mut out, formula) {
         mut out, token => {
             let new: Option<str> = .None
-            if token.tok is .Table && same_name(token.name(formula), table) { new = place(copied(token.columns(formula))) }
+            if token.tok is .Table && same_name(token.name(formula), table) { new = place(token.columns(formula).to_owned()) }
             // The name alone is all of its data.
             if is_whole && token.is_bare(formula, table) { new = place("[]") }
             if new is .Some(text) { out.push(text) }

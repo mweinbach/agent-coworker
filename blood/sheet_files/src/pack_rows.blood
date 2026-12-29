@@ -159,7 +159,7 @@ fn SheetText.pack_some(s: SheetText, plan: [Piece], progress: office_files.Progr
                 s.look_ahead(at, mut near)
                 let out = std.bytes.Bytes.with_capacity(s.block_size(block) + 1024)
                 s.push_block(mut out, block, p.moved, near)?
-                let text = written(move out)
+                let text = std.bytes.Bytes.into_str_lossy(move out)
                 let bounds = match s.blocks[block].bounds { .Some(known) => known.moved(p.moved), .None => bounds_in(text, s.tags)? }
                 made.push(MadePiece { packed: packer.pack(text), bounds })
                 report(progress, text.len())?

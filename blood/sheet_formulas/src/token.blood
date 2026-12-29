@@ -119,11 +119,8 @@ pub fn SheetPrefix.is_sheet(p: SheetPrefix, name: str) -> bool { !p.external && 
 pub fn same_name(a: str, b: str) -> bool {
     if std.text.eq_ignore_ascii_case(a, b) { return true }
     if std.text.is_ascii(a) && std.text.is_ascii(b) { return false }
-    lower(a) == lower(b)
+    std.text.lower(a) == std.text.lower(b)
 }
-
-/// Small letters, one for one.
-fn lower(s: str) -> str { std.text.lower(s) }
 
 @derive(Copy, Eq, Show)
 pub enum Operator {
@@ -226,7 +223,7 @@ pub fn Token.unquoted(t: Token, formula: str) -> str {
 
 /// Reads the sheet before an exclamation mark, with or without quotes.
 fn read_prefix(raw: str) -> SheetPrefix {
-    let text = if raw.starts_with("'") { unquote(raw, "'") } else { copied(raw) }
+    let text = if raw.starts_with("'") { unquote(raw, "'") } else { raw.clone() }
     let external = text.contains("[")
     let bracket = try text.rfind("]")
     let sheets = text[if bracket is .Ok(at) { at + 1 } else { 0 }..text.len()]
@@ -234,7 +231,8 @@ fn read_prefix(raw: str) -> SheetPrefix {
     SheetPrefix { name: copied(sheets[0..colon]), last: .Some(copied(sheets[colon + 1..sheets.len()])), external }
 }
 
-/// A text of its own from a part of another one.
+/// Copies a slice into an owned `str` detached from the input's borrow provenance
+/// (Blood 0.0.26 rejects `.to_owned()` on `str` slices and propagates borrows through `.clone()`).
 fn copied(part: str) -> str {
     let s = ""
     s.push(part)

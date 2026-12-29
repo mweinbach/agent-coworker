@@ -11,8 +11,6 @@ const MAX_LEVEL: u8 = 7
 @derive(Copy, Eq, Show)
 struct Line { first: u32, last: u32, level: u8 = 0, hidden: bool = false, collapsed: bool = false }
 
-fn Line.is_plain(l: Line) -> bool { l.level == 0 && !l.hidden && !l.collapsed }
-
 /// Lines in order, with those left out that the file says nothing about.
 struct Lines { all: Vec<Line> }
 

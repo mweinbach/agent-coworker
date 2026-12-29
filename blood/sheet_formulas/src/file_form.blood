@@ -25,7 +25,7 @@ fn Pieces.read(formula: str) -> Option<Pieces> {
     let ends: Vec<u64> = Vec.filled(tokens.len(), 0)
     let open: Vec<u64> = []
     for i in 0..tokens.len() {
-        texts.push(copied(tokens[i].raw(formula)))
+        texts.push(tokens[i].raw(formula).to_owned())
         match tokens[i].tok {
             .Open | .OpenBrace | .Function => open.push(i)
             .Close | .CloseBrace => {
@@ -84,10 +84,6 @@ fn Pieces.operand_end(p: Pieces, at: u64) -> Option<u64> {
             return .Some(end)
         }
     }
-}
-
-fn Token.is_function(t: Token, formula: str, name: str) -> bool {
-    t.tok == .Function && std.text.eq_ignore_ascii_case(t.name(formula), name)
 }
 
 /// Whether anything in a formula is written in another way in files.
@@ -159,7 +155,7 @@ pub fn to_file_into(mut out: str, formula: str, table: Option<str>) -> bool {
                 } else if special.functions.contains(i) {
                     pieces.texts[i].clear()
                     pieces.texts[i].push(BY_NAME)
-                    let written = copied(token.name(formula))
+                    let written = token.name(formula).to_owned()
                     pieces.texts[i].push(std.text.ascii_upper_str(written))
                 }
             }
@@ -301,7 +297,7 @@ fn Token.optional_name(t: Token, formula: str) -> Option<str> {
     let columns = t.columns(formula)
     if columns.len() < 3 { return .None }
     let name = sheet_model.trim(columns[1..columns.len() - 1])
-    if name.is_empty() || name.contains("[") || name.starts_with("@") || name.starts_with("#") { .None } else { .Some(copied(name)) }
+    if name.is_empty() || name.contains("[") || name.starts_with("@") || name.starts_with("#") { .None } else { .Some(name.to_owned()) }
 }
 
 /// The names LET and LAMBDA define.
@@ -333,7 +329,7 @@ fn special_of(formula: str, tokens: [Token]) -> Special {
                         special.optional.push(i)
                     }
                 } else if !is_last && (call.owner == .Lambda || (call.owner == .Let && call.commas % 2 == 0)) {
-                    special.variables.push(copied(tokens[i].name(formula)))
+                    special.variables.push(tokens[i].name(formula).to_owned())
                 } else if call.takes_function(is_last) && is_supported(tokens[i].name(formula)) {
                     let before = if i > 0 && tokens[i - 1].tok == .Space { i - 1 } else { i }
                     if before > 0 && tokens[before - 1].tok is .Comma | .Function { special.functions.push(i) }
@@ -423,25 +419,25 @@ fn shown_form(formula: str) -> Option<str> {
                     pieces.texts[end] = if is_bare { "" } else { ")" }
                 } else if trimmed_of(token.name(formula)) is .Some(trimmed) && end == first + 1 && pieces.tokens[first].tok is .Reference(own) && own.last.is_some() {
                     let area = pieces.tokens[first]
-                    pieces.texts[i] = copied(formula[area.start.to_u64()..area.body.to_u64()])
+                    pieces.texts[i] = formula[area.start.to_u64()..area.body.to_u64()].clone()
                     own.with_dots(trimmed).push(mut pieces.texts[i])
                     pieces.texts[first] = ""
                     pieces.texts[end] = ""
                 } else if known_function(pieces.texts[i]) is .Some(start) {
                     let raw = token.raw(formula)
-                    pieces.texts[i] = copied(raw[start..raw.len()])
+                    pieces.texts[i] = raw[start..raw.len()].clone()
                 } else if after_start(token.raw(formula), "_xlpm.") is .Some(start) {
                     let raw = token.raw(formula)
-                    pieces.texts[i] = copied(raw[start..raw.len()])
+                    pieces.texts[i] = raw[start..raw.len()].clone()
                 }
             }
             .Name => {
                 if token.body == token.start && after_start(token.raw(formula), "_xlpm.") is .Some(start) {
                     let raw = token.raw(formula)
-                    pieces.texts[i] = copied(raw[start..raw.len()])
+                    pieces.texts[i] = raw[start..raw.len()].clone()
                 } else if after_start(token.raw(formula), BY_NAME) is .Some(start) {
                     let raw = token.raw(formula)
-                    pieces.texts[i] = copied(raw[start..raw.len()])
+                    pieces.texts[i] = raw[start..raw.len()].clone()
                 } else if after_start(token.raw(formula), LEFT_OUT) is .Some(start) {
                     let raw = token.raw(formula)
                     pieces.texts[i] = "[${raw[start..raw.len()]}]"
@@ -449,7 +445,7 @@ fn shown_form(formula: str) -> Option<str> {
             }
             .Table => {
                 if columns_from_file(token.columns(formula)) is .Some(columns) {
-                    pieces.texts[i] = copied(token.name(formula))
+                    pieces.texts[i] = token.name(formula).to_owned()
                     pieces.texts[i].push(columns)
                 }
             }

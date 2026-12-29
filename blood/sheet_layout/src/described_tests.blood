@@ -33,9 +33,6 @@ fn color_of(text: str) -> Option<drawing.Color> { drawing.Color.from_hex(text) }
 
 fn color_in(v: std.json.Value, key: str) -> Option<drawing.Color> { if maybe_text(v, key) is .Some(text) { color_of(text) } else { .None } }
 
-/// The parts of a list, or none.
-fn len_in(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(own) { own.len() } else { 0 } }
-
 fn text_at(v: std.json.Value, i: u64) -> str { if v.at_view(i) is .Some(own) { own.as_str() ?? "" } else { "" } }
 
 fn num_at(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(own) { own.as_f64() ?? 0.0 } else { 0.0 } }

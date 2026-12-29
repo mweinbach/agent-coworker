@@ -257,7 +257,7 @@ pub fn SheetText.to_text(s: SheetText) -> str fails { Error } {
         s.push_block(mut out, s.places[at].block.to_u64(), s.places[at].moved, near)?
     }
     out.push_str(tail)
-    written(move out)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 fn Bounds.moved(b: Bounds, by: i64) -> Bounds {

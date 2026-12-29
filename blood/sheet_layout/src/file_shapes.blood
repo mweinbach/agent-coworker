@@ -23,7 +23,6 @@ const MAX_MADE_SLIDES: u64 = 5_000
 const THEME_PART: str = "xl/theme/theme1.xml"
 const MAIN_PART: str = "ppt/presentation.xml"
 const SLIDE_TYPES: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
-const SLIDE_SIDE: f64 = 4032.0
 
 /// What text on a sheet looks like when nothing says it.
 fn presentation_xml() -> str {
@@ -190,7 +189,7 @@ fn OpenDrawing.slide_of<S: PictureFiles>(
     let _ = o.deck.package.set_xml(part, slide)?
     o.deck.package.set_relations(part, links)?
     seen.push(SeenPart { part: THEME_PART.clone(), version: files.version(THEME_PART) })
-    copy_linked(mut o.deck.package, files, part, .None, 0, mut seen)
+    copy_linked(mut o.deck.package, files, part, 0, mut seen)
     part
 }
 

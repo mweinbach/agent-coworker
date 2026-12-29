@@ -59,14 +59,13 @@ test "undo in the tree is noticed" {
     let (x, s) = blank_sheet()?
     let before = x.version()
     assert s.patched(mut x, 0, StylePatch { bold: .Some(true) })? == 1
-    let after = x.version()
+    let _ = x.version()
     assert x.restore(before)
     assert s.cell_styles(x).len() == 1
     // The same number is free again for another style.
     let made = x
     assert s.patched(mut made, 0, StylePatch { italic: .Some(true) })? == 1
     assert s.cell_style(made, 1).font.italic && !s.cell_style(made, 1).font.bold
-    let _ = after
 }
 
 test "an unknown part of a style stays, and an unchanged file too" {

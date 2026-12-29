@@ -253,7 +253,7 @@ test "errors say what is wrong" {
         ("\"abc", "closing quote")
         ("(1", "closing parenthesis")
         ("1+*2", "between two operators")
-        (repeated("(", 4000), "nested too deeply")
+        (std.text.repeat("(", 4000), "nested too deeply")
     ]
     for (formula, part) in cases {
         let message = try { check(formula)?; "" } catch { Error { message } => message }
@@ -266,12 +266,6 @@ test "what gives cells is told from what gives values" {
         assert is_reference(formula)
     }
     for formula in ["A1+2", "SUM((A1,B2))", "5", "-A1", "@A1:A3", "IF(A1,B1,C1)", "(A1,5)", "A1:", ""] { assert !is_reference(formula) }
-}
-
-fn repeated(part: str, count: u64) -> str {
-    let out = ""
-    for _ in 0..count { out.push(part) }
-    out
 }
 
 test "criteria compare by type" {

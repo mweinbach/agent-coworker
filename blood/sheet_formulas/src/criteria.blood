@@ -14,7 +14,7 @@ pub struct Pattern {
 
 pub fn Pattern.new(pattern: str) -> Pattern {
     let p = Pattern {}
-    let small = lower(pattern)
+    let small = std.text.lower(pattern)
     let is_quoted = false
     for c in small.chars() {
         if is_quoted {
@@ -52,7 +52,7 @@ pub fn Pattern.matches(p: Pattern, text: str) -> bool {
 /// The characters of a text in small letters.
 fn small_letters(text: str) -> Vec<u32> {
     let chars: Vec<u32> = []
-    for c in lower(text).chars() { chars.push(scalar_of(c)) }
+    for c in std.text.lower(text).chars() { chars.push(scalar_of(c)) }
     chars
 }
 

@@ -218,21 +218,19 @@ fn date_difference(from_1904: bool, v: [sheet_model.Value]) -> f64 fails { Stop 
     let b = date_at(from_1904, end)?
     let months = months_between(a, b) - (if b.day < a.day { 1i64 } else { 0i64 })
     let unit = to_text(v[2])?
-    if same_letters(unit, "D") { return end - start }
-    if same_letters(unit, "M") { return months.to_f64() }
-    if same_letters(unit, "Y") { return (months / 12).to_f64() }
-    if same_letters(unit, "YM") { return (months % 12).to_f64() }
-    if same_letters(unit, "MD") {
+    if std.text.eq_ignore_ascii_case(unit, "D") { return end - start }
+    if std.text.eq_ignore_ascii_case(unit, "M") { return months.to_f64() }
+    if std.text.eq_ignore_ascii_case(unit, "Y") { return (months / 12).to_f64() }
+    if std.text.eq_ignore_ascii_case(unit, "YM") { return (months % 12).to_f64() }
+    if std.text.eq_ignore_ascii_case(unit, "MD") {
         let month = b.month.to_i64() - (if b.day < a.day { 1i64 } else { 0i64 })
         return end - (month_start(from_1904, b.year, month)? + a.day.to_f64() - 1.0)
     }
-    if !same_letters(unit, "YD") { fail .Error(.Num) }
+    if !std.text.eq_ignore_ascii_case(unit, "YD") { fail .Error(.Num) }
     let has_passed = b.month > a.month || (b.month == a.month && b.day >= a.day)
     let year = b.year - (if has_passed { 0i64 } else { 1i64 })
     end - (month_start(from_1904, year, a.month.to_i64())? + a.day.to_f64() - 1.0)
 }
-
-fn same_letters(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
 
 /// Days that are free: some of each week, and holidays.
 struct Calendar {

@@ -52,12 +52,10 @@ fn TextFile.odd(mut f: TextFile) -> str fails { Error } {
     if stale != "" { return "as a workbook: $stale" }
     let spans = spans_of(f.book().sheets[0])
     if f.lines.pieces.len() != spans.len() + 1 { return "${f.lines.pieces.len()} pieces for ${spans.len()} blocks" }
-    let rows: u32 = 0
     for i in 0..spans.len() {
         let p = f.lines.pieces[i]
         if !p.fits(spans[i]) { return "piece $i has ${p.rows} rows after ${p.lead} and not ${spans[i].rows} after ${spans[i].lead}" }
         if row_count(f.lines.text_of(p), f.lines.delimiter) != p.rows { return "piece $i says that it has ${p.rows} rows" }
-        rows += p.rows
     }
     let left = f.lines.pieces[spans.len()]
     if left.id != REST || row_count(f.lines.text_of(left), f.lines.delimiter) != left.rows { return "the rest is not ${left.rows} rows" }

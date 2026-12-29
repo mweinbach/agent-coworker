@@ -86,7 +86,7 @@ fn SheetText.take_rows(
         s.look_ahead(at, mut near)
         let text = std.bytes.Bytes.new()
         s.push_block(mut text, block, 0, near)?
-        let own = OpenRows.new(written(move text), s.tags)?
+        let own = OpenRows.new(std.bytes.Bytes.into_str_lossy(move text), s.tags)?
         for i in 0..own.rows.len() {
             let row = (own.rows[i].number.to_i64() + s.places[at].moved).to_u32()
             if row < area.top || row > area.bottom || !order.moves(row) { continue }
@@ -113,7 +113,7 @@ fn SheetText.take_rows(
             rows.push(MovedRow { to, from, end: out.len() })
         }
     }
-    (written(move out), rows)
+    (std.bytes.Bytes.into_str_lossy(move out), rows)
 }
 
 /// Adds a cell with a formula, which moves. False for a cell without one.

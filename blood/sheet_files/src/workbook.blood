@@ -89,11 +89,6 @@ pub struct XlsxFile {
     priv next_state: u64 = 1
 }
 
-/// The words of an error from the package.
-fn from_package(e: office_files.Error) -> Error { error(e.message) }
-
-fn from_parts(e: sheet_parts.Error) -> Error { error(e.message) }
-
 /// The part with the workbook, or where it is usually when the file does not say.
 pub fn workbook_part(p: office_files.Package) -> str fails { Error } {
     for link in p.relations("") catch { office_files.Error { message } => fail error(message) } {

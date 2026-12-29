@@ -243,7 +243,7 @@ fn some_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
     .Some(found.to_owned())
 }
 
-/// A list of texts. `misses` says what a field that isn't there is: nothing at all, or an empty list.
+/// A list of texts, or none when the field is missing.
 fn Faults.texts(mut f: Faults, v: std.json.Value, key: str) -> Option<Vec<str>> {
     let .Some(found) = given(v, key) else { return .None }
     let std.json.Value.List { items } = found else {

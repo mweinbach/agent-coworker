@@ -43,9 +43,7 @@ pub fn parse_typed_on(raw: str, format: NumberFormat, date1904: bool, today: f64
     if format.is_text() || raw.is_empty() || raw.starts_with("'") { return parse_typed(raw, format, date1904) }
     let text = trim(raw)
     if format.is_fraction() || text.contains(" ") {
-        if parse_fraction(text) is .Some(found) {
-            if format.is_fraction() || text.contains(" ") { return .Value { value: .Number(found.value), format: found.format.clone() } }
-        }
+        if parse_fraction(text) is .Some(found) { return .Value { value: .Number(found.value), format: found.format.clone() } }
     }
     let input = parse_typed(raw, format, date1904)
     if input is .Value { value: .Number(v), .. } {
@@ -394,10 +392,9 @@ pub fn parse_date_time(raw: str, date1904: bool) -> Option<TypedNumber> {
     if parse_date(text, date1904) is .Some(found) { return .Some(found.clone()) }
     if parse_time(text) is .Some(found) { return .Some(found.clone()) }
     let colon = text.find(":") catch { NotFound { .. } => return .None }
-    let last_colon = text.rfind(":") catch { NotFound { .. } => return .None }
     for i in 0..colon {
         let b = text.byte(i)
-        if b != ' ' && b != 'T' || i >= last_colon { continue }
+        if b != ' ' && b != 'T' { continue }
         // The first spaces can be within the date.
         let date = parse_date(trim_end(text[0..i]), date1904) ?? continue
         let end = text.len()

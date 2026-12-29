@@ -169,9 +169,8 @@ test "a damaged list of parts is refused before anything can be lost" {
 test "a file that is cut off anywhere is refused" {
     let bytes = sheets_with(["<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>"])?
     for n in 0..bytes.len() {
-        let e = open_book(bytes.slice(0, n)) catch { Error { .. } => continue }
-        let _ = e.failure(r#"{"op":"set","range":"A1","value":2}"#)
-        let _ = try e.save()
+        let made = try open_book(bytes.slice(0, n))
+        assert made.is_err()
     }
 }
 

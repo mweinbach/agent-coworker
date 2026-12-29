@@ -48,7 +48,7 @@ fn hash_text(text: str) -> u64 {
     let b: [u8] = text
     let h: u64 = 0xcbf2_9ce4_8422_2325
     for i in 0..b.len() {
-        if b[i] >= 128 { return hash_bytes(lower(text)) }
+        if b[i] >= 128 { return hash_bytes(std.text.lower(text)) }
         h = (h ^ sheet_model.ascii_lower(b[i]).to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
     }
     mix(2, h)
@@ -518,7 +518,7 @@ fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
             numeric(std.num.max(seen.len(), 1).to_f64())
         }
         .Cell => c.about_cell(book, e, args)?
-        .Info => c.about_program(book, lower(to_text(c.single(book, e, args[0])?)?))?
+        .Info => c.about_program(book, std.text.lower(to_text(c.single(book, e, args[0])?)?))?
         .Phonetic => c.phonetic(book, args[0])?
         .Transpose => {
             let own = c.fetch(book, args[0])?
@@ -567,7 +567,7 @@ fn Calc.phonetic(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> O
 /// CELL. Without a cell it is about the one that was changed last, which nobody knows here. Only the name of the file is given
 /// then, with the sheet of the formula, where someone who types it is.
 fn Calc.about_cell(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
-    let what = lower(to_text(c.single(book, e, args[0])?)?)
+    let what = std.text.lower(to_text(c.single(book, e, args[0])?)?)
     if args.len == 1 {
         if what == "filename" { return .Value(c.path_with(book, e.key.sheet)?) }
         fail c.unsupported("CELL with 1 arguments")

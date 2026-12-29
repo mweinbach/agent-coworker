@@ -76,7 +76,7 @@ fn can_be_half_voiced(c: u32) -> bool { c >= 0x30CF && c <= 0x30DB && c % 3 == 0
 pub fn narrow_letters(text: str) -> str {
     let out = ""
     for letter in text.chars() {
-        let c = scalar_of(letter)
+        let c = letter
         if c >= 0xFF01 && c <= 0xFF5E { out.push_scalar(c - 0xFEE0) } else if c == 0x3000 { out.push(" ") } else if c == 0xFFE5 { out.push_scalar(0xA5) } else if c == 0xFFE0 || c == 0xFFE1 { out.push_scalar(c - 0xFF3E) } else if c == 0x30F4 {
             out.push_scalar(0xFF73)
             out.push_scalar(VOICED)
@@ -102,7 +102,7 @@ fn wide_letters(text: str) -> str {
     // The katakana that a mark can still change.
     let last: Option<u32> = .None
     for letter in text.chars() {
-        let c = scalar_of(letter)
+        let c = letter
         if last is .Some(before) {
             last = .None
             if c == VOICED && (can_be_voiced(before) || before == 0x30A6) {

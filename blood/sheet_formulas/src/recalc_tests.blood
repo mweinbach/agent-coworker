@@ -1,9 +1,5 @@
 namespace sheet_formulas
 
-fn number_in(book: sheet_model.Workbook, row: u32, col: u32) -> f64 {
-    if book.sheets[0].value(row, col) is .Number(v) { v } else { std.f64.NAN }
-}
-
 /// The first sheet from `A1` on, as far as it is used, with rows on lines.
 fn shown_row(book: sheet_model.Workbook, row: u32, cols: u32) -> str {
     let out = ""
@@ -251,10 +247,12 @@ test "names that use each other come to an end" {
     }
     book.names.push(sheet_model.DefinedName { name: "X1a", formula: "N0_+N1_" })
     let outcome = all_with_little_work(mut book)
-    assert outcome.kept.len() <= 2
+    assert outcome.kept.len() == 2
+    assert outcome.kept[0].reason == "It takes too long to calculate."
     let formulas = Formulas.new()
     formulas.work /= 10
-    let _ = recalculate(mut book, [cell_place(0, "D1")], SOME_TIME, mut formulas)
+    let again = recalculate(mut book, [cell_place(0, "D1")], SOME_TIME, mut formulas)
+    assert again.kept.len() == 2
 }
 
 test "references around the edge of the sheet are found" {

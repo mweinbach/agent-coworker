@@ -352,7 +352,7 @@ pub fn SheetText.change_formulas(mut s: SheetText, change: |str| -> Option<str>)
         }
         if copied == 0 { continue }
         out.push_str(text[copied..])
-        s.set_block_text(at, written(move out))
+        s.set_block_text(at, std.bytes.Bytes.into_str_lossy(move out))
     }
     changed
 }

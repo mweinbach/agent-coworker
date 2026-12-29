@@ -240,7 +240,7 @@ priv fn answer_codex(thread_id: str, questions: std.sync.Channel<CodexQuestion>,
     // After the answer, so that the script gets that first. An older Codex refuses both, which does no harm.
     defer { if holds { hold_codex(outbox, thread_id, id, false) } }
     let answer = match ask {
-        .Run { name, args } => tool_answer(agent_program.HostTools.run(name, args))
+        .Run { name, args, in_script } => tool_answer(agent_program.HostTools.run(name, args, in_script))
         .Approve => codex_app_server.decision(agent_program.HostTools.approves(method, params))
         .Question => agent_program.HostTools.ask_user(method, params)
         _ => return

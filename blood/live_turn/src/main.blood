@@ -98,7 +98,7 @@ priv fn programs_for(id: protocol.ProviderId, env: std.sys.EnvMap) -> providers.
 
 /// For the providers that run our tools themselves. The program may do nothing else.
 priv layer Calculator: agent_program.HostTools {
-    fn run(_name: str, args: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text(sum_of(config_core.object_of(args) ?? Map.new())) }
+    fn run(_name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput { agent_program.ToolOutput.text(sum_of(config_core.object_of(args) ?? Map.new())) }
     fn approves(_method: str, _params: std.json.Value) -> bool { false }
     fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
 }

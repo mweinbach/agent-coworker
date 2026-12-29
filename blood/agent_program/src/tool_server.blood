@@ -220,7 +220,7 @@ priv fn ToolServer.call(s: ToolServer, params: std.json.Value, changes: FileChan
     if !ours { fail Refusal { code: -32602, why: "Tool '${name}' is not available in this turn's Cowork harness bridge." } }
     let args = loose.value_at(params, "arguments") ?? loose.object([])
     if !args.is_object() { fail Refusal { code: -32602, why: "tools/call arguments must be a JSON object." } }
-    let out = if may_change_files(name) { changes.run_ours() { HostTools.run(name, args) } ?? ToolOutput.failed("The turn was stopped.") } else { HostTools.run(name, args) }
+    let out = if may_change_files(name) { changes.run_ours() { HostTools.run(name, args, false) } ?? ToolOutput.failed("The turn was stopped.") } else { HostTools.run(name, args, false) }
     let content = out.items(
         { t => loose.object([("type", loose.text("text")), ("text", loose.text(t))]) },
         { mime, data => loose.object([("type", loose.text("image")), ("mimeType", loose.text(mime)), ("data", loose.text(data))]) },

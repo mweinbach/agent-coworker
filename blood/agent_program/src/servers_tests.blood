@@ -146,7 +146,7 @@ test "the broker needs a safe address" {
 
 /// Says what it was asked to run.
 priv layer EchoTools: HostTools {
-    fn run(name: str, args: std.json.Value) -> ToolOutput {
+    fn run(name: str, args: std.json.Value, _in_script: bool) -> ToolOutput {
         if name == "fails" { ToolOutput.failed("no") } else { ToolOutput.text("${name} ${args.encode()}") }
     }
     fn approves(_method: str, _params: std.json.Value) -> bool { true }

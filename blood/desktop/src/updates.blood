@@ -29,6 +29,8 @@ struct UpdateDesk {
     state: updater.State = updater.initial(developer_build()),
     /// Unpacked, and put into place when the app closes.
     ready: Option<self_update.Ready> = .None,
+    /// What the page said of it before the download of a newer one began.
+    waits: Option<updater.State> = .None,
     busy: bool = false,
     /// Open the new version after closing.
     restart: bool = false,
@@ -108,6 +110,7 @@ priv fn State.hear_update(mut s: State, move what: UpdateNews) {
             if turn != s.update.turn { return }
             // Until a newer one is there, the one that waits is what counts.
             if s.update.ready is .Some(r) && (state.status != "downloading" || state.version == .Some(r.version.clone())) { return }
+            if s.update.state.status == "downloaded" { s.update.waits = .Some(s.update.state.clone()) }
             s.update.state = state
         }
         .Ready(turn,state,ready) => {
@@ -115,7 +118,12 @@ priv fn State.hear_update(mut s: State, move what: UpdateNews) {
             if std.mem.replace(mut s.update.ready,.Some(ready)) is .Some(old) { s.update.asks.push(.Drop(old)) }
             s.update.state = state
         }
-        .Done(turn) => if turn == s.update.turn { s.update.busy = false }
+        .Done(turn) => {
+            if turn != s.update.turn { return }
+            s.update.busy = false
+            // The newer one didn't arrive, and the one that waited still does.
+            if std.mem.take(mut s.update.waits) is .Some(state) && s.update.ready.is_some() && s.update.state.status != "downloaded" { s.update.state = state }
+        }
     }
 }
 
@@ -186,7 +194,7 @@ fn State.recall_update(mut s: State) needs { std.sys.Fs } {
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-/// `cowork-desktop --update` does without a window what the app does with one, and says each step. It stays on the
+/// `cowork-desktop --update` does without a window what the app does with one, and says each step. It is for a copy that isn't open. It stays on the
 /// channel that this copy came from, unless `--channel` names another. With `--open` the new version opens then, and gets the
 /// arguments after that.
 fn update_now(args: [str]) -> u8 needs { self_update.Web, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } {
@@ -263,6 +271,12 @@ test "an update that waits stays while Cowork looks again, until a newer one is 
     s.hear_update(.Told(turn,updater.State { status: "available", ..s.update.state.clone() }))
     s.hear_update(.Told(turn,updater.State { status: "error", ..s.update.state.clone() }))
     assert s.update.state.status == "downloaded"
+    // The download of a newer one breaks off.
+    s.hear_update(.Told(turn,updater.State { status: "downloading", version: .Some("2026.12.31"), ..s.update.state.clone() }))
+    s.hear_update(.Told(turn,updater.State { status: "error", ..s.update.state.clone() }))
+    assert s.update.state.status == "downloading"
+    s.hear_update(.Done(turn))
+    assert s.update.state.status == "downloaded" && s.update.state.version == .Some("2026.12.30")
     s.update.asks.clear()
     s.hear_update(.Ready(turn,s.update.state.clone(),sample_ready("2026.12.31")))
     assert s.leaving().ready == .Some(sample_ready("2026.12.31")) && s.update.asks.len() == 1

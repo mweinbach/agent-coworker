@@ -2,7 +2,7 @@
 namespace self_update
 
 const NEW: str = "new"
-/// The app that was replaced. It tells [[Own.tidy]] that its folder is done with.
+/// The app that was replaced. Once [[NEW]] is gone too, [[Own.tidy]] knows that the folder is done with.
 const OLD: str = "old"
 
 /// An update that is unpacked beside the app.
@@ -16,9 +16,10 @@ pub fn Ready.apply(r: Ready) needs { std.sys.Fs, std.sys.Process } fails { Failu
     let old = config.join(r.work, OLD)
     let tree = config.join(r.work, NEW)
     try {
-        if r.target.starts_with("windows-") { swap_entries(tree, r.root, old)?; return }
-        swap_whole(config.join(tree, if r.target.starts_with("darwin-") { "Cowork.app" } else { "Cowork.AppDir" }), r.root, old)?
+        if r.target.starts_with("windows-") { swap_entries(tree, r.root, old)? }
+        else { swap_whole(config.join(tree, if r.target.starts_with("darwin-") { "Cowork.app" } else { "Cowork.AppDir" }), r.root, old)? }
     } catch { std.sys.IoError { .. } => fail failed(problem) }
+    std.sys.Fs.remove_tree(tree) ?? ()
 }
 
 priv fn swap_whole(next: str, root: str, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {

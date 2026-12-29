@@ -105,6 +105,12 @@ test "a newer build takes the place of the old one, and the next start clears up
             assert first == "2026.12.29" && second == "up-to-date"
             assert (config.read_text_bounded(config.join(app, "usr/bin/cowork-desktop"), 100) ?? "") == "program 2026.12.29"
             assert names(place).len() == 2
+            // Someone opens Cowork again while it changes places.
+            let half = config.join(place, "${WORK}half")
+            for part in [OLD, NEW] { std.sys.Fs.make_dir_all(config.join(half, part))? }
+            own_at(app, "").tidy()
+            assert names(place) == ["${WORK}half", "My Cowork.AppDir"]
+            std.sys.Fs.remove_tree(config.join(half, NEW))?
             own_at(app, "").tidy()
             assert names(place) == ["My Cowork.AppDir"]
         }

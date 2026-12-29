@@ -83,7 +83,8 @@ pub fn Own.tidy(o: Own) needs { std.sys.Fs, std.sys.Clock } {
         if !(e.kind is .Dir) || !e.name.starts_with(WORK) { continue }
         let dir = config.join(parent, e.name)
         let st = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => continue }
-        // Another copy may be downloading right now.
-        if (std.sys.Fs.exists(config.join(dir, OLD)) ?? false) || now - st.modified.ns > 24 * 3600 * 1_000_000_000 { std.sys.Fs.remove_tree(dir) ?? () }
+        // Another copy may be downloading right now, or closing and changing places.
+        let done = (std.sys.Fs.exists(config.join(dir, OLD)) ?? false) && !(std.sys.Fs.exists(config.join(dir, NEW)) ?? true)
+        if done || now - st.modified.ns > 24 * 3600 * 1_000_000_000 { std.sys.Fs.remove_tree(dir) ?? () }
     }
 }

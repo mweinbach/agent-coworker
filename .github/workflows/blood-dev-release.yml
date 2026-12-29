@@ -6,7 +6,8 @@ name: Blood dev release
 #   - the Rust app and Blood's stable channel ask releases/latest, and GitHub never makes a prerelease the latest one,
 #   - every signature names the app and the channel, and
 #   - its tag, blood-dev-VERSION, starts none of the other release workflows.
-# Start it by hand. Without `publish` it only builds, signs and tries the packages:
+# Start it by hand. Without `publish` it only builds, signs and tries the packages. From another branch than main it only
+# builds and tries them, without a certificate:
 #   gh api -X POST repos/OWNER/REPO/actions/workflows/blood-dev-release.yml/dispatches -f ref=main -f 'inputs[publish]=true'
 on:
   workflow_dispatch:
@@ -29,7 +30,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: blood-dev-release-${{ inputs.publish }}
+  group: blood-dev-release-${{ inputs.publish }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -50,7 +51,7 @@ jobs:
           PUBLIC_KEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" != refs/heads/main ]; then echo "Start this from main" >&2; exit 1; fi
+          if [ "$GITHUB_REF" != refs/heads/main ] && [ "$PUBLISH" = true ]; then echo "Publish from main" >&2; exit 1; fi
           [ -n "$PUBLIC_KEY" ] || { echo "The variable COWORK_UPDATER_PUBKEY is missing, so the app couldn't check its updates" >&2; exit 1; }
           is_there() { gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/blood-dev-$1" >/dev/null 2>&1; }
           version="$VERSION"
@@ -225,7 +226,7 @@ jobs:
     name: Sign and notarize (macOS)
     needs: [version, build]
     # A failure on Windows or Linux doesn't hold the Mac back. Without the Mac package this stops at the download.
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
+    if: ${{ !cancelled() && needs.version.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: macos-15
     environment: release
     timeout-minutes: 100

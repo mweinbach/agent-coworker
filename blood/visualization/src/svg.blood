@@ -641,19 +641,10 @@ priv fn is_filter_coord(value: str, min_pct: f64, max_pct: f64, min_abs: f64, ma
 }
 
 priv fn is_std_deviation(value: str) -> bool {
-    let pos = skip_ascii_ws(value, 0)
-    let count: u64 = 0
-    while pos < value.len() {
-        let .Some(res) = read_list_number(value, pos) else {
-            return false
-        }
-        count += 1
-        if count > 2 || !std.f64.is_finite(res.value) || res.value < 0.0 || res.value > 64.0 {
-            return false
-        }
-        pos = res.next
+    match count_numbers_in_range(value, 0.0, 64.0, 2) {
+        .Some(c) => c >= 1,
+        .None => false,
     }
-    count >= 1
 }
 
 priv fn count_numbers_in_range(raw: str, min_v: f64, max_v: f64, max_count: u64) -> Option<u64> {
@@ -900,19 +891,10 @@ priv fn is_valid_dasharray(val: str) -> bool {
     if val == "none" {
         return true
     }
-    let pos = skip_ascii_ws(val, 0)
-    let count: u64 = 0
-    while pos < val.len() {
-        let .Some(res) = read_list_number(val, pos) else {
-            return false
-        }
-        count += 1
-        if count > MAX_DASHARRAY_ITEMS || !std.f64.is_finite(res.value) || res.value < 1.0 || res.value > GEOMETRY {
-            return false
-        }
-        pos = res.next
+    match count_numbers_in_range(val, 1.0, GEOMETRY, MAX_DASHARRAY_ITEMS) {
+        .Some(c) => c >= 1,
+        .None => false,
     }
-    count >= 1
 }
 
 priv fn is_valid_font_family(val: str) -> bool {

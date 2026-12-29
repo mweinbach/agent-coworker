@@ -242,6 +242,22 @@ pub fn profile_cache_key(
     env: Map<str, str>,
     sso_cache_content: Option<str>,
 ) -> str {
+    match sso_cache_content {
+        .Some(c) => hash_profile_cache_key(home_dir, profile_name, sts_region, config_ini, credentials_ini, env, true, c),
+        .None => hash_profile_cache_key(home_dir, profile_name, sts_region, config_ini, credentials_ini, env, false, ""),
+    }
+}
+
+priv fn hash_profile_cache_key(
+    home_dir: str,
+    profile_name: str,
+    sts_region: str,
+    config_ini: Option<str>,
+    credentials_ini: Option<str>,
+    env: Map<str, str>,
+    sso_present: bool,
+    sso_content: str,
+) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("profile:")
     push_len_prefixed(mut b, home_dir)
@@ -250,7 +266,12 @@ pub fn profile_cache_key(
     push_opt_len_prefixed(mut b, config_ini)
     push_opt_len_prefixed(mut b, credentials_ini)
     push_profile_env_keys(mut b, env)
-    push_opt_len_prefixed(mut b, sso_cache_content)
+    if sso_present {
+        b.push_byte(1)
+        push_len_prefixed(mut b, sso_content)
+    } else {
+        b.push_byte(0)
+    }
     let out = sha256_hex_bytes(b.view_of())
     b.zeroize()
     out
@@ -263,23 +284,7 @@ priv fn session_profile_cache_key(
     sso_present: bool,
     sso_content: str,
 ) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("profile:")
-    push_len_prefixed(mut b, s.home_dir)
-    push_len_prefixed(mut b, profile_name)
-    push_len_prefixed(mut b, sts_region)
-    push_opt_len_prefixed(mut b, s.config_ini)
-    push_opt_len_prefixed(mut b, s.credentials_ini)
-    push_profile_env_keys(mut b, s.env)
-    if sso_present {
-        b.push_byte(1)
-        push_len_prefixed(mut b, sso_content)
-    } else {
-        b.push_byte(0)
-    }
-    let out = sha256_hex_bytes(b.view_of())
-    b.zeroize()
-    out
+    hash_profile_cache_key(s.home_dir, profile_name, sts_region, s.config_ini, s.credentials_ini, s.env, sso_present, sso_content)
 }
 
 /// Deterministic SHA-256 cache key covering all ambient role env vars and `sts_region`.
@@ -1381,10 +1386,10 @@ pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -
             .None => if conn.is_api_key_mode { .Some("api_key") } else { .None }
         }
         if method_opt is .Some(method_id) {
-            let explicit_region = map_trimmed(conn.values, "region")
+            let explicit_region = env_trimmed(conn.values, "region")
             let has_reg = explicit_region.is_some() || ambient_region.is_some()
             if method_id == "api_key" {
-                let tok_opt: Option<str> = match map_trimmed(conn.values, "apiKey") {
+                let tok_opt: Option<str> = match env_trimmed(conn.values, "apiKey") {
                     .Some(t) => .Some(move t)
                     .None => match conn.api_key {
                         .Some(rk) => {
@@ -1399,9 +1404,9 @@ pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -
                     return finish_resolved(mut s, BedrockAuthConfig.bearer("api_key", "saved", reg, AuthMetaFlags { has_configured_region: has_reg, has_configured_profile: false }, token))
                 }
             } else if method_id == "aws_keys" {
-                if map_trimmed(conn.values, "accessKeyId") is .Some(ak) {
-                    if map_trimmed(conn.values, "secretAccessKey") is .Some(sk) {
-                        let st = map_trimmed(conn.values, "sessionToken")
+                if env_trimmed(conn.values, "accessKeyId") is .Some(ak) {
+                    if env_trimmed(conn.values, "secretAccessKey") is .Some(sk) {
+                        let st = env_trimmed(conn.values, "sessionToken")
                         let reg = first_region(explicit_region, ambient_region, .None)
                         return finish_resolved(
                             mut s,
@@ -1410,7 +1415,7 @@ pub fn ResolveSession.start(mut s: ResolveSession, mut cache: CredentialCache) -
                     }
                 }
             } else if method_id == "aws_profile" {
-                if map_trimmed(conn.values, "profile") is .Some(prof_name) {
+                if env_trimmed(conn.values, "profile") is .Some(prof_name) {
                     if !s.profiles.has_profile(prof_name) {
                         return finish_failed(
                             mut s,

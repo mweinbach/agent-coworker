@@ -729,12 +729,6 @@ priv fn trim_opt(opt: Option<str>) -> Option<str> {
     if t.is_empty() { .None } else { .Some(t.to_owned()) }
 }
 
-priv fn map_trimmed(m: Map<str, str>, key: str) -> Option<str> {
-    let .Some(v) = m.get_view(key) else { return .None }
-    let t: view str = v.trim_view()
-    if t.is_empty() { .None } else { .Some(t.to_owned()) }
-}
-
 priv fn is_valid_header_name(name: str) -> bool {
     if name.is_empty() { return false }
     for i in 0..name.len() {

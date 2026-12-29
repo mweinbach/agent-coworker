@@ -1052,12 +1052,6 @@ function __collectStaticImages(node, out, seen, depth) {
     }
     return;
   }
-  if (typeof node.type === "function") {
-    if (node.children && node.children.length) {
-      __collectStaticImages(node.children, out, seen, depth + 1);
-    }
-    return;
-  }
   if (node.children && node.children.length) {
     __collectStaticImages(node.children, out, seen, depth + 1);
   }

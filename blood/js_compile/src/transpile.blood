@@ -1489,8 +1489,7 @@ pub fn find_expr_stmt_end(src: str, toks: Vec<Tok>, start: u64, hi: u64) -> u64 
     hi
 }
 
-priv fn filter_export_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
-    let lb = find_first_tok(toks, start, end, TK_LBRACE)
+priv fn filter_brace_type_specifiers(src: str, toks: Vec<Tok>, lb: u64, end: u64) -> (Vec<str>, u64) {
     let after_b = skip_balanced_tok(toks, lb)
     let be = if after_b > 0 && after_b - 1 < end { after_b - 1 } else { end }
     let kept: Vec<str> = []
@@ -1505,6 +1504,12 @@ priv fn filter_export_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end:
             kept.push(src[toks[item_start].start..toks[s - 1].end].clone())
         }
     }
+    (kept, after_b)
+}
+
+priv fn filter_export_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
+    let lb = find_first_tok(toks, start, end, TK_LBRACE)
+    let (kept, after_b) = filter_brace_type_specifiers(src, toks, lb, end)
     if kept.len() == 0 { return "" }
     let tail = if after_b < end { " ".concat(src[toks[after_b].start..toks[end - 1].end]) } else { ";" }
     "export { ${std.text.join(kept, ", ")} }${tail}"
@@ -1513,20 +1518,7 @@ priv fn filter_export_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end:
 priv fn filter_import_type_specifiers(src: str, toks: Vec<Tok>, start: u64, end: u64) -> str {
     let lb = find_first_tok(toks, start, end, TK_LBRACE)
     if lb >= end { return src[toks[start].start..toks[end - 1].end].clone() }
-    let after_b = skip_balanced_tok(toks, lb)
-    let be = if after_b > 0 && after_b - 1 < end { after_b - 1 } else { end }
-    let kept: Vec<str> = []
-    let s = lb + 1
-    while s < be {
-        if toks[s].kind == TK_COMMA { s += 1; continue }
-        let is_t = tok_is(src, toks[s], "type") && s + 1 < be && toks[s + 1].kind != TK_COMMA && !tok_is(src, toks[s + 1], "as")
-        if is_t { s += 1 }
-        let item_start = s
-        while s < be && toks[s].kind != TK_COMMA { s += 1 }
-        if !is_t && s > item_start {
-            kept.push(src[toks[item_start].start..toks[s - 1].end].clone())
-        }
-    }
+    let (kept, after_b) = filter_brace_type_specifiers(src, toks, lb, end)
     let before = src[toks[start].start..toks[lb].start].trim_end()
     let after = if after_b < end { src[toks[after_b].start..toks[end - 1].end].clone() } else { ";" }
     if kept.len() == 0 {

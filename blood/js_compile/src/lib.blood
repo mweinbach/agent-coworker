@@ -189,28 +189,11 @@ pub fn unescape_js_unicode_escapes(src: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < n {
-        if src.byte(i) == '\\' && i + 1 < n && src.byte(i + 1) == 'u' {
-            if i + 2 < n && src.byte(i + 2) == '{' {
-                let end = i + 3
-                while end < n && src.byte(end) != '}' { end += 1 }
-                let hex_len = end - (i + 3)
-                if end < n && hex_len >= 1 {
-                    if parse_hex_u32(src, i + 3, end) is .Some(cp) {
-                        if is_unicode_scalar(cp) {
-                            std.text.push_scalar(mut out, cp)
-                            i = end + 1
-                            continue
-                        }
-                    }
-                }
-            } else if i + 6 <= n {
-                if parse_hex_u32(src, i + 2, i + 6) is .Some(cp) {
-                    if is_unicode_scalar(cp) {
-                        std.text.push_scalar(mut out, cp)
-                        i += 6
-                        continue
-                    }
-                }
+        if parse_js_u_escape(src, i) is .Some((cp, next_i)) {
+            if is_unicode_scalar(cp) {
+                std.text.push_scalar(mut out, cp)
+                i = next_i
+                continue
             }
         }
         let dec = std.text.decode_char(src, i)

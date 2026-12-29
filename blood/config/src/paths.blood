@@ -49,7 +49,7 @@ pub fn canonicalize_physical(path: str) -> str needs { std.sys.Fs } {
 priv fn physical_parts(path: str) -> str needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let at = if is_abs(path) { root_of(path) } else { "" }
-    for part in parts_of(path[at.len()..]) {
+    for part in parts_of_in(flavor, path[at.len()..]) {
         if part == ".." {
             let real = try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at.clone() }
             at = parent(real) ?? real
@@ -65,20 +65,6 @@ priv fn root_of(path: str) -> str {
     let at = path.clone()
     while parent(at) is .Some(up) { at = up }
     at
-}
-
-/// Non-empty parts of a path, without `.`.
-priv fn parts_of(path: str) -> Vec<str> {
-    let flavor = std.path.host_flavor()
-    let out: Vec<str> = []
-    let from: u64 = 0
-    for i in 0..path.len() + 1 {
-        if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
-        let part = path[from..i].clone()
-        if !part.is_empty() && part != "." { out.push(part) }
-        from = i + 1
-    }
-    out
 }
 
 priv fn resolve_existing(path: str) -> str needs { std.sys.Fs } {
@@ -135,7 +121,7 @@ pub fn from_final_path(raw: str) -> str {
     let cut = if raw.starts_with(r"\\?\UNC\") { r"\\".concat(raw[8..]) } else if raw.starts_with(r"\\?\") { raw[4..].clone() } else { return raw.clone() }
     // Only the length may be the reason that there is no plain form.
     let short = root_of(cut)
-    for part in parts_of(cut[short.len()..]) { if !host_path.windows_allows(part) { return raw.clone() } }
+    for part in parts_of_in(std.path.host_flavor(), cut[short.len()..]) { if !host_path.windows_allows(part) { return raw.clone() } }
     cut
 }
 

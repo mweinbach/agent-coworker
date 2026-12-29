@@ -22,16 +22,10 @@ priv fn State.facts_for(mut s: State, chat: str) -> bool {
 }
 
 fn State.ask_agents(mut s: State) {
-    if s.active != "" && s.link == .Open && !s.asking_agents() {
+    if s.active != "" && s.link == .Open && !s.asking(AGENT_LIST) {
         let id = s.active.clone()
         let _ = s.issue(AGENT_LIST,thread_params(id),"","")
     }
-}
-
-priv fn State.asking_agents(s: State) -> bool {
-    let found = false
-    s.pending.for_each() { _, q => if q.method == AGENT_LIST { found = true } }
-    found
 }
 
 const AGENT_LIST: str = "cowork/session/agent/list"

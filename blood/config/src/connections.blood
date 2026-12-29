@@ -112,22 +112,26 @@ priv fn connections_to_change(text: str, path: str) -> ConnectionStore fails { E
     }
 }
 
-/// `store` as JSON, with the entries of `old` for providers we don't know. Another version of Cowork
-/// saved those, and still needs their keys.
-priv fn connections_json(store: ConnectionStore, old: str) -> str fails { Error } {
-    let json = wire.encode<ConnectionStore>(store)
+/// Keeps entries in `key` from `old` whose provider id this build doesn't recognize. Another version
+/// of Cowork saved those, and still needs their keys.
+fn with_unknown_in(json: str, old: str, key: str) -> str fails { Error } {
     let unknown: Map<str, std.json.Value> = Map.new()
-    if object_of(parse_store_json(old, "")?) is .Some(root) && section(root, "services") is .Some(saved) {
-        for (key, value) in saved.entries() {
-            if protocol.ProviderId.parse(key) is .None { unknown.insert(key.clone(), value.clone()) }
+    if object_of(parse_store_json(old, "")?) is .Some(root) && section(root, key) is .Some(saved) {
+        for (id, value) in saved.entries() {
+            if protocol.ProviderId.parse(id) is .None { unknown.insert(id.clone(), value.clone()) }
         }
     }
-    if unknown.is_empty() { return json }
+    if unknown.is_empty() { return json.clone() }
     let root = object_of(parse_store_json(json, "")?) ?? Map.new()
-    let services = section(root, "services") ?? Map.new()
-    for (key, value) in unknown.entries() { services.insert(key.clone(), value.clone()) }
-    root.insert("services", object_value(services))
+    let entries = section(root, key) ?? Map.new()
+    for (id, value) in unknown.entries() { entries.insert(id.clone(), value.clone()) }
+    root.insert(key.clone(), object_value(entries))
     pretty(object_value(root))
+}
+
+/// `store` as JSON, with the entries of `old` for providers we don't know.
+priv fn connections_json(store: ConnectionStore, old: str) -> str fails { Error } {
+    with_unknown_in(wire.encode<ConnectionStore>(store), old, "services")?
 }
 
 /// Changes `connections.json` while holding its lock. Leaves the file untouched when nothing changed.

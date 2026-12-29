@@ -485,6 +485,34 @@ priv fn scan_ident_end(s: str, start: u64, limit: u64) -> u64 {
     end
 }
 
+priv fn skip_js_atom(s: str, i: u64, limit: u64, c: u8, depth: u64, mut can_start_regex: bool) -> Option<u64> {
+    if c == '"' || c == '\'' {
+        can_start_regex = false
+        return .Some(skip_quoted(s, i, limit, c))
+    }
+    if c == '`' {
+        can_start_regex = false
+        return .Some(skip_template_literal(s, i, limit, depth + 1))
+    }
+    if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
+        return .Some(skip_line_comment(s, i, limit))
+    }
+    if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
+        return .Some(skip_block_comment(s, i, limit))
+    }
+    if c == '/' && can_start_regex {
+        can_start_regex = false
+        return .Some(skip_regex_literal(s, i, limit))
+    }
+    if is_ident_start(c) {
+        let end = scan_ident_end(s, i, limit)
+        let ident: view str = s[i..end]
+        can_start_regex = keyword_allows_regex(ident)
+        return .Some(end)
+    }
+    .None
+}
+
 priv fn find_template_interpolation_end(s: str, start: u64, limit: u64, depth: u64) -> Option<u64> {
     if depth >= MAX_PARSE_DEPTH { return .None }
     let i = start
@@ -504,34 +532,8 @@ priv fn find_template_interpolation_end(s: str, start: u64, limit: u64, depth: u
             i += 1
             continue
         }
-        if c == '"' || c == '\'' {
-            i = skip_quoted(s, i, limit, c)
-            can_start_regex = false
-            continue
-        }
-        if c == '`' {
-            i = skip_template_literal(s, i, limit, depth + 1)
-            can_start_regex = false
-            continue
-        }
-        if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
-            i = skip_line_comment(s, i, limit)
-            continue
-        }
-        if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
-            i = skip_block_comment(s, i, limit)
-            continue
-        }
-        if c == '/' && can_start_regex {
-            i = skip_regex_literal(s, i, limit)
-            can_start_regex = false
-            continue
-        }
-        if is_ident_start(c) {
-            let end = scan_ident_end(s, i, limit)
-            let ident: view str = s[i..end]
-            can_start_regex = keyword_allows_regex(ident)
-            i = end
+        if skip_js_atom(s, i, limit, c, depth, mut can_start_regex) is .Some(next) {
+            i = next
             continue
         }
         if c == '{' {
@@ -712,34 +714,8 @@ priv fn skip_expression_until(s: str, start: u64, limit: u64, closing: u8, depth
         if parens == 0 && brackets == 0 && braces == 0 && (c == ',' || c == closing) {
             return i
         }
-        if c == '"' || c == '\'' {
-            i = skip_quoted(s, i, limit, c)
-            can_start_regex = false
-            continue
-        }
-        if c == '`' {
-            i = skip_template_literal(s, i, limit, depth + 1)
-            can_start_regex = false
-            continue
-        }
-        if c == '/' && i + 1 < limit && s.byte(i + 1) == '/' {
-            i = skip_line_comment(s, i, limit)
-            continue
-        }
-        if c == '/' && i + 1 < limit && s.byte(i + 1) == '*' {
-            i = skip_block_comment(s, i, limit)
-            continue
-        }
-        if c == '/' && can_start_regex {
-            i = skip_regex_literal(s, i, limit)
-            can_start_regex = false
-            continue
-        }
-        if is_ident_start(c) {
-            let end = scan_ident_end(s, i, limit)
-            let ident: view str = s[i..end]
-            can_start_regex = keyword_allows_regex(ident)
-            i = end
+        if skip_js_atom(s, i, limit, c, depth, mut can_start_regex) is .Some(next) {
+            i = next
             continue
         }
         if c == '(' {

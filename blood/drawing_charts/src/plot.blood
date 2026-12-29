@@ -44,6 +44,7 @@ fn Pen.draw_plot(mut d: Pen, chart: Chart, c: ChartRoom, mut out: Vec<drawing.Op
     d.paint_box(chart.plot_look, area, mut out)
     d.push_grid(chart, plot, area, mut out)
     let p = Plotter { plot, area, labels: [] }
+    if d.is_marking { d.marked_area = .Some(area) }
     let data: Vec<drawing.Op> = []
     // Areas go behind bars, and lines and points before them.
     for layer in 0..3 { for g in 0..chart.groups.len() { if layer_of(chart.groups[g].kind) == layer { d.draw_data(chart, mut p, g, mut data) } } }
@@ -157,6 +158,7 @@ fn Pen.draw_bars(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u
         let area = box_between(axes.frame.at(spot.along + offset, from), axes.frame.at(spot.along + offset + slots.width, to))
         if (spot.from < 0.0 && spot.up < 0.0) || (spot.from > 1.0 && spot.up > 1.0) { continue }
         if area.to_path() is .Some(path) { d.paint(look, path, area, mut out) }
+        d.mark(at, i, axes.frame.at(spot.along + offset + slots.width / 2.0, to), .Box(area))
         if d.label(chart, at, i, .None, axes.factor) is .Some(label) {
             let is_negative = (group.series[s].values.at(i) ?? 0.0) < 0.0
             let bar = LabeledBar { area, is_flat: axes.frame.is_transposed, is_backward: is_negative != is_downward, is_stacked: group.is_stacked(), color: d.color_behind(look) }
@@ -328,6 +330,7 @@ fn Pen.draw_line_of(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s
         else { d.trace(series.look.line, line_path(if series.is_smooth { points } else { thinned(points, p.area.w) }, series.is_smooth), mut ops) }
         if points.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
     }
+    if d.is_marking { for piece in pieces { for q in piece { if is_in(p.area, q.at) { d.mark(at, q.index, q.at, .Dot(0.0)) } } } }
     if series.marker.is_none() && series.labels.is_none() && series.point_labels.is_empty() && !has_looks { return }
     for piece in pieces {
         for q in piece {
@@ -405,6 +408,10 @@ fn Pen.draw_area(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u
     let ops: Vec<drawing.Op> = []
     if last > 0 { d.paint(series.look, path, p.area, mut ops) }
     if top.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
+    if d.is_marking { for i in 0..order.len() {
+        // Where a value is missing, the edge is at the axis and says nothing.
+        if series.values.at(places[order[i]]).is_some() && is_in(p.area, top[i]) { d.mark(SeriesPlace { group: axes.group, series: s }, places[order[i]], top[i], .Edge(bottom[i])) }
+    } }
     if series.labels.is_none() && series.point_labels.is_empty() { return }
     let color = d.color_behind(series.look)
     for i in 0..order.len() {
@@ -441,6 +448,7 @@ fn Pen.draw_bubbles(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s
         let path = drawing.Path {}
         push_circle(mut path, Dot { at, r: std.f64.max(reach, 0.5) })
         d.paint(look, path, drawing.Rect.new(at.x - reach, at.y - reach, reach * 2.0, reach * 2.0), mut out)
+        if is_in(p.area, at) { d.mark(SeriesPlace { group: axes.group, series: s }, i, at, .Dot(reach)) }
         if d.label(chart, SeriesPlace { group: axes.group, series: s }, i, .None, axes.factor) is .Some(label) {
             label.go_to(at, reach + 1.0, p.area)
             p.labels.push(label)
@@ -470,6 +478,8 @@ fn Pen.draw_boxes(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, s: u64,
         let area = box_between(axes.frame.at(left, up.fraction(box.first)), axes.frame.at(right, up.fraction(box.third)))
         d.paint_box(chart.point_look(SeriesPlace { group: axes.group, series: s }, i), area, mut out)
         d.straight(line, axes.frame.at(left, up.fraction(box.median)), axes.frame.at(right, up.fraction(box.median)), mut out)
+        // The whiskers belong to the box.
+        d.mark(SeriesPlace { group: axes.group, series: s }, i, middle_of(area), .Box(box_between(axes.frame.at(left, up.fraction(std.f64.min(box.low, box.first))), axes.frame.at(right, up.fraction(std.f64.max(box.high, box.third))))))
         let fill = series.look.fill.clone()
         let dot = Marker { symbol: "circle", size: 5.0, look: Look { fill, line: line.clone() } }
         for v in box.outside { d.push_marker(dot, axes.frame.at(middle, up.fraction(v)), mut out) }

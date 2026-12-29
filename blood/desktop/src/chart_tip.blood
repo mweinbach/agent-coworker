@@ -1,0 +1,93 @@
+/// What shows over a chart of an Office file while the pointer is on it: the point, and a card with its values.
+namespace desktop
+
+const TIP_WIDE: f32 = 320.0
+const TIP_ROW: f32 = 20.0
+const TIP_PAD: f32 = 10.0
+/// How far the card is from the pointer.
+const TIP_AWAY: f32 = 14.0
+
+fn is_within(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h }
+
+/// What a chart of a document or a slide says under the pointer.
+struct ChartTip {
+    reading: drawing_charts.Reading
+    /// Where the corner of the chart is in the view, and how large a point of it is there.
+    left: f64
+    top: f64
+    unit: f64
+    /// Where the pointer is in the view.
+    x: f32
+    y: f32
+}
+
+/// Marks the point that the pointer is at, and tells its values. It goes over everything else in the view.
+fn ChartTip.show(t: ChartTip, mut v: ui.View<Msg>, p: Paint, size: ui.Size) {
+    v.stack("chart-spots",ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        chart_spots(mut v,t.reading,t.left,t.top,t.unit)
+    }
+    chart_tip(mut v,p,t.reading,t.x,t.y,ui.Rect.new(0.0,0.0,size.w,size.h))
+}
+
+/// Marks the points of a reading. `x` and `y` are where the corner of the chart is, and `unit` how large a point of it is.
+fn chart_spots(mut v: ui.View<Msg>, reading: drawing_charts.Reading, x: f64, y: f64, unit: f64) {
+    if reading.guide is .Some((from,to)) {
+        let w = std.num.max(((to.x-from.x)*unit).to_f32(),1.0)
+        let h = std.num.max(((to.y-from.y)*unit).to_f32(),1.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((x+from.x*unit).to_f32()-if w == 1.0 { 0.5 } else { 0.0 },(y+from.y*unit).to_f32()-if h == 1.0 { 0.5 } else { 0.0 },w,h), fill: color(0).with_alpha(0.3) })
+    }
+    for spot in reading.spots {
+        let ink = paper_ink(spot.color)
+        if spot.box is .Some(b) {
+            let round = b.w == b.h && b.x+b.w/2.0 == spot.at.x && b.y+b.h/2.0 == spot.at.y
+            let at = ui.Rect.new((x+b.x*unit).to_f32()-1.5,(y+b.y*unit).to_f32()-1.5,(b.w*unit).to_f32()+3.0,(b.h*unit).to_f32()+3.0)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: if round { at.w/2.0 } else { 2.0 }, border_w: 1.5, border_color: color(0).with_alpha(0.65) })
+            continue
+        }
+        let r: f32 = if spot.is_picked { 6.0 } else { 4.0 }
+        let at = ui.Rect.new((x+spot.at.x*unit).to_f32()-r,(y+spot.at.y*unit).to_f32()-r,r*2.0,r*2.0)
+        // The white around it keeps it apart from its line.
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ink, radius: r, border_w: if spot.is_picked { 2.0 } else { 1.5 }, border_color: color(0xffffff) })
+    }
+}
+
+/// The card with the values, beside the pointer and inside of `room`.
+fn chart_tip(mut v: ui.View<Msg>, p: Paint, reading: drawing_charts.Reading, x: f32, y: f32, room: ui.Rect) {
+    let (names,values): (f32,f32) = (0.0,0.0)
+    let has_colors = reading.rows.any { r => r.color.is_some() }
+    for row in reading.rows {
+        let face: u8 = if row.is_picked { 2 } else { 0 }
+        names = std.num.max(names,v.measure_text(row.name,font(13.0,face)))
+        values = std.num.max(values,v.measure_text(row.value,font(13.0,2)))
+    }
+    let more = if reading.more > 0 { "and ${reading.more} more" } else { "" }
+    let inner = std.num.max(std.num.max(v.measure_text(reading.title,font(13.0,2)),names+values+if names > 0.0 { 18.0 } else { 0.0 }+if has_colors { 17.0 } else { 0.0 }),v.measure_text(more,font(12.0,0)))
+    let wide = std.num.min(std.num.min(std.f32.ceil(inner)+2.0*TIP_PAD+4.0,TIP_WIDE),std.num.max(room.w-8.0,60.0))
+    let tall = TIP_ROW*(reading.rows.len()+1+if more != "" { 1u64 } else { 0u64 }).to_f32()+14.0
+    let left = x+TIP_AWAY
+    if left+wide > room.x+room.w-4.0 { left = x-TIP_AWAY-wide }
+    let top = y+TIP_AWAY
+    if top+tall > room.y+room.h-4.0 { top = y-TIP_AWAY-tall }
+    left = std.num.max(left,room.x+4.0)
+    top = std.num.max(top,room.y+4.0)
+    v.col("chart-tip",ui.Box { h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
+        v.decorative()
+        let panel = floating(mut v,p,8.0)
+        v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, pad: ui.Insets.xy(TIP_PAD,7.0), style: panel }) { mut v =>
+            v.row("title",ui.Box { h: .Fixed { pt: TIP_ROW }, align: .Center }) { mut v => caption(mut v,"text",reading.title,p.text,13.0,2,true) }
+            for i in 0..reading.rows.len() {
+                let row = reading.rows[i]
+                v.row_ix(i,ui.Box { h: .Fixed { pt: TIP_ROW }, align: .Center, gap: 8.0 }) { mut v =>
+                    if has_colors {
+                        let ink = if row.color is .Some(c) { paper_ink(c) } else { ui.Color.clear() }
+                        v.rect("ink",ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(ink), radius: 3.0 }) })
+                    }
+                    if names > 0.0 { caption(mut v,"name",row.name,if row.is_picked { p.text } else { p.dim },13.0,if row.is_picked { 2 } else { 0 },true) }
+                    caption(mut v,"value",row.value,p.text,13.0,if row.is_picked { 2 } else { 0 },false)
+                }
+            }
+            if more != "" { v.row("more",ui.Box { h: .Fixed { pt: TIP_ROW }, align: .Center }) { mut v => caption(mut v,"text",more,p.dim,12.0,0,true) } }
+        }
+    }
+}

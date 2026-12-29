@@ -72,6 +72,8 @@ fn Pen.draw_regions(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut ou
         let value = if series.values.at(i) is .Some(v) { format_number(v, series.values.format) } else { series.cell_texts.get_cloned(i) ?? "" }
         let side = row * 0.7
         if series.points.get_view(i) is .Some(own) { if own.look is .Some(look) { d.paint_box(look, drawing.Rect.new(x + 2.0, y + (row - side) / 2.0, side, side), mut out) } }
+        let place = drawing.Rect.new(x, y, w, row)
+        d.mark(SeriesPlace { group: g, series: 0 }, i, middle_of(place), .Box(place))
         let from = x + side + 6.0
         let right = x + w - 6.0
         let text = d.shortened(style, value, std.f64.max((right - from) * 0.5, 1.0))

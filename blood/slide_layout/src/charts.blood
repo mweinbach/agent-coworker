@@ -21,6 +21,15 @@ fn chart_scheme(s: slide_files.Scheme) -> drawing_charts.Scheme {
     out
 }
 
+/// Reads the chart in a part, in the colors of its slide.
+fn Drawer.chart_of(d: Drawer, r: slide_files.Reading, part: str) -> Option<drawing_charts.Chart> {
+    let root = r.tree_of(part)?
+    if d.charts.get_cloned(part) is .Some(known) { return .Some(known) }
+    let scheme = chart_scheme(r.chain.scheme)
+    if r.at(part).theme_override() is .Some(theme) { scheme.take_theme(drawing_charts.Element { tree: theme.tree, id: theme.id }) }
+    .Some(drawing_charts.Chart.read(drawing_charts.Element { tree: root.tree, id: root.id }, scheme))
+}
+
 /// Draws the chart in a part into a box that starts at the origin. Gives what it shows in words.
 fn Drawer.draw_chart(mut d: Drawer, mut p: Painter, r: slide_files.Reading, part: str, nest: Nest, w: f64, h: f64, mut out: Vec<drawing.Op>) -> str needs { drawing_fonts.FontFiles } {
     // Thousands of frames can show one large chart, and reading it takes as long as drawing.
@@ -28,14 +37,11 @@ fn Drawer.draw_chart(mut d: Drawer, mut p: Painter, r: slide_files.Reading, part
         d.notes.add("The charts of this slide have too much in them to draw it all.")
         return ""
     }
-    let .Some(root) = r.tree_of(part) else {
+    let .Some(chart) = d.chart_of(r, part) else {
         d.notes.add("A chart could not be read.")
         return ""
     }
     let own = r.at(part)
-    let scheme = chart_scheme(r.chain.scheme)
-    if own.theme_override() is .Some(theme) { scheme.take_theme(drawing_charts.Element { tree: theme.tree, id: theme.id }) }
-    let chart = d.charts.get_cloned(part) ?? drawing_charts.Chart.read(drawing_charts.Element { tree: root.tree, id: root.id }, scheme)
     if chart.is_empty() && chart.notes.is_empty() { chart.notes.push("A chart of an unusual type is not drawn.") }
     for fill in mut chart.pictures { fill.shown = d.shown_picture(own, fill) }
     std.mem.swap(mut d.pen.fonts, mut d.fonts)
@@ -65,6 +71,19 @@ pub fn Drawer.picture_of_chart(mut d: Drawer, mut deck: slide_files.Deck, slide:
     if page.ops.is_empty() { fail office_files.Error { message: "The chart can't be drawn." } }
     drawing_pictures.read_svg_glyphs(mut d.fonts, page.ops)
     drawing_text.page_to_png(mut d.fonts, page, d.pictures, drawing_raster.Options { scale: 2.0, max_side: 2400 }) catch { drawing_raster.Error { message } => fail office_files.Error { message } }
+}
+
+/// Where the points of a chart of a slide are, to tell what someone points at. The places are from the corner of the chart.
+pub fn Drawer.marks_of_chart(mut d: Drawer, mut deck: slide_files.Deck, slide: str, chart: str, w: f64, h: f64) -> drawing_charts.ChartMarks needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let chain = deck.chain_for_chart(slide, chart)?
+    d.take_fonts(deck)
+    let r = slide_files.Reading.of(deck, chain)
+    let shown = d.chart_of(r, chart) ?? fail office_files.Error { message: "The chart can't be read." }
+    std.mem.swap(mut d.pen.fonts, mut d.fonts)
+    d.pen.begin(MAX_COPIES)
+    let marks = d.pen.marks(shown, w, h)
+    std.mem.swap(mut d.pen.fonts, mut d.fonts)
+    marks
 }
 
 /// Draws the shapes that lie on a chart. Gives whether there are any.

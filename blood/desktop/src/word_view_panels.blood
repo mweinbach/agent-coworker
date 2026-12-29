@@ -375,18 +375,25 @@ fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
             } } }
         }
         v.stack("caret",ui.Box { h: .Fill }) { mut v => word_caret(s,d,mut v,p) }
+        if d.tip is .Some(tip) { if !s.popup.is_open() { tip.show(mut v,p,pane) } }
         scroll_thumb(pane,d.view.top,d.whole_height,mut v,p)
     }
     v.describe(if d.is_editable { 0u8 } else { ui.READ_ONLY },if d.is_editable { "Document" } else { "Document preview" })
     let is_editable = d.is_editable
     let caret = d.caret_box()
+    let has_tip = d.tip.is_some()
+    let charts = d.chart_boxes()
     v.on_input() { move e => match e.kind {
         .Down { button, clicks } => match button {
             .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.view.height { .Send(.Word(.ScrollTo(thumb_target(pane,d.whole_height,e.y)))) } else { .Send(.Word(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) }
             .Right => .Send(.Word(.Point { x: e.x, y: e.y, at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0) }))
             _ => .Pass
         }
-        .Move => if d.press.is_some() { .Send(.Word(.Drag { x: e.x, y: e.y })) } else { .Pass }
+        .Move => if d.press.is_some() { .Send(.Word(.Drag { x: e.x, y: e.y })) } else {
+            let (x,y) = (e.x,e.y)
+            if has_tip || charts.any({ r => is_within(r,x,y) }) { .Send(.Word(.Hover { x, y })) } else { .Pass }
+        }
+        .Leave => if has_tip { .Send(.Word(.Hover { x: -1.0, y: -1.0 })) } else { .Pass }
         .Up { .. } | .Cancel => if d.press.is_some() { .Send(.Word(.Release)) } else { .Pass }
         .Wheel { dx, dy, .. } => .Send(.Word(.Scroll { dx, dy }))
         .Text { text } => if is_editable { .Send(.Word(.Type(text.clone()))) } else { .Pass }
@@ -419,7 +426,7 @@ priv fn takes_key(key: ui.KeyIn, m: ui.Mods, is_editable: bool) -> bool {
     }
 }
 
-priv fn on_screen(d: WordDoc, spot: PageSpot, r: drawing.Rect) -> ui.Rect {
+fn on_screen(d: WordDoc, spot: PageSpot, r: drawing.Rect) -> ui.Rect {
     ui.Rect.new((spot.x+r.x*d.scale).to_f32(),(spot.y+r.y*d.scale).to_f32(),(r.w*d.scale).to_f32(),(r.h*d.scale).to_f32())
 }
 

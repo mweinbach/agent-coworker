@@ -1,0 +1,28 @@
+namespace sheet_layout
+
+/// What the drawing says at a place, after it was drawn.
+priv fn said_at(mut c: SheetCanvas, book: sheet_model.Workbook, files: PartFiles, x: f64, y: f64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let _ = seen_steps(mut c.painter, book, files)?
+    let fonts = bundled()
+    let .Some(r) = c.read_chart_at(book, mut fonts, 0, x, y) else { return "" }
+    let out = r.title.clone()
+    for row in r.rows { out.push(" | ${row.name}=${row.value}") }
+    out
+}
+
+test "a chart says the values of its cells where someone points, also after an edit of them and of its part" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = PartFiles {}
+        let book = chart_book(chart_xml(series_xml(0, "Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), "", ""), mut files)?
+        for i in 1..4u32 { book.sheets[0].rows.set_value(i, 1, .Number(100.0)) }
+        let c = SheetCanvas.new(0)
+        assert said_at(mut c, book, files, 210.0, 150.0)? == "r3c1 | r1c2=100"
+        assert said_at(mut c, book, files, 390.0, 2.0)? == ""
+        book.sheets[0].rows.set_value(2, 1, .Number(80.0))
+        assert said_at(mut c, book, files, 210.0, 150.0)? == "r3c1 | r1c2=80"
+        files.put_text("xl/charts/chart1.xml", chart_xml(series_xml(0, "Data!$$C$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), "", ""))
+        assert said_at(mut c, book, files, 210.0, 150.0)? == "r3c1 | r1c3=80"
+        let fonts = bundled()
+        assert c.read_chart_at(book, mut fonts, 7, 210.0, 150.0).is_none()
+    }
+}

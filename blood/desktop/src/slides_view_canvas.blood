@@ -208,6 +208,42 @@ fn shape_at(shapes: Vec<slide_layout.ShapeBox>, at: (f64,f64), zoom: f64) -> Opt
     .None
 }
 
+/// The chart in front at a place on the slide. A turned or mirrored one says nothing.
+fn Slides.chart_under(d: Slides, at: (f64,f64), zoom: f64) -> Option<slide_layout.ShapeBox> {
+    if d.typing.is_some() || d.gesture.is_some() || d.grip_under(at,zoom).is_some() { return .None }
+    let shapes = d.shapes()
+    let .Some(shape) = shape_at(shapes,at,zoom) else { return .None }
+    let place = shape.placed
+    if shape.chart.is_none() || place.rotation != 0.0 || place.flip.across || place.flip.down { return .None }
+    .Some(shape.to_owned())
+}
+
+fn Slides.is_over_chart(d: Slides, e: ui.InputEvent) -> bool {
+    let (ox,oy,z) = d.fit(e.rect.w.to_f64(),e.rect.h.to_f64())
+    d.chart_under(((e.x.to_f64()-ox)/z,(e.y.to_f64()-oy)/z),z).is_some()
+}
+
+/// Tells what the chart under the pointer says there. Its points come from the desk when the pointer gets to it first.
+fn Slides.point_at_chart(mut d: Slides) {
+    d.tip = .None
+    let .Some((x,y)) = d.hover else { return }
+    let (ox,oy,z) = d.fit(d.stage.0.to_f64(),d.stage.1.to_f64())
+    let at = ((x.to_f64()-ox)/z,(y.to_f64()-oy)/z)
+    let .Some(shape) = d.chart_under(at,z) else { return }
+    let r = shape.placed.rect
+    let own = SlideChart { slide: d.current.clone(), stamp: if d.view is .Some(view) { view.stamp } else { 0 }, part: shape.chart ?? "", w: r.w, h: r.h }
+    let is_known = if d.chart is .Some(known) { known == own } else { false }
+    if !is_known {
+        d.chart = .Some(own.clone())
+        d.chart_marks = .None
+        d.post(.Chart(own))
+        return
+    }
+    let .Some(marks) = d.chart_marks else { return }
+    let .Some(reading) = marks.find(at.0-r.x,at.1-r.y) else { return }
+    d.tip = .Some(ChartTip { reading, left: ox+r.x*z, top: oy+r.y*z, unit: z, x, y })
+}
+
 fn Slides.grip_under(d: Slides, at: (f64,f64), zoom: f64) -> Option<Grip> {
     let frames = d.frames()
     if frames.len() != 1 || d.typing.is_some() { return .None }
@@ -260,6 +296,8 @@ priv fn Slides.targets(d: Slides) -> (Vec<f64>,Vec<f64>) {
 fn Slides.stage_event(mut d: Slides, move e: ui.InputEvent) {
     let (ox,oy,zoom) = d.fit(e.rect.w.to_f64(),e.rect.h.to_f64())
     let at = ((e.x.to_f64()-ox)/zoom,(e.y.to_f64()-oy)/zoom)
+    d.hover = if e.kind is .Move | .Wheel { .. } | .Up { .. } { .Some((e.x,e.y)) } else { .None }
+    d.tip = .None
     match e.kind {
         .Down { button, clicks } => {
             if button is .Middle { d.gesture = .Some(SlideGesture { grip: .Pan, from: (e.x.to_f64(),e.y.to_f64()), at }); return }
@@ -278,7 +316,7 @@ fn Slides.stage_event(mut d: Slides, move e: ui.InputEvent) {
                 return
             }
             if d.gesture is .Some(g) && g.grip is .Words { d.drag_text(at); return }
-            let .Some(g) = std.mem.take(mut d.gesture) else { d.pointer = d.pointer_at(at,zoom); return }
+            let .Some(g) = std.mem.take(mut d.gesture) else { d.pointer = d.pointer_at(at,zoom); d.point_at_chart(); return }
             g.drag(at,zoom)
             d.gesture = .Some(g)
         }
@@ -290,8 +328,9 @@ fn Slides.stage_event(mut d: Slides, move e: ui.InputEvent) {
         }
         .Cancel => d.gesture = .None
         .Wheel { dx, dy, .. } => {
-            if e.mods.cmd || e.mods.ctrl { d.zoom_at(e.x.to_f64(),e.y.to_f64(),e.rect,std.f64.exp(-dy.to_f64()*0.004)); return }
+            if e.mods.cmd || e.mods.ctrl { d.zoom_at(e.x.to_f64(),e.y.to_f64(),e.rect,std.f64.exp(-dy.to_f64()*0.004)); d.point_at_chart(); return }
             if d.zoom > 1.0 { d.pan = (d.pan.0-dx.to_f64(),d.pan.1-dy.to_f64()); d.keep_in_sight() }
+            d.point_at_chart()
         }
         .Leave => d.pointer = .Default
         .Key { key, .. } => if d.typing.is_some() { d.typing_key(key,e.mods) } else { d.canvas_key(key,e.mods) }

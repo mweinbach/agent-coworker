@@ -84,6 +84,12 @@ pub fn Session.page(mut s: Session, mut fonts: drawing_text.TextFonts, index: u6
     s.doc.pages.page(mut fonts, s.doc.editor.docx, s.doc.reading.content, index)
 }
 
+/// What the chart at a place on a page says about its point there, and where that chart is. See [[doc_layout.Pages.read_chart_at]].
+pub fn Session.read_chart_at(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64, x: f64, y: f64) -> Option<(drawing_charts.Reading, drawing.Rect)> needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    s.doc.pages.read_chart_at(mut fonts, s.doc.editor.docx, s.doc.reading.content, page, x, y)
+}
+
 /// The pictures that the last page from [[Session.page]] names.
 pub fn Session.pictures(s: Session) -> view drawing.Pictures { s.doc.pages.pictures() }
 

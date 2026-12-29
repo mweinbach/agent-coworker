@@ -60,6 +60,8 @@ pub struct PlacedPage {
     pub page: drawing.Page
     pub lines: Vec<TextLine>
     pub boxes: Vec<PlacedBox>
+    /// The charts on it. [[Pages.read_chart_at]] tells what they say at a place.
+    pub charts: Vec<PlacedChart>
 }
 
 @derive(Copy, Eq)
@@ -95,6 +97,8 @@ struct Painter {
     /// See [[Shelf.drawings]], and those that nobody read yet.
     drawings: view std.BTreeMap<str, DrawnGraphic>
     missing: Vec<DrawingAt> = []
+    /// The charts that were drawn.
+    charts: Vec<DrawingAt> = []
     frame: Frame
     /// That of the page, while a cell is drawn.
     page_frame: Option<Frame> = .None

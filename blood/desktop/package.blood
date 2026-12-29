@@ -32,6 +32,7 @@ Package {
         Dep { name: "system_fonts", caps: [.Fs] }
         Dep { name: "workbooks" }
         Dep { name: "drawing" }
+        Dep { name: "drawing_charts" }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_math" }
         Dep { name: "drawing_pictures" }

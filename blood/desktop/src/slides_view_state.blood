@@ -55,6 +55,12 @@ struct Slides {
     typing_from: Option<(f64,f64)> = .None,
     gesture: Option<SlideGesture> = .None,
     pointer: ui.PointerCursor = .Default,
+    /// Where the pointer is on the stage while it's there, and what the chart under it says.
+    hover: Option<(f32,f32)> = .None,
+    tip: Option<ChartTip> = .None,
+    /// The last chart under the pointer, whose points come from the desk.
+    chart: Option<SlideChart> = .None,
+    chart_marks: Option<drawing_charts.ChartMarks> = .None,
 
     notes: SlideNotes = SlideNotes {},
     error: str = "",
@@ -252,6 +258,7 @@ priv fn Slides.catch_up(mut d: Slides) {
 }
 
 priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
+    if !(a is .Stage(_)) { d.hover = .None; d.tip = .None }
     // A command from a menu needs the words that were typed before it.
     if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
         | .Paint { .. } | .TurnRight | .NewSlide | .NewSlideAs(_) | .SetLayout(_) | .SetSize(_) | .CopySlides(_) | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
@@ -625,6 +632,7 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
             d.take_thumb(slide,stamp,number,move picture)
             return
         }
+        .Chart { of, marks } => { if d.chart == .Some(of) { d.chart_marks = move marks; d.point_at_chart() }; return }
         .Kept { bytes, mark } => { d.copy = .Some((move bytes,mark)); return }
         .Found { slide, shape } => { d.found = .Some((slide,shape)); return }
         other => { if d.waiting > 0 { d.waiting -= 1 }; d.settle(move other) }
@@ -713,6 +721,7 @@ priv fn Slides.take_view(mut d: Slides, move view: DrawnView) {
     // Without a new picture, the one before stays.
     d.view = .Some(move view)
     d.drop_lost_shapes()
+    d.point_at_chart()
 }
 
 /// Shapes that are gone aren't selected anymore.

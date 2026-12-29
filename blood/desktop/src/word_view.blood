@@ -12,6 +12,8 @@ enum WordAction {
     Press { x: f32, y: f32, clicks: u32, mods: ui.Mods }
     Drag { x: f32, y: f32 }
     Release
+    /// The pointer is over a chart, or left it.
+    Hover { x: f32, y: f32 }
     /// The right button: the caret goes there, unless there is a selection, and the menu opens at `at` in the window.
     Point { x: f32, y: f32, at: ui.Rect }
     Scroll { dx: f32, dy: f32 }
@@ -138,6 +140,11 @@ struct WordDoc {
     in_table: bool = false
     caret: Option<doc_session.PageRect> = .None
     marks: Vec<PageMark> = []
+    /// Where the charts of the pages in view are, by page.
+    charts: Vec<(u64,drawing.Rect)> = []
+    /// What the chart under the pointer says there, and where the pointer is.
+    tip: Option<ChartTip> = .None
+    hover: Option<(f32,f32)> = .None
     spots: Vec<PageSpot> = []
     scale: f64 = 1.0
     /// The size of all pages on screen.
@@ -206,7 +213,7 @@ fn WordDoc.is_dirty(d: WordDoc) -> bool { d.session.is_edited() }
 fn State.word_action(mut s: State, move a: WordAction) { if s.word.todo.len() < 4096 { s.word.todo.push(move a) } }
 
 /// Whether an open menu or card stays open, since this doesn't come from choosing something else.
-fn WordAction.keeps_popup(a: WordAction) -> bool { a is .Focus(_) | .TableSize { .. } | .Field { .. } | .Release | .Blink(_) | .Refocus }
+fn WordAction.keeps_popup(a: WordAction) -> bool { a is .Focus(_) | .TableSize { .. } | .Field { .. } | .Release | .Hover { .. } | .Blink(_) | .Refocus }
 
 /// Whether the keyboard stays where it is.
 priv fn WordAction.keeps_focus(a: WordAction) -> bool {
@@ -236,7 +243,7 @@ fn word_update(mut s: State, move a: WordAction, mut cmds: ui.Cmds<Msg>) {
         _ => {}
     }
     let moves_focus = !a.keeps_focus()
-    if !(a is .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .TableSize { .. } | .Field { .. }) {
+    if !(a is .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .TableSize { .. } | .Field { .. } | .Hover { .. }) {
         s.word.blink += 1
         s.word.is_caret_off = false
         cmds.after(BLINK,.Word(.Blink(s.word.blink)))
@@ -264,9 +271,13 @@ fn State.word_target(s: State) -> ui.Id {
 /// Does what was asked for, and reads what the view shows. True if anything changed. `now` is the time as Word writes it.
 fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFiles } {
     let todo = std.mem.take(mut s.word.todo)
-    let did = !todo.is_empty()
+    let did = todo.any { a => !(a is .Hover { .. }) }
+    let is_pointed = false
     for a in move todo {
+        // Whatever else happens, the pointer is not what matters anymore.
+        if !s.word.doc.is_empty() && !(a is .Hover { .. } | .Scroll { .. } | .Focus(_)) { s.word.doc[0].hover = .None }
         match move a {
+            .Hover { x, y } => if !s.word.doc.is_empty() && s.word.doc[0].hover_at(x,y) { is_pointed = true }
             .File(step) => s.word_file(move step)
             .Focus(on) => { s.word.is_focused = on; if !on && !s.word.doc.is_empty() { s.word.doc[0].composing = "" } }
             .Point { x, y, at } => {
@@ -309,7 +320,7 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
     let (pane,device) = (s.word.pane,s.word.device)
     let is_moved = s.word.doc[0].place(pane,device)
     if did || is_moved || s.word.doc[0].read_at.is_none() { s.word.doc[0].settle(); s.word_status(); return true }
-    false
+    is_pointed
 }
 
 /// Does a few milliseconds of what is left: strips in view first, then the layout of the pages further down. False when all is done.
@@ -368,6 +379,33 @@ priv fn WordDoc.point_at(mut d: WordDoc, x: f32, y: f32) needs { drawing_fonts.F
     let at = d.point(x,y)
     if !d.session.selects(mut d.fonts,at) { d.session.press(mut d.fonts,at) }
 }
+
+/// Takes in where the pointer is over the pages. Gives whether something else shows then.
+priv fn WordDoc.hover_at(mut d: WordDoc, x: f32, y: f32) -> bool needs { drawing_fonts.FontFiles } {
+    let had = d.tip.is_some()
+    d.hover = .Some((x,y))
+    d.point_at_chart()
+    had || d.tip.is_some()
+}
+
+/// Asks the chart under the pointer what it says there.
+priv fn WordDoc.point_at_chart(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+    d.tip = .None
+    let .Some((x,y)) = d.hover else { return }
+    if d.charts.is_empty() || d.press.is_some() || !d.over_chart(x,y) { return }
+    let at = d.point(x,y)
+    let .Some((reading,area)) = d.session.read_chart_at(mut d.fonts,at.page,at.x,at.y) else { return }
+    for spot in d.spots { if spot.index == at.page { d.tip = .Some(ChartTip { reading, left: spot.x+area.x*d.scale, top: spot.y+area.y*d.scale, unit: d.scale, x, y }); return } }
+}
+
+/// Where charts are in the pane.
+fn WordDoc.chart_boxes(d: WordDoc) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for (page,area) in d.charts { for spot in d.spots { if spot.index == page { out.push(on_screen(d,spot,area)) } } }
+    out
+}
+
+fn WordDoc.over_chart(d: WordDoc, x: f32, y: f32) -> bool { d.chart_boxes().any { r => is_within(r,x,y) } }
 
 /// Whether a link is one to open in a browser or a mail program.
 priv fn opens_outside(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") }
@@ -482,7 +520,7 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
             d.problem = ""
             d.is_refused = false
         }
-        .Focus(_) | .File(_) | .Point { .. } | .Blink(_) | .Refocus => {}
+        .Focus(_) | .File(_) | .Point { .. } | .Blink(_) | .Refocus | .Hover { .. } => {}
     }
     .None
 }
@@ -776,7 +814,8 @@ fn WordDoc.settle(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
     d.view.settle(d.session.pages(mut d.fonts))
     // The first look at a page lays it out, which can move the ones below it.
     let spots = d.view.shown(d.session.pages(mut d.fonts))
-    for spot in spots { let _ = d.session.page(mut d.fonts,spot.index).is_some() }
+    d.charts.clear()
+    for spot in spots { if d.session.page(mut d.fonts,spot.index) is .Some(page) { for chart in page.charts { d.charts.push((spot.index,chart.area)) } } }
     let pages: view doc_layout.Pages = d.session.pages(mut d.fonts)
     d.view.settle(pages)
     d.spots = d.view.shown(pages)
@@ -787,6 +826,7 @@ fn WordDoc.settle(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
     d.is_complete = pages.is_complete()
     d.page_notes = pages.notes()
     d.read_marks()
+    d.point_at_chart()
 }
 
 priv fn WordDoc.join_changes(mut d: WordDoc) {

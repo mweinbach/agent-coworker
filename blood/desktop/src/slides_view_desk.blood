@@ -57,6 +57,8 @@ enum SlideAsk {
     Spread { op: std.json.Value, file: str, at: DeckPlace },
     Draw { want: DrawWant },
     Thumb { slide: str, number: u64, width: u64 },
+    /// Where the points of a chart are, for the pointer.
+    Chart(SlideChart),
     Save { name: str },
     /// The file with what is being typed, for a copy in case of a crash. `mark` comes back with it.
     Keep { name: str, typed: Option<(str,SlideTyped)>, notes: Option<(str,str)>, mark: u64 },
@@ -106,6 +108,10 @@ struct DrawnView {
     error: str = "",
 }
 
+/// A chart of a slide, as it was drawn at a time.
+@derive(Eq)
+struct SlideChart { slide: str, stamp: u64, part: str, w: f64, h: f64 }
+
 enum SlideAnswer {
     Opened { facts: DeckFacts, notes: Vec<str>, is_old: bool, has_macros: bool, guard: slide_files.Guard },
     /// The file can't be opened. `needs` is whether a password helps, and `wrong` whether the last one did not fit.
@@ -118,6 +124,8 @@ enum SlideAnswer {
     Loaded { path: str, goal: SlideGoal, bytes: Vec<u8>, link: str, error: str },
     Drawn(DrawnView),
     Thumb { slide: str, stamp: u64, number: u64, hidden: bool, picture: Option<drawing.Picture> },
+    /// None for a chart that can't be read, or that isn't there anymore.
+    Chart { of: SlideChart, marks: Option<drawing_charts.ChartMarks> },
     Saved { bytes: Vec<u8>, mark: u64, name: str },
     Renewed { facts: DeckFacts, guard: slide_files.Guard },
     Kept { bytes: Option<Vec<u8>>, mark: u64 },
@@ -544,6 +552,14 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             let drawn = try o.ed.drawer.draw(mut o.ed.deck,part,number,slide_layout.DrawOptions {})
             let picture = match drawn { .Ok(s) => d.paint(mut o.ed.drawer,s.page,width), .Err(_) => Option<drawing.Picture>.None }
             .Thumb { hidden: o.is_hidden(slide,part), slide, stamp, number, picture }
+        }
+        .Chart(of) => {
+            let marks: Option<drawing_charts.ChartMarks> = .None
+            if o.part_of(of.slide) is .Some((part,_)) && (o.now.stamps.get_cloned(of.slide) ?? 0) == of.stamp {
+                let made = try o.ed.drawer.marks_of_chart(mut o.ed.deck,part,of.part,of.w,of.h)
+                if made is .Ok(own) { marks = .Some(own) }
+            }
+            .Chart { of, marks }
         }
         .Save { name } => {
             o.untype()

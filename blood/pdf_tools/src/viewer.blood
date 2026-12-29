@@ -408,10 +408,28 @@ pub fn PageLayer.word_at(p: PageLayer, i: u64) -> (u64, u64) {
     if i >= p.chars.len() { return (i, i) }
     let kind = p.kind_at(i)
     let (from, to) = (i, i + 1)
-    while from > 0 && p.kind_at(from - 1) == kind && !p.breaks(from - 1) { from -= 1 }
-    while to < p.chars.len() && p.kind_at(to) == kind && !p.breaks(to - 1) { to += 1 }
+    if kind == 2 && !p.joins(i) {
+        while from > 0 && p.kind_at(from - 1) == kind && !p.joins(from - 1) && !p.breaks(from - 1) { from -= 1 }
+        while to < p.chars.len() && p.kind_at(to) == kind && !p.joins(to) && !p.breaks(to - 1) { to += 1 }
+        return (from, to)
+    }
+    while from > 0 && (p.kind_at(from - 1) == kind || kind > 0 && (p.kind_at(from - 1) == 1 || p.joins(from - 1))) && !p.breaks(from - 1) { from -= 1 }
+    while to < p.chars.len() && (p.kind_at(to) == kind || kind > 0 && (p.kind_at(to) == 1 || p.joins(to))) && !p.breaks(to - 1) { to += 1 }
     (from, to)
 }
+
+/// Whether a sign belongs to the word around it, as in "don't", "example.com" and "1,250.75".
+fn PageLayer.joins(p: PageLayer, i: u64) -> bool {
+    if i == 0 || i + 1 >= p.chars.len() || p.kind_at(i - 1) != 1 || p.kind_at(i + 1) != 1 || p.breaks(i - 1) || p.breaks(i) { return false }
+    let sign = std.text.decode_char(p.text, p.chars[i].at).c
+    if sign is '.' | '\'' | 0x2019 { return true }
+    sign == ',' && p.is_digit(i - 1) && p.is_digit(i + 1)
+}
+
+fn PageLayer.is_digit(p: PageLayer, i: u64) -> bool { let c = std.text.decode_char(p.text, p.chars[i].at).c; c >= '0' && c <= '9' }
+
+/// Whether this character is a space.
+pub fn PageLayer.is_blank(p: PageLayer, i: u64) -> bool { i < p.chars.len() && p.kind_at(i) == 0 }
 
 /// The line with this character.
 pub fn PageLayer.line_at(p: PageLayer, i: u64) -> (u64, u64) {

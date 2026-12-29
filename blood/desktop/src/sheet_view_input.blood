@@ -107,6 +107,8 @@ fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
 /// Does something in the editor from its window, and gives the focus to where typing goes on.
 fn State.sheet_update(mut s: State, move action: SheetAction, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
     let now = action is .FocusNow
+    // Escape closes an open menu, and only the next one is for the cells.
+    if action is .Key { key: .Escape, .. } && s.popup.is_open() { s.popup = Popup {}; return }
     if !(action is .Focused(_) | .FocusNow) && !action.only_follows() { s.popup = Popup {} }
     s.sheet_action(move action)
     if !s.sheet.focus_on.is_empty() {
@@ -142,12 +144,12 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
         .Wheel { dx, dy, mods } => s.sheet.wheel(dx,dy,mods)
         .Key { key, mods } => s.sheet_key(key,mods)
         .Type(text) => {
-            if s.sheet.drawing.is_some() || s.sheet.read_only { return }
+            if !s.sheet.has_cells() || s.sheet.read_only { return }
             s.sheet.field.commit(text,0)
             s.sheet.typed()
         }
         .Field(change) => {
-            if s.sheet.drawing.is_some() { return }
+            if !s.sheet.has_cells() { return }
             let before = s.sheet.field.value.clone()
             let _ = s.sheet.field.apply_change(change)
             if s.sheet.read_only && s.sheet.field.value != before { s.sheet.read_field(); return }
@@ -211,11 +213,34 @@ fn SheetView.typed(mut v: SheetView) {
 
 fn SheetView.choose(mut v: SheetView, start: CellSpot, end: CellSpot) {
     v.picked = Picked { start, end, at: if v.page().merge_at(start.row,start.col) is .Some(m) { CellSpot { row: m.top, col: m.left } } else { start } }
+    v.cleared = false
     v.row_start = .None
     v.drawing = .None
     v.look_open = false
     v.facts = 0
     v.read_field()
+}
+
+/// Takes the selection away, of cells and of a drawing.
+fn SheetView.clear_selection(mut v: SheetView) {
+    v.cleared = true
+    v.row_start = .None
+    v.drawing = .None
+    v.look_open = false
+    v.drag = .None
+    v.facts = 0
+    v.read_field()
+}
+
+/// A key while nothing is selected. False leaves it to the usual keys. Those that move bring the selection back where it was, and
+/// those that would change cells do nothing, as nobody sees which ones.
+priv fn SheetView.cleared_key(mut v: SheetView, key: ui.KeyIn) -> bool {
+    match key {
+        .Escape | .F { n: 3 } => false
+        .Char { ch } => !(ch is 'a' | 'A' | 's' | 'S' | 'f' | 'F' | 'g' | 'G' | 'z' | 'Z' | 'y' | 'Y' | 'v' | 'V')
+        .Up | .Down | .Left | .Right | .Enter | .Tab | .PageUp | .PageDown | .Home | .End => { let at = v.picked.at; v.go(at,false); true }
+        _ => true
+    }
 }
 
 fn SheetView.go(mut v: SheetView, to: CellSpot, extend: bool) {
@@ -330,6 +355,7 @@ priv fn State.sheet_key_menu(mut s: State) {
 
 fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_fonts.FontFiles } {
     if s.sheet.entry is .None && s.sheet.take_macro_key(key,mods) { return }
+    if s.sheet.cleared && s.sheet.drawing.is_none() && s.sheet.cleared_key(key) { return }
     if key is .F { n: 10 } { s.sheet_key_menu(); return }
     if key is .Down && mods.opt {
         let spot = s.sheet.picked.at
@@ -337,7 +363,10 @@ fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_f
         let _ = s.press_filter(at.x+at.w-3.0,at.y+at.h-3.0,spot)
         return
     }
-    if s.sheet.drawing.is_some() && s.drawing_key(key,mods) { return }
+    if s.sheet.drawing.is_some() {
+        if s.drawing_key(key,mods) { return }
+        if s.sheet.cleared && s.sheet.cleared_key(key) { return }
+    }
     let shift = mods.shift
     if mods.cmd || mods.ctrl { s.sheet_command(key,shift); return }
     let way: Option<Way> = match key { .Up => .Some(.Up), .Down => .Some(.Down), .Left => .Some(.Left), .Right => .Some(.Right), _ => .None }
@@ -354,7 +383,8 @@ fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_f
         .Escape => {
             if !(s.sheet.entry is .None) { s.sheet.notice = ""; s.sheet.read_field(); return }
             if s.sheet.copied.is_some() { s.sheet.copied = .None; return }
-            if s.sheet.find.open { s.sheet.find.open = false }
+            if s.sheet.find.open { s.sheet.find.open = false; return }
+            s.sheet.clear_selection()
         }
         .Enter | .Tab => if s.sheet_commit() { s.sheet.advance(key,shift) }
         .F { n } => {
@@ -640,7 +670,7 @@ priv fn near_point(x: f32, y: f32, px: f32, py: f32, by: f32) -> bool { std.f32.
 /// Where the small square for filling is, when it is in sight.
 fn SheetView.handle_at(v: SheetView) -> Option<(f32,f32)> {
     let a = v.area()
-    if v.read_only || !(v.entry is .None) || v.drawing.is_some() || a.is_all_rows() || a.is_all_cols() { return .None }
+    if v.read_only || !(v.entry is .None) || !v.has_cells() || a.is_all_rows() || a.is_all_cols() { return .None }
     let m = v.metrics()
     let (fw,fh) = v.frozen()
     let u = v.unit()
@@ -700,7 +730,7 @@ fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods
     let last_col = sheet_model.MAX_COLS-1
     if right {
         let a = s.sheet.area()
-        let inside = if heading_x { a.is_all_rows() && spot.col >= a.left && spot.col <= a.right } else if heading_y { a.is_all_cols() && spot.row >= a.top && spot.row <= a.bottom } else { a.contains(spot.row,spot.col) }
+        let inside = if s.sheet.cleared { false } else if heading_x { a.is_all_rows() && spot.col >= a.left && spot.col <= a.right } else if heading_y { a.is_all_cols() && spot.row >= a.top && spot.row <= a.bottom } else { a.contains(spot.row,spot.col) }
         if !inside {
             if heading_x { s.sheet.choose(CellSpot { row: 0, col: spot.col },CellSpot { row: last_row, col: spot.col }) }
             else if heading_y { s.sheet.choose(CellSpot { row: spot.row, col: 0 },CellSpot { row: spot.row, col: last_col }) }
@@ -710,7 +740,7 @@ fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods
         if !s.sheet.asks_before_menu(menu) { s.popup = move menu }
         return
     }
-    let extend = mods.shift
+    let extend = mods.shift && !s.sheet.cleared
     let from = s.sheet.picked.start
     if heading_y {
         s.sheet.drag = .Rows
@@ -840,10 +870,10 @@ fn State.sheet_up(mut s: State) needs { drawing_fonts.FontFiles } {
 priv fn SheetView.edge_place(v: SheetView, at: u32, column: bool) -> str {
     let a = v.area()
     if column {
-        let (first,last) = if a.is_all_rows() && at >= a.left && at <= a.right { (a.left,a.right) } else { (at,at) }
+        let (first,last) = if !v.cleared && a.is_all_rows() && at >= a.left && at <= a.right { (a.left,a.right) } else { (at,at) }
         return v.place(sheet_model.Area.new(0,first,sheet_model.MAX_ROWS-1,last))
     }
-    let (first,last) = if a.is_all_cols() && at >= a.top && at <= a.bottom { (a.top,a.bottom) } else { (at,at) }
+    let (first,last) = if !v.cleared && a.is_all_cols() && at >= a.top && at <= a.bottom { (a.top,a.bottom) } else { (at,at) }
     v.place(sheet_model.Area.new(first,0,last,sheet_model.MAX_COLS-1))
 }
 

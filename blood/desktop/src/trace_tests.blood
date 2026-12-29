@@ -207,3 +207,51 @@ test "the step of an Office file names it, and says in words what changed" {
     let slides = step_from("{\"type\":\"toolCall\",\"toolName\":\"slides_edit\",\"state\":\"completed\",\"args\":$deck}")
     assert detail_in(slides,deck,"{}").facts[0].1 == "Replace text: “Old” is now “New”\nSet text, slide 2: Hello"
 }
+
+priv fn script_step(tool: str, code: str, result: str) -> (Step,Detail) {
+    let args = loose.object([("code",loose.text(code))])
+    let output = loose.text(result)
+    let item = loose.object([("type",loose.text("toolCall")),("toolName",loose.text(tool)),("state",loose.text("completed")),("args",args.clone()),("result",output.clone())])
+    let step = step_in(item)
+    let d = detail_in(step,args.encode(),output.encode())
+    (move step,move d)
+}
+
+test "a script says what it was for, and shows its code and what it gave back" {
+    let ran = "Script completed\nWall time 0.1 seconds\nOutput:\n\nthree files"
+    let (plain,d) = script_step("codeExecution","// @exec: {\"yield_time_ms\": 1000}\nconst a = [1, 2];\ntext(a.length);",ran)
+    assert plain.verb() == "Ran script" && plain.object == "const a = [1, 2];"
+    assert d.code_label == "JavaScript" && d.code_text.contains("a.length") && d.output == "three files" && d.command == ""
+    let (noted,_) = script_step("codeExecution","\n// Count the notes\ntext(1)",ran)
+    assert noted.object == "Count the notes"
+    let (tools,_) = script_step("codeExecution","const m = ALL_TOOLS.filter(t => /pdf|spread ?sheet|xlsx/i.test(t.name) || t.name.includes('skill'));\ntext(m)",ran)
+    assert tools.verb() == "Looked for tools" && tools.object == "skill, pdf, xlsx"
+    let (kept,_) = script_step("codeExecution","const run = eval(load('cmd'));\nconst r = await run('ls');",ran)
+    assert kept.object == "const r = await run('ls');"
+    let (all,_) = script_step("codeExecution","text(ALL_TOOLS.map(t => t.name).join('\\n'))",ran)
+    assert all.verb() == "Looked for tools" && all.object == ""
+    let (many,_) = script_step("exec_command + update_plan","await tools.update_plan({plan: []});\nawait tools.exec_command({\"cmd\": \"rg -n \\\"a b\\\" src\"});",ran)
+    assert many.verb() == "Ran script" && many.object == "rg -n \"a b\" src"
+    let (web,shown) = script_step("webSearch","const r = await tools.webSearch({ q: 'latest Rust' });\nreturn r;","cited")
+    assert web.verb() == "Searched the web" && web.object == "latest Rust" && shown.code_text != "" && shown.output == "cited"
+    let (bad,why) = script_step("codeExecution","nope()","Script failed\nWall time 0.1 seconds\nOutput:\n\nReferenceError: nope is not defined")
+    assert bad.state == .Failed && bad.verb() == "Ran script" && why.output.starts_with("ReferenceError")
+    let wait = step_from(r#"{"type":"toolCall","toolName":"codeExecution","state":"completed","args":{"cell_id":"7"},"result":"late"}"#)
+    assert wait.verb() == "Waited for script" && wait.object == ""
+    let t = Tally {}
+    for step in [plain.clone(),noted.clone(),tools.clone(),bad.clone(),wait.clone()] { t.add(step) }
+    assert t.sentence() == "Ran 3 scripts, looked for tools, waited for a script, 1 failed"
+}
+
+test "a tool that has code of its own is no script, and names of tools read as words" {
+    let own = step_from(r#"{"type":"toolCall","toolName":"mcp__linear__list_issues","state":"completed","args":{"code":"ENG"}}"#)
+    assert own.verb() == "Linear list issues" && own.kind == .Other
+    let skill = step_from(r#"{"type":"toolCall","toolName":"skill","state":"completed","args":{"skillName":"pdf"}}"#)
+    assert skill.verb() == "Skill" && skill.object == "pdf"
+    let found = step_from(r#"{"type":"toolCall","toolName":"toolSearch","state":"completed","args":{"query":"calendar"}}"#)
+    assert found.verb() == "Looked for tools" && found.object == "calendar"
+    for code in ["","/","//","/*","a:'","cmd:","cmd: \"é\\","ALL_TOOLS / (","ALL_TOOLS(/é\\","`"] {
+        let (step,_) = script_step("codeExecution",code,"Script Output:")
+        assert step.verb() != ""
+    }
+}

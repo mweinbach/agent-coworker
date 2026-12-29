@@ -1,0 +1,174 @@
+/// Steps that ran a script: our `codeMode`, and the scripts of Codex, whose steps are named after the tools in them, or
+/// `codeExecution` if there are none. The code is all we have to say what such a step was for.
+namespace desktop
+
+priv fn is_code_tool(tool: str) -> bool { std.text.ascii_lower_str(tool) is "codemode" | "code_mode" | "codeexecution" | "code_execution" }
+
+/// The code that a call ran, or nothing for a call of another kind. Codex sends a script as only `code`.
+fn script_code(tool: str, input: std.json.Value) -> str {
+    let code = pick(input,["code","source"])
+    if is_code_tool(tool) || tool.contains(" + ") { return code }
+    let .Object { keys, .. } = input else { return "" }
+    if keys.len() == 1 && keys[0] == "code" && code.contains("tools") { code } else { "" }
+}
+
+/// The kind of a step that ran `code`, when its name doesn't give one.
+fn script_kind(tool: str, code: str) -> StepKind {
+    if code == "" { return if is_code_tool(tool) { .WaitScript } else { step_kind(tool) } }
+    if is_code_tool(tool) { return if code.contains("ALL_TOOLS") { .FindTools } else { .Script } }
+    if tool.contains(" + ") { return .Script }
+    let kind = step_kind(tool)
+    if kind == .Other { .Script } else { kind }
+}
+
+/// What a script works on, for the line of its step.
+fn script_object(kind: StepKind, code: str) -> str {
+    match kind {
+        .Command => written_value(code,["cmd","command"])
+        .Search => written_value(code,["pattern","query"])
+        .WebSearch => written_value(code,["q","query"])
+        .Fetch => written_value(code,["url"])
+        .Read | .Edit | .Create => base_name(written_value(code,["file_path","path","filePath"]))
+        .FindTools => sought(code)
+        .Script => {
+            let note = opening_note(code)
+            if note != "" { return note }
+            let value = first_line(written_value(code,["cmd","command","q","query","pattern","url","file_path","path"])).clone()
+            if value != "" { value } else { first_code_line(code) }
+        }
+        _ => ""
+    }
+}
+
+/// The comment that a script begins with. `// @exec: {…}` is for Codex.
+priv fn opening_note(code: str) -> str {
+    for raw in code.lines() {
+        let text = raw.trim()
+        if text == "" || text.starts_with("// @") { continue }
+        if !(text.starts_with("//") || text.starts_with("/*")) { return "" }
+        let rest: str = text[2..].clone()
+        let words = rest.replace("*/","")
+        let note = words.trim().clone()
+        if note != "" && note != "*" { return note }
+    }
+    ""
+}
+
+priv fn first_code_line(code: str) -> str {
+    let comment = false
+    for raw in code.lines() {
+        let text = raw.trim()
+        if comment { comment = !text.contains("*/"); continue }
+        if text.starts_with("/*") { comment = !text.contains("*/"); continue }
+        if text.len() < 3 || text.starts_with("//") || text.contains("eval(") || text is "try {" | "(async () => {" { continue }
+        return text.clone()
+    }
+    ""
+}
+
+priv fn in_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' }
+
+/// The text behind `key:` in code, for the first of these keys that has one in quotes.
+priv fn written_value(code: str, keys: [str]) -> str {
+    for key in keys {
+        let from: u64 = 0
+        while (try code.find_from(key,from)) is .Ok(at) {
+            from = at+key.len()
+            if at > 0 && in_name(code.byte(at-1)) { continue }
+            let i = from
+            if i < code.len() && (code.byte(i) == '"' || code.byte(i) == '\'') { i += 1 }
+            i = past_space(code,i)
+            if i >= code.len() || code.byte(i) != ':' { continue }
+            let text = quoted_at(code,past_space(code,i+1)).trim().clone()
+            if text != "" { return text }
+        }
+    }
+    ""
+}
+
+priv fn past_space(code: str, from: u64) -> u64 {
+    let i = from
+    while i < code.len() && (code.byte(i) == ' ' || (code.byte(i) >= '\t' && code.byte(i) <= '\r')) { i += 1 }
+    i
+}
+
+/// The string that begins at `from`, without its quotes, or nothing if none does or it has no end.
+priv fn quoted_at(code: str, from: u64) -> str {
+    if from >= code.len() { return "" }
+    let quote = code.byte(from)
+    if quote != '"' && quote != '\'' && quote != '`' { return "" }
+    let out = ""
+    let start = from+1
+    let i = start
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == quote { out.push(code[start..i]); return out }
+        if b != '\\' || i+1 >= code.len() { i += 1; continue }
+        out.push(code[start..i])
+        let next = code.byte(i+1)
+        if next == 'n' { out.push("\n") } else if next == 't' { out.push(" ") }
+        start = if next == 'n' || next == 't' { i+2 } else { i+1 }
+        i += 2
+    }
+    ""
+}
+
+/// The words that a script looks for among the names of the tools: those in `/pdf|sheet/i` or `.includes("pdf")`.
+priv fn sought(code: str) -> str {
+    let found: Vec<str> = []
+    for call in [".includes(",".startsWith(",".endsWith("] {
+        let from: u64 = 0
+        while (try code.find_from(call,from)) is .Ok(at) {
+            from = at+call.len()
+            let word = quoted_at(code,past_space(code,from))
+            if plain_words(word) && !found.contains(word) { found.push(word) }
+        }
+    }
+    let i: u64 = 0
+    while i < code.len() {
+        if code.byte(i) != '/' || i == 0 { i += 1; continue }
+        // A slash behind a value divides, and one behind `(` or `=` begins a pattern.
+        let before = i
+        while before > 0 && code.byte(before-1) == ' ' { before -= 1 }
+        let begins = before > 0 && (code.byte(before-1) == '(' || code.byte(before-1) == '=' || code.byte(before-1) == '!' || code.byte(before-1) == '&' || code.byte(before-1) == '|' || code.byte(before-1) == '>')
+        let end = i+1
+        while end < code.len() && code.byte(end) != '/' && code.byte(end) != '\n' { end += if code.byte(end) == '\\' { 2 } else { 1 } }
+        if !begins || end >= code.len() || code.byte(end) != '/' || end == i+1 { i += 1; continue }
+        let pattern: str = code[i+1..end].clone()
+        for word in pattern.split("|") { if plain_words(word) && !found.contains(word) { found.push(word.clone()) } }
+        i = end+1
+    }
+    std.text.join(found,", ")
+}
+
+priv fn plain_words(text: str) -> bool {
+    if text.trim() == "" { return false }
+    for i in 0..text.len() { if !(in_name(text.byte(i)) || text.byte(i) == ' ' || text.byte(i) == '-' || text.byte(i) > 127) { return false } }
+    true
+}
+
+/// What a script gave back. Codex puts a few lines about the run before it.
+fn script_output(output: std.json.Value) -> str {
+    let text = script_text(output)
+    if !(text.starts_with("Script ") && text.contains("Output:")) { return text }
+    let at = text.find("Output:") ?? 0
+    // Only the lines right at the start are about the run.
+    if text[..at].lines().len() > 3 { return text }
+    text[at+7..].trim().clone()
+}
+
+/// Codex says in the first line how a script ended.
+fn script_failed(output: std.json.Value) -> bool { script_text(output).starts_with("Script failed") }
+
+priv fn script_text(output: std.json.Value) -> str {
+    let inner = get(output,"contentItems")
+    let from = if inner.is_null() { output.clone() } else { inner }
+    if from is .List { items } {
+        let parts: Vec<str> = []
+        for i in 0..items.len() { let text = string(items[i],"text"); if text.trim() != "" { parts.push(text.trim().clone()) } }
+        return std.text.join(parts,"\n")
+    }
+    let text = text_output(from)
+    if text != "" || from.is_null() || !get(from,"images").is_null() { return text }
+    std.json.format_pretty(from.encode()) catch { std.json.Bad { .. } => from.encode() }
+}

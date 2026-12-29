@@ -30,7 +30,7 @@ fn State.viewing(s: State) -> std.json.Value {
     if path == "" { return .Null }
     let dismissed = s.unseen == path
     let place = if dismissed { ViewedPlace {} } else { s.viewed_place() }
-    if !dismissed && s.sheet.is_open() && !s.sheet.raw && s.sheet.cells_text(s.sheet.area()) is .Some(cells) && cells.len() <= MAX_VIEWED_WORDS { place.words = move cells }
+    if !dismissed && s.sheet.is_open() && !s.sheet.raw && !s.sheet.cleared && s.sheet.cells_text(s.sheet.area()) is .Some(cells) && cells.len() <= MAX_VIEWED_WORDS { place.words = move cells }
     let o = std.json.object()
     o.push("path",loose.text(path))
     let where = shorten(place.at,2_000)
@@ -87,7 +87,7 @@ fn State.viewed_place(s: State) -> ViewedPlace {
         return out
     }
     if s.sheet.is_open() {
-        if !s.sheet.raw { out.at = "${s.sheet.page().name}!${s.sheet.area()}" }
+        if !s.sheet.raw { out.at = if s.sheet.cleared { s.sheet.page().name.clone() } else { "${s.sheet.page().name}!${s.sheet.area()}" } }
         return out
     }
     if s.word_open() {

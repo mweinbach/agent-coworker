@@ -12,6 +12,7 @@
 /// - Renders use the bundled fonts and a single deterministic task queue. Time fields use UTC.
 ///   A file is at most 100 MiB and its named inputs at most 200 MiB together. Renders show at most
 ///   eight pictures. The tools check cancellation between stages, including before publication.
+/// - sheet_read takes several ranges in one call.
 /// - Applying a batch that explicitly changes protection requires a separate review. Permissions
 ///   for the workspace or a macro do not waive it. A locked named Office input also needs a
 ///   separate decision before its contents can be embedded in another file.

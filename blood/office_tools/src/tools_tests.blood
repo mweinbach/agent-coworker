@@ -88,6 +88,9 @@ test "sheet_create through save, recalc, rollback, csv and sheet_render like Rus
         let raw = said(call(ctx, "sheet_read", r#"{"file":"costs.xlsx","sheet":"Summary","show":"formulas"}"#)?)
         assert raw.contains("=SUM(Costs!B2:B3)")
         let part = said(call(ctx, "sheet_read", r#"{"file":"costs.xlsx","range":"Costs!A2:B3","formats":true}"#)?)
+        let both = said(call(ctx, "sheet_read", r#"{"file":"costs.xlsx","range":"Costs!A2:B2","ranges":["Costs!A3:B3","Summary"]}"#)?)
+        assert both.contains("Rent") && both.contains("Power") && both.contains("Total") && both.contains("Sheet \"Summary\"")
+        assert (try call(ctx, "sheet_read", r#"{"file":"costs.xlsx","ranges":[""]}"#)).is_err()
         assert part.contains("Rent") && part.contains("1,200.00") && part.contains("#,##0.00")
         let before = saved(ctx, "costs.xlsx")?
         let copy = call(ctx, "sheet_edit", r#"{"file":"costs.xlsx","output":"new.xlsx","operations":[{"op":"set","range":"Costs!B2","value":1300}]}"#)?

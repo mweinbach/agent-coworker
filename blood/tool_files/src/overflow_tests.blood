@@ -136,3 +136,22 @@ test "the output of a command the user stopped still reaches the model" {
         }
     }
 }
+
+test "scripts and tools that stop by themselves get more room" {
+    assert room_for("grep", DEFAULT_THRESHOLD, false) == DEFAULT_THRESHOLD
+    assert room_for("sheet_read", DEFAULT_THRESHOLD, false) == PAGED_THRESHOLD
+    // The user wants less.
+    assert room_for("sheet_read", 9000, false) == 9000
+    assert room_for("grep", 9000, true) == SCRIPT_THRESHOLD && room_for("grep", 0, true) == 0
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-script-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let text = "a".repeat(30_000)
+        assert spill(ctx, "grep", .None, "id", .Text(text.clone()), .Some(DEFAULT_THRESHOLD), true)? == .Text(text.clone())
+        assert spill(ctx, "toolCall", .Some("pdf_text"), "id", .Text(text.clone()), .Some(DEFAULT_THRESHOLD))? == .Text(text.clone())
+        assert spill(ctx, "grep", .None, "id", .Text(text.clone()), .Some(DEFAULT_THRESHOLD))? is .Json(_)
+        let more = "a".repeat(SCRIPT_THRESHOLD + 1)
+        assert spill(ctx, "grep", .None, "id", .Text(more), .Some(DEFAULT_THRESHOLD), true)? is .Json(_)
+    }
+}

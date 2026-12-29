@@ -433,7 +433,7 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
                 .Tick => check_line(mut v,p,question.name,question.label,g.pivots.picks.get_cloned(question.name) == .Some("yes"),.Sheet(.Pivot(.Check(question.name.clone()))))
                 .Typed { at, example } => if at < g.pivots.texts.len() {
                     labeled(mut v,p,question.name,question.label) { mut v =>
-                        filled_field(mut v,p,question.label,example,g.pivots.texts[at],false) { move change => .Pivot(.Text { at, change }) }
+                        filled_field(mut v,p,question.label,example,g.pivots.texts[at],.Plain) { move change => .Pivot(.Text { at, change }) }
                         v.on_key(.Enter,ui.Mods {},.Sheet(.Pivot(.Submit)))
                         v.on_key(.Escape,ui.Mods {},.Sheet(.Pivot(.Cancel)))
                     }

@@ -53,7 +53,7 @@ priv fn Play.script(p: Play, dir: str) -> str {
 priv layer Host(move asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent_program.HostTools needs { std.tasks.Tasks } {
     defer let_go(move asked)
 
-    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
+    fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput {
         asked.with_mutex { mut all => all.push("run ${name} ${args.encode()}") }
         agent_program.ToolOutput.text("${name} is done")
     }

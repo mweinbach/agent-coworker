@@ -245,3 +245,59 @@ test "area redaction rewrites decoded picture pixels and proves the saved mask" 
         assert image.rgba[0] == 0 && image.rgba[1] == 0 && image.rgba[2] == 0 && image.rgba[4 * (image.width - 1)] == '~'
     }
 }
+
+/// A report whose pages are all alike, each with `lines` lines.
+fn long_report(pages: u64, lines: u64) -> Vec<u8> {
+    let page = "BT /F1 6 Tf 10 1000 Td "
+    for _ in 0..lines { page.push("(The same forty characters on every line.) Tj 0 -7 Td ") }
+    page.push("ET\n")
+    let bodies: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "<< /Length ${page.len()} >>\nstream\n${page}endstream"]
+    let kids = ""
+    for i in 0..pages {
+        kids.push("${i + 5} 0 R ")
+        bodies.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 1010] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>")
+    }
+    bodies[1] = "<< /Type /Pages /Kids [${kids}] /Count $pages >>"
+    let data = "%PDF-1.4\n"
+    let table = "0000000000 65535 f \n"
+    for i in 0..bodies.len() {
+        let at = "${data.len()}"
+        for _ in at.len()..10 { table.push("0") }
+        table.push("$at 00000 n \n")
+        data.push("${i + 1} 0 obj\n${bodies[i]}\nendobj\n")
+    }
+    let xref = data.len()
+    data.push("xref\n0 ${bodies.len() + 1}\n${table}trailer\n<< /Size ${bodies.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(data)
+}
+
+fn pictures_in(out: tool_core.Output) -> u64 {
+    let n: u64 = 0
+    for part in out.parts() { if part is .Media { .. } { n += 1 } }
+    n
+}
+
+test "reading and drawing take several pages and say which are left" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, LocalOcr } {
+        let tmp = std.r#test.TempDir.with_prefix("reader-pages")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = tool_core.Context { supports_images: true, ..tool_core.Context.local(tmp.path(), std.path.join(tmp.path(), "home")) }
+        std.sys.Fs.write(std.path.join(tmp.path(), "short.pdf"), long_report(30, 1))?
+        std.sys.Fs.write(std.path.join(tmp.path(), "long.pdf"), long_report(12, 140))?
+        let first = payload(run(ctx, "pdf_text", example_args(r#"{"file":"short.pdf"}"#))?)?
+        assert many(first, "pages").len() == 25 && string(first, "next_pages") == "26-30" && string(first, "note").contains("26-30")
+        let rest = payload(run(ctx, "pdf_text", example_args(r#"{"file":"short.pdf","pages":"26-30"}"#))?)?
+        assert many(rest, "pages").len() == 5 && string(rest, "next_pages").is_empty()
+        let long = payload(run(ctx, "pdf_text", example_args(r#"{"file":"long.pdf","pages":"1,3-12"}"#))?)?
+        let n = many(long, "pages").len()
+        assert n > 1 && n < 11 && string(long, "next_pages") == "${n + 2}-12"
+        let two = run(ctx, "pdf_render", example_args(r#"{"file":"short.pdf","pages":"2,5","dpi":40}"#))?
+        assert pictures_in(two) == 2 && (two.text() ?? "").contains("page 5 of 30")
+        assert pictures_in(run(ctx, "pdf_render", example_args(r#"{"file":"short.pdf","page":3,"dpi":40}"#))?) == 1
+        let usual = run(ctx, "pdf_render", example_args(r#"{"file":"short.pdf","dpi":40}"#))?
+        assert pictures_in(usual) == 4 && (usual.text() ?? "").contains("Pages 5-30 are not shown")
+        let most = run(ctx, "pdf_render", example_args(r#"{"file":"short.pdf","pages":"1-9,12","dpi":40}"#))?
+        assert pictures_in(most) == 8 && (most.text() ?? "").contains("Pages 9,12 are not shown")
+        assert (try run(ctx, "pdf_render", example_args(r#"{"file":"short.pdf","page":31}"#))).is_err()
+    }
+}

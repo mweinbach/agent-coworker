@@ -35,6 +35,8 @@
 /// - A preview of exactly 32 KiB isn't called truncated.
 /// - A mark for a source, and the space in scripts, is ASCII. If a script ends in the middle of a template string,
 ///   the tools in there count.
+/// - A script that runs code kept by an earlier one, as in `eval(load("cmd"))`, isn't named after the tools that it names
+///   itself. If it names none, it doesn't show when a tool of its shows.
 /// - If the settings or the lists of connectors can't be read, that is an error. Rust then shows all connectors as
 ///   enabled, or none.
 ///

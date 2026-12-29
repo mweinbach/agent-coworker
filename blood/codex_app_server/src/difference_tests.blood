@@ -112,3 +112,30 @@ test "child agents are off in each Codex that knows the setting" {
     }
     assert plan.without_agents(.Null).config == plan.config
 }
+
+/// The names that show after scripts began, one tool ran and the scripts ended.
+priv fn shown_by(codes: [str], ran: str) -> Vec<str> {
+    let scripts = Scripts {}
+    let out: Vec<inference.StreamEvent> = []
+    for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call")), ("call_id", loose.text("e$i")), ("name", loose.text("exec")), ("input", loose.text(codes[i]))]), mut out) }
+    if ran == "command" { scripts.saw_command() } else if ran != "" {
+        assert !scripts.takes_tool(loose.object([("id", loose.text("d")), ("type", loose.text("dynamicToolCall")), ("tool", loose.text(ran))]), false)
+    }
+    for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call_output")), ("call_id", loose.text("e$i")), ("output", loose.text("ok"))]), mut out) }
+    let names: Vec<str> = []
+    for e in out { if e is .ToolCallStart { name, .. } { names.push(name.clone()) } }
+    names
+}
+
+priv const KEPT: str = "const run = eval(load('cmd')); text(await run('ls'))"
+
+test "a script that runs kept code shows only if nothing of it does" {
+    assert shown_by([KEPT], "command").is_empty() && shown_by([KEPT], "find").is_empty()
+    assert shown_by([KEPT], "") == ["codeExecution"]
+    // Nobody can say which one it was.
+    assert shown_by([KEPT, KEPT], "command").len() == 2 && shown_by([KEPT, KEPT], "find").len() == 2
+    assert shown_by(["${KEPT}; await tools.list_mcp_resources({})"], "command") == ["codeExecution"]
+    // Without kept code all is as before.
+    assert shown_by(["text('hi')"], "command") == ["codeExecution"]
+    assert shown_by(["await tools.exec_command({cmd: 'ls'})"], "command").is_empty()
+}

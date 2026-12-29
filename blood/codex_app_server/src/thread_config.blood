@@ -52,8 +52,8 @@ fn can_turn_agents_off(answer: std.json.Value) -> bool {
     if said.len() != 2 { return false }
     let parts = said[1].split(".")
     if parts.len() < 3 { return false }
-    let major = std.num.parse_u64(parts[0]) catch { _ => return false }
-    let minor = std.num.parse_u64(parts[1]) catch { _ => return false }
+    let major = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let minor = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
     major > 0 || minor > 145 || (minor == 145 && !said[1].contains("-"))
 }
 

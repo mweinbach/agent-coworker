@@ -7,8 +7,6 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
     interop.cases("openai_responses", name)?
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 /// OpenAI's own tools only have a type.
 priv fn tool_name(t: std.json.Value) -> str { loose.string_at(t, "name") ?? loose.string_at(t, "type") ?? "" }
 
@@ -37,7 +35,7 @@ test "requests are the same" {
             let request = interop.request_in(interop.str_in(c, "model"), input)?
             let known: Option<config_core.ModelsDevModel> = if catalog.model(specs.of(.Openai), request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
             let kept: Option<Kept> = if interop.get(c, "known").as_u64() is .Some(n) { .Some(Kept { response_id: "resp_1", messages: n }) } else { .None }
-            check_same("${request.model} ${input.encode()}", ungrouped(body(request, Limits.of(request.model, known), kept)), ungrouped(interop.get(c, "body")))
+            interop.check_same("${request.model} ${input.encode()}", ungrouped(body(request, Limits.of(request.model, known), kept)), ungrouped(interop.get(c, "body")))
         }
     }
 }
@@ -60,7 +58,7 @@ test "what a server refused" {
             let message = interop.str_in(c, "message")
             let e = if interop.get(c, "status").as_u64() is .Some(s) { inference.CallError.http(s.to_u16(), message, Map.new()) } else { inference.CallError { message } }
             let inference.RefusedTools { search, code } = refused_tools(e, native)
-            check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
+            interop.check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
         }
     }
 }
@@ -69,7 +67,7 @@ test "what a server forgot" {
     provide { std.sys.Host } {
         for c in cases("forgotten")? {
             let e = inference.CallError { message: interop.str_in(c, "message"), code: loose.string_at(c, "code") }
-            check_same(c.encode(), loose.flag(is_forgotten(e)), interop.get(c, "forgotten"))
+            interop.check_same(c.encode(), loose.flag(is_forgotten(e)), interop.get(c, "forgotten"))
         }
     }
 }
@@ -79,8 +77,8 @@ test "streams are the same" {
         for c in cases("streams")? {
             let frames = interop.get(c, "frames")
             let (events, end) = interop.read_stream(mut AnswerReader.new("m"), frames, "Malformed OpenAI Responses event: ")
-            check_same(frames.encode(), events, interop.get(c, "events"))
-            check_same(frames.encode(), end, interop.get(c, "end"))
+            interop.check_same(frames.encode(), events, interop.get(c, "events"))
+            interop.check_same(frames.encode(), end, interop.get(c, "end"))
         }
     }
 }

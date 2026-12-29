@@ -7,8 +7,6 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
     interop.cases("bedrock_converse", name)?
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 priv fn bytes(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => Vec.new() } }
 
 test "requests are the same" {
@@ -20,7 +18,7 @@ test "requests are the same" {
             let request = interop.request_in(interop.str_in(c, "model"), input)?
             let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
             let made = make_request(request, Limits.of(request.model, known, Map.new()), Map.new())
-            check_same("${request.model} ${input.encode()}", made, interop.get(c, "body"))
+            interop.check_same("${request.model} ${input.encode()}", made, interop.get(c, "body"))
         }
     }
 }
@@ -31,9 +29,9 @@ test "streams are the same" {
             let frames = interop.get(c, "frames")
             let (events, end) = interop.read_stream(mut AnswerReader.new("m", "t1"), frames, "Malformed Bedrock event stream: ")
             let sent = interop.get(c, "events")
-            check_same(frames.encode(), end, interop.get(c, "end"))
+            interop.check_same(frames.encode(), end, interop.get(c, "end"))
             // Rust sends nothing if a step fails before there is anything to see.
-            if loose.items_of(sent).len() > 0 || end.get_view("error").is_none() { check_same(frames.encode(), events, sent) }
+            if loose.items_of(sent).len() > 0 || end.get_view("error").is_none() { interop.check_same(frames.encode(), events, sent) }
         }
     }
 }
@@ -52,7 +50,7 @@ test "frames are the same" {
                     }
                 }
             }
-            check_same(c.encode(), loose.list(events), interop.get(c, "events"))
+            interop.check_same(c.encode(), loose.list(events), interop.get(c, "events"))
             let error = match read {
                 .Ok(_) => std.json.Value.Null
                 .Err(e) => loose.object([
@@ -60,8 +58,8 @@ test "frames are the same" {
                     ("code", if e.code is .Some(code) { loose.text(code) } else { std.json.Value.Null }), ("retry", loose.flag(e.can_retry())),
                 ])
             }
-            check_same(c.encode(), error, interop.get(c, "error"))
-            if read is .Ok(_) { check_same(c.encode(), loose.flag(!frames.is_empty()), interop.get(c, "open")) }
+            interop.check_same(c.encode(), error, interop.get(c, "error"))
+            if read is .Ok(_) { interop.check_same(c.encode(), loose.flag(!frames.is_empty()), interop.get(c, "open")) }
         }
     }
 }

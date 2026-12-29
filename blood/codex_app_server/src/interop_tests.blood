@@ -9,8 +9,6 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
     interop.cases("codex_app_server", name)?
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 priv fn strs(v: std.json.Value) -> Vec<str> { [s.as_str() ?? "" for s in loose.items_of(v)] }
 
 priv fn is_on(v: std.json.Value, key: str) -> bool { interop.get(v, key) == loose.flag(true) }
@@ -38,7 +36,7 @@ test "sandboxes are the same" {
             let .Some(rights) = rights_in(interop.get(c, "rights")) else { return }
             let s = sandbox_of(rights, setup_in(c, interop.str_in(c, "cwd")), true)
             let made = loose.object([("mode", loose.text(s.mode)), ("policy", s.policy), ("approvals", loose.text(s.approvals)), ("webSearch", loose.flag(s.web_search))])
-            check_same(c.encode(), made, interop.get(c, "made"))
+            interop.check_same(c.encode(), made, interop.get(c, "made"))
         }
     }
 }
@@ -90,7 +88,7 @@ priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
             let code: Option<str> = if loose.value_at(r, "data") is .Some(d) { loose.string_at(d, "type") } else { .Some("-32600") }
             let e = inference.CallError { message: interop.str_in(r, "message"), code }
             if !is_forgotten(e) {
-                check_same(what, loose.list(sent), interop.get(c, "sent"))
+                interop.check_same(what, loose.list(sent), interop.get(c, "sent"))
                 return
             }
             kept = .None
@@ -102,7 +100,7 @@ priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
     let turn = plan.turn(thread, known) catch { inference.CallError { .. } => std.json.Value.Null }
     sent.push(loose.list([loose.text("turn/start"), turn]))
     // Every turn starts the same, so the turns don't have it.
-    if loose.value_at(c, "sent") is .Some(rust) { check_same(what, loose.list(sent), rust) }
+    if loose.value_at(c, "sent") is .Some(rust) { interop.check_same(what, loose.list(sent), rust) }
 
     let events: Vec<inference.StreamEvent> = []
     let todos: Vec<std.json.Value> = []
@@ -117,11 +115,11 @@ priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
         }
         reader.finish("msg-1", NOW, mut events)
     }
-    check_same(what, loose.list([interop.event_json(e) for e in events]), interop.get(c, "events"))
-    check_same(what, loose.list(todos), interop.get(c, "todos"))
+    interop.check_same(what, loose.list([interop.event_json(e) for e in events]), interop.get(c, "events"))
+    interop.check_same(what, loose.list(todos), interop.get(c, "todos"))
     let stored: std.json.Value = if read is .Ok(result) { stored_as_rust(plan, plan.continuation(plan.begun(thread), [], .Some(result.message.clone()), NOW), result.message) } else { .Null }
-    check_same(what, interop.end_json(read, "\0"), interop.get(c, "end"))
-    check_same(what, stored, interop.get(c, "stored"))
+    interop.check_same(what, interop.end_json(read, "\0"), interop.get(c, "end"))
+    interop.check_same(what, stored, interop.get(c, "stored"))
 }
 
 /// Rust's fingerprint has more in it, and Rust doesn't store what Codex was told.
@@ -143,14 +141,14 @@ test "messages to a running turn are the same" {
         for c in cases("steers")? {
             let content = [wire.decode<inference.ContentBlock>(b)? for b in loose.items_of(interop.get(c, "content"))]
             let input: std.json.Value = if steer_input("Go", content) is .Some(parts) { loose.list(parts) } else { .Null }
-            check_same(c.encode(), input, interop.get(c, "input"))
+            interop.check_same(c.encode(), input, interop.get(c, "input"))
         }
     }
 }
 
 test "threads that are gone are the same" {
     provide { std.sys.Host } {
-        for c in cases("forgotten")? { check_same(c.encode(), loose.flag(is_forgotten(inference.CallError { message: interop.str_in(c, "message") })), interop.get(c, "forgotten")) }
+        for c in cases("forgotten")? { interop.check_same(c.encode(), loose.flag(is_forgotten(inference.CallError { message: interop.str_in(c, "message") })), interop.get(c, "forgotten")) }
     }
 }
 
@@ -171,8 +169,8 @@ test "what Codex asks is answered the same" {
                 .Approve => answer = decision(is_on(params, "yes"))
                 .Question => answer = std.json.Value.parse("{\"answers\":{\"q\":{\"answers\":[\"a\"]}}}")?
             }
-            check_same(c.encode(), answer, interop.get(c, "answer"))
-            check_same(c.encode(), refusal, interop.get(c, "refusal"))
+            interop.check_same(c.encode(), answer, interop.get(c, "answer"))
+            interop.check_same(c.encode(), refusal, interop.get(c, "refusal"))
         }
     }
 }
@@ -196,11 +194,11 @@ test "connectors are the same" {
                 }
                 event = list.event("s1")
             }
-            check_same(c.encode(), interop.json_of<protocol.OpenaiNativeConnectorsEvent>(event), interop.get(c, "event"))
+            interop.check_same(c.encode(), interop.json_of<protocol.OpenaiNativeConnectorsEvent>(event), interop.get(c, "event"))
         }
         for c in cases("connector_ids")? {
             let sent: std.json.Value = try { loose.list([loose.text("config/value/write"), turn_connector(interop.str_in(c, "id"), false)?]) } catch { inference.CallError { .. } => .Null }
-            check_same(c.encode(), sent, interop.get(c, "sent"))
+            interop.check_same(c.encode(), sent, interop.get(c, "sent"))
         }
     }
 }

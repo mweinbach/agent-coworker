@@ -7,8 +7,6 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
     interop.cases("anthropic_messages", name)?
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 priv fn texts_in(v: std.json.Value, key: str) -> Vec<str> { [x.as_str() ?? "" for x in loose.items_of(interop.get(v, key))] }
 
 test "endpoints are the same" {
@@ -24,7 +22,7 @@ test "headers are the same" {
             for (name, value) in (config_core.object_of(interop.get(c, "extra")) ?? Map.new()).entries() { extra.insert(name.clone(), value.as_str() ?? "") }
             let made: Map<str, std.json.Value> = Map.new()
             for (name, value) in headers("key", texts_in(c, "betas"), extra).entries() { made.insert(name.clone(), loose.text(value)) }
-            check_same(c.encode(), config_core.object_value(made), interop.get(c, "headers"))
+            interop.check_same(c.encode(), config_core.object_value(made), interop.get(c, "headers"))
         }
     }
 }
@@ -40,7 +38,7 @@ test "requests are the same" {
             let known: Option<config_core.ModelsDevModel> = if catalog.model(specs.of(.Anthropic), request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
             let made = make_request(request, Limits.of(request.model, known), now)
             let what = "${request.model} ${input.encode()}"
-            check_same(what, made.body, interop.get(c, "body"))
+            interop.check_same(what, made.body, interop.get(c, "body"))
             assert made.betas == texts_in(c, "betas")
             assert made.effort == interop.get(c, "effort").as_str()
         }
@@ -54,7 +52,7 @@ test "what a server refused" {
             let message = interop.str_in(c, "message")
             let e = if interop.get(c, "status").as_u64() is .Some(s) { inference.CallError.http(s.to_u16(), message, Map.new()) } else { inference.CallError { message } }
             let inference.RefusedTools { search, code } = refused_tools(e, native)
-            check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
+            interop.check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
         }
     }
 }
@@ -79,8 +77,8 @@ test "streams are the same" {
         for c in cases("streams")? {
             let frames = interop.get(c, "frames")
             let (events, end) = interop.read_stream(mut AnswerReader.new("m", .Some("high")), frames, "Malformed Anthropic SSE event: ")
-            check_same(frames.encode(), events, interop.get(c, "events"))
-            check_same(frames.encode(), without_call_text(end), interop.get(c, "end"))
+            interop.check_same(frames.encode(), events, interop.get(c, "events"))
+            interop.check_same(frames.encode(), without_call_text(end), interop.get(c, "end"))
         }
     }
 }

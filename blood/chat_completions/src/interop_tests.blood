@@ -6,8 +6,6 @@ priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std
     interop.cases("chat_completions", name)?
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 priv fn quirks_in(v: std.json.Value) -> Quirks fails { NotFound } {
     let provider = protocol.ProviderId.parse(interop.str_in(v, "provider")) ?? { fail NotFound {} }
     Quirks.of(provider) ?? { fail NotFound {} }
@@ -28,7 +26,7 @@ test "requests" {
             let input = interop.get(c, "input")
             let request = interop.request_in(interop.str_in(c, "model"), input)?
             let sent = without_stand_ins(body(quirks_in(c)?, request, interop.str_in(c, "url")))
-            check_same("${interop.str_in(c, "provider")} ${request.model} ${input.encode()}", sent, interop.get(c, "body"))
+            interop.check_same("${interop.str_in(c, "provider")} ${request.model} ${input.encode()}", sent, interop.get(c, "body"))
         }
     }
 }
@@ -42,7 +40,7 @@ test "tool schemas" {
                 let rust = loose.items_of(interop.get(c, name))
                 let blood = accepted_tools(quirks, tools)
                 assert blood.len() == rust.len()
-                for i in 0..rust.len() { check_same("${name} ${tools[i].parameters.encode()}", blood[i].parameters, rust[i]) }
+                for i in 0..rust.len() { interop.check_same("${name} ${tools[i].parameters.encode()}", blood[i].parameters, rust[i]) }
             }
         }
     }
@@ -52,7 +50,7 @@ test "arguments that are null" {
     provide { std.sys.Host } {
         for c in cases("nullArguments")? {
             let kept = without_nulls(config_core.object_of(interop.get(c, "arguments")) ?? Map.new(), interop.get(c, "schema"))
-            check_same(interop.get(c, "schema").encode(), config_core.object_value(kept), interop.get(c, "kept"))
+            interop.check_same(interop.get(c, "schema").encode(), config_core.object_value(kept), interop.get(c, "kept"))
         }
     }
 }
@@ -63,7 +61,7 @@ test "thinking inside the text" {
             let tags = ThinkTags.new()
             let splits = [tags.add(p.as_str() ?? "") for p in loose.items_of(interop.get(c, "pieces"))]
             splits.push(tags.finish())
-            check_same(interop.get(c, "pieces").encode(), loose.list([loose.list([loose.text(s.thinking), loose.text(s.text)]) for s in splits]), interop.get(c, "splits"))
+            interop.check_same(interop.get(c, "pieces").encode(), loose.list([loose.list([loose.text(s.thinking), loose.text(s.text)]) for s in splits]), interop.get(c, "splits"))
         }
     }
 }
@@ -74,8 +72,8 @@ test "streams" {
             let r = AnswerReader.new(quirks_in(c)?, inference.StepRequest { model: "m", turn_id: "t1", tools: interop.tools_in(c)? })
             let (events, end) = interop.read_stream(mut r, interop.get(c, "frames"), "Failed to decode Chat Completions SSE chunk: ")
             let what = "${interop.str_in(c, "provider")} ${interop.get(c, "frames").encode()}"
-            check_same(what, events, interop.get(c, "events"))
-            check_same(what, end, interop.get(c, "end"))
+            interop.check_same(what, events, interop.get(c, "events"))
+            interop.check_same(what, end, interop.get(c, "end"))
         }
     }
 }

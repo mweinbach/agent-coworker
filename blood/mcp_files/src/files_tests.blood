@@ -54,11 +54,6 @@ priv fn expected(v: std.json.Value) -> std.json.Value {
     changed(v, "servers", loose.list(servers))
 }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) {
-    let d = interop.difference(what, blood, rust)
-    assert d == .None
-}
-
 priv fn make_change(dirs: config.ConfigDirs, c: std.json.Value) -> str needs { std.sys.Clock, std.sys.Fs } fails { wire.Invalid } {
     let source = wire.decode<protocol.McpServerSource>(interop.get(c, "source"))?
     let name = interop.str_in(c, "name")
@@ -82,10 +77,10 @@ test "the files are read and changed as in Rust" {
             let base = config.canonicalize(tmp.path())
             let dirs = dirs_in(base)?
             for (name, v) in (config_core.object_of(interop.get(c, "files")) ?? Map.new()).entries() { write_file(base, name, v.encode())? }
-            check_same("before", shown(dirs, base)?, expected(interop.get(c, "before")))
+            interop.check_same("before", shown(dirs, base)?, expected(interop.get(c, "before")))
             let answers = [loose.text(make_change(dirs, x)?) for x in loose.items_of(interop.get(c, "changes"))]
-            check_same("answers", loose.list(answers), interop.get(c, "answers"))
-            check_same("after", shown(dirs, base)?, expected(interop.get(c, "after")))
+            interop.check_same("answers", loose.list(answers), interop.get(c, "answers"))
+            interop.check_same("after", shown(dirs, base)?, expected(interop.get(c, "after")))
             for (name, rust) in (config_core.object_of(interop.get(c, "written")) ?? Map.new()).entries() {
                 let blood = std.json.Value.parse(text_of(base, name)?)?
                 if name.ends_with("credentials.json") {
@@ -95,7 +90,7 @@ test "the files are read and changed as in Rust" {
                 // Rust drops what it doesn't know.
                 let o = config_core.object_of(blood) ?? Map.new()
                 let _ = o.shift_remove("extra")
-                check_same(name, config_core.object_value(o), rust)
+                interop.check_same(name, config_core.object_value(o), rust)
             }
         }
     }

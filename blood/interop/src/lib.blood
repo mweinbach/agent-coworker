@@ -42,6 +42,9 @@ pub fn difference(what: str, blood: std.json.Value, rust: std.json.Value) -> Opt
     if loose.same(b, r) { .None } else { .Some("${what}\nblood: ${b.encode()}\nrust:  ${r.encode()}") }
 }
 
+/// Asserts that `blood` and `rust` are the same.
+pub fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert difference(what, blood, rust) == .None }
+
 pub fn tools_in(v: std.json.Value) -> Vec<inference.ToolDefinition> fails { wire.Invalid } {
     [wire.decode<inference.ToolDefinition>(t)? for t in loose.items_of(get(v, "tools"))]
 }

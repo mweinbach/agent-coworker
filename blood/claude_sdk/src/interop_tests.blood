@@ -7,8 +7,6 @@ priv const MODEL: str = "claude-opus-4-8"
 
 priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } { interop.cases("claude_sdk", name)? }
 
-priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
-
 priv fn text_of(v: std.json.Value) -> Vec<str> { [t.as_str() ?? "" for t in loose.items_of(v)] }
 
 priv fn request_in(input: std.json.Value) -> inference.StepRequest fails { wire.Invalid } {
@@ -70,7 +68,7 @@ test "Claude Code starts the same way" {
             if key == "" { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
             let blood: Map<str, std.json.Value> = Map.new()
             env.for_each { k, v => blood.insert(k.clone(), loose.text(v)) }
-            check_same(input.encode(), config_core.object_value(blood), config_core.object_value(rust))
+            interop.check_same(input.encode(), config_core.object_value(blood), config_core.object_value(rust))
         }
         assert compared > 40
     }
@@ -81,8 +79,8 @@ test "what the user says is the same" {
         for c in cases("contents")? {
             let messages = [wire.decode<inference.Message>(m)? for m in loose.items_of(interop.get(c, "messages"))]
             if has_result_media(messages) { continue }
-            check_same(c.encode(), loose.list(whole_content(as_rust_sees(messages))), interop.get(c, "whole"))
-            check_same(c.encode(), loose.list(new_content(as_rust_sees(messages))), interop.get(c, "new"))
+            interop.check_same(c.encode(), loose.list(whole_content(as_rust_sees(messages))), interop.get(c, "whole"))
+            interop.check_same(c.encode(), loose.list(new_content(as_rust_sees(messages))), interop.get(c, "new"))
         }
     }
 }
@@ -116,7 +114,7 @@ test "the same tools are allowed" {
                 continue
             }
             let reply = if rule is .Refused { why } { q.deny(why) } else { q.allow() }
-            check_same(c.encode(), std.json.Value.parse(reply)?, interop.get(c, "reply"))
+            interop.check_same(c.encode(), std.json.Value.parse(reply)?, interop.get(c, "reply"))
         }
     }
 }
@@ -135,11 +133,11 @@ test "turns are read the same" {
             } else { .None }
 
             let (events, end) = interop.read_stream(mut AnswerReader.new(request, "", resume), frames, "Claude Code ended")
-            check_same(frames.encode(), events, interop.get(c, "events"))
+            interop.check_same(frames.encode(), events, interop.get(c, "events"))
             let rust = interop.get(c, "end")
             if interop.str_in(rust, "error") == "Claude SDK exited" {
                 assert interop.str_in(end, "error") == "Claude Code ended"
-            } else { check_same(frames.encode(), end, rust) }
+            } else { interop.check_same(frames.encode(), end, rust) }
 
             let r = AnswerReader.new(request, "", resume)
             let out: Vec<inference.StreamEvent> = []
@@ -152,10 +150,10 @@ test "turns are read the same" {
                 .Ok(done) => {
                     let shares: Map<str, std.json.Value> = Map.new()
                     for s in done.shares { shares.insert(s.model.clone(), interop.json_of<protocol.TurnUsage>(s.usage)) }
-                    check_same(frames.encode(), config_core.object_value(shares), interop.get(more, "shares"))
+                    interop.check_same(frames.encode(), config_core.object_value(shares), interop.get(more, "shares"))
                     let kept = config_core.object_of(interop.json_of<Option<inference.Continuation>>(done.continuation)) ?? Map.new()
                     for key in ["updatedAt", "requestFingerprint", "told"] { let _ = kept.remove(key) }
-                    check_same(frames.encode(), config_core.object_value(kept), interop.get(more, "kept"))
+                    interop.check_same(frames.encode(), config_core.object_value(kept), interop.get(more, "kept"))
                 }
                 .Err(_) => assert loose.flag(r.lost_session()) == interop.get(more, "lost_session")
             }

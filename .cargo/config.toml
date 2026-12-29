@@ -1,0 +1,5 @@
+# Match CI (.github/workflows/ci.yml): the git CLI avoids libgit2 slowdowns on
+# large HTTPS git dependencies (rune, darkline, psychoscript) during cold local
+# and worktree fetches.
+[net]
+git-fetch-with-cli = true

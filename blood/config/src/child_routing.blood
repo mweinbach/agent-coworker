@@ -17,8 +17,6 @@ pub struct ChildModelRef {
     pub provider: protocol.ProviderId,
     /// The model's current id if the one written was retired.
     pub model: str,
-    /// Whether the provider was written out.
-    pub names_provider: bool,
 }
 
 pub fn ChildModelRef.text(m: ChildModelRef) -> str { model_ref(m.provider, m.model) }
@@ -29,10 +27,10 @@ pub fn parse_child_model_ref(raw: str, default_provider: Option<protocol.Provide
     let .Some(text) = non_empty(raw) else { return .None }
     if (try text.find(":")) is .Ok(colon) && protocol.ProviderId.parse(text[..colon]) is .Some(provider) {
         let .Some(id) = non_empty(text[colon + 1..]) else { return .None }
-        return .Some(ChildModelRef { provider, model: current_model_id(provider, id), names_provider: true })
+        return .Some(ChildModelRef { provider, model: current_model_id(provider, id) })
     }
     let .Some(provider) = default_provider else { return .None }
-    .Some(ChildModelRef { provider, model: current_model_id(provider, text), names_provider: false })
+    .Some(ChildModelRef { provider, model: current_model_id(provider, text) })
 }
 
 /// Works out the routing for the main `provider` and `model` from the user's settings.

@@ -2,8 +2,6 @@
 /// including blank records and Excel `sep=` separator directives.
 namespace protocol.csv
 
-pub const COMMA: u32 = 44
-
 pub struct Dialect {
     pub delimiter: u32,
     pub preamble: str,

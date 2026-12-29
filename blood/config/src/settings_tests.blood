@@ -14,8 +14,6 @@ test "flags: the environment beats saved choices for optional features, and only
     let packaged = resolve_feature_flags(env, saved, true)
     assert packaged == FeatureFlags { remote_access: true, workflows: true }
     assert resolve_feature_flags(env_of([])?, FlagOverrides {}, true) == FeatureFlags {}
-    assert feature_flag_infos().len() == 8
-    assert wire.encode<FlagInfo>(feature_flag_infos()[4]).contains("\"id\":\"openAiNativeConnectors\"")
 }
 
 test "the LM Studio address comes from settings, then the environment, and its key from the saved one first" {

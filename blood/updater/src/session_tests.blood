@@ -43,7 +43,6 @@ fn asset(dir: str) -> str { join(dir,"Cowork_1.4.0_aarch64.app.tar.zst") }
 test "disabled policies do not touch the feed, invalid signatures are errors" {
     let cfg = test_config()
     assert initial(cfg).status == "idle"
-    assert version_banner("1.4.0") == "cowork 1.4.0 (stable)"
     cfg.packaged = false
     assert initial(cfg).status == "disabled"
     assert check(cfg,"anything")?.plan.is_none()

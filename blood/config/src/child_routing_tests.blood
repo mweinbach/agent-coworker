@@ -10,7 +10,7 @@ test "a model reference names its provider or gets the default one" {
         assert (if m is .Some(r) { r.text() } else { "-" }) == want
     }
     assert parse_child_model_ref("gpt-x", .None) is .None
-    assert parse_child_model_ref("openai:gpt-x", .None) is .Some(m) && m.names_provider
+    assert parse_child_model_ref("openai:gpt-x", .None) is .Some(m) && m.provider == .Openai && m.model == "gpt-x"
 }
 
 priv const OPUS_REF: str = "anthropic:claude-opus-4-8"

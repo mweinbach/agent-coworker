@@ -305,10 +305,6 @@ pub fn system_data_dir(env: std.sys.EnvMap) -> Option<str> {
     SystemDir { windows: "LOCALAPPDATA", mac: "Library/Application Support", xdg: "XDG_DATA_HOME", other: ".local/share" }.find(env)
 }
 
-pub fn system_cache_dir(env: std.sys.EnvMap) -> Option<str> {
-    SystemDir { windows: "LOCALAPPDATA", mac: "Library/Caches", xdg: "XDG_CACHE_HOME", other: ".cache" }.find(env)
-}
-
 /// What a system folder is called on each system: a variable on Windows, a folder in the home folder
 /// on macOS, and on Linux a variable with a folder in the home folder to fall back on.
 priv struct SystemDir { windows: str, mac: str, xdg: str, other: str }

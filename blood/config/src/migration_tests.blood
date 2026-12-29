@@ -263,8 +263,8 @@ test "moving to another disk copies links as links and keeps modes" {
         assert r.scopes[1].entries_imported == 2 && r.scopes[1].archived_path is .Some(_)
         let new = "${ws}/.cowork/skills/mine"
         assert std.sys.Fs.read_text("${new}/SKILL.md")? == "# skill"
-        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat("${new}/SKILL.md")?.mode & 0o777 == 0o700 }
-        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(new)?.mode & 0o777 == 0o700 }
+        assert std.sys.Fs.lstat("${new}/SKILL.md")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.lstat(new)?.mode & 0o777 == 0o700
         assert mig_is_link_to("${new}/refs/shared.md", "../../../../shared.md")?
         assert mig_is_link_to("${new}/refs/folder", root)?
         assert mig_is_link_to("${new}/secret", "${root}/secret.txt")?

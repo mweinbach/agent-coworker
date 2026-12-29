@@ -18,13 +18,13 @@ test "capped preview preserves patch coordinates" {
 }
 
 test "dialect sniffs delimiters ignoring quoted text and defaults to comma" {
-    assert read_dialect("a,b\n1,2").delimiter == COMMA
+    assert read_dialect("a,b\n1,2").delimiter == 44
     assert read_dialect("a\tb\tc\n1\t2\t3").delimiter == 9
     assert read_dialect("a;b;c\n\"1,2,3,4,5\";6;7").delimiter == 59
     assert read_dialect("a|b|c").delimiter == 124
-    assert read_dialect("plain").delimiter == COMMA
+    assert read_dialect("plain").delimiter == 44
     // Ties prefer the earlier candidate (comma before tab before semicolon before pipe).
-    assert read_dialect("a,b;c").delimiter == COMMA
+    assert read_dialect("a,b;c").delimiter == 44
     // Non-sensical sep= values are ignored as directives and fall back to sniffing.
     let q_sep = read_dialect("sep=\"\na;b")
     assert q_sep.preamble == "" && q_sep.delimiter != 34
@@ -37,12 +37,12 @@ test "dialect sniffs delimiters ignoring quoted text and defaults to comma" {
 
 test "visit_rows handles escaped quotes, empty input, trailing quoted empty field, and zero cap" {
     let empty_count: u64 = 0
-    visit_rows("", COMMA, 10) { move _, _ => empty_count += 1 }
+    visit_rows("", 44, 10) { move _, _ => empty_count += 1 }
     assert empty_count == 0
 
     let rows: Vec<Vec<str>> = []
     let counts: Vec<u64> = []
-    visit_rows("a,\"he\"\"llo\"\n\"\"", COMMA, 10) { move row, count =>
+    visit_rows("a,\"he\"\"llo\"\n\"\"", 44, 10) { move row, count =>
         rows.push(move row)
         counts.push(count)
     }
@@ -51,7 +51,7 @@ test "visit_rows handles escaped quotes, empty input, trailing quoted empty fiel
     assert rows[1].len() == 1 && rows[1][0] == "" && counts[1] == 1
 
     let zero_counts: Vec<u64> = []
-    visit_rows("only\none,two\nlast", COMMA, 0) { move row, count =>
+    visit_rows("only\none,two\nlast", 44, 0) { move row, count =>
         assert row.len() == 0
         zero_counts.push(count)
     }

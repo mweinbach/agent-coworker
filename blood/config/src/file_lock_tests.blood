@@ -31,7 +31,7 @@ test "a held file lock keeps others out, whichever way they spell the path" {
         FileLock.release(move held)
         assert !through_link && !real && other && !again
         assert can_lock_file("${dir}/link/a.json", root)
-        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(lock_path("${dir}/real/a.json", root))?.mode & 0o777 == 0o600 }
+        assert std.sys.Fs.lstat(lock_path("${dir}/real/a.json", root))?.mode & 0o777 == 0o600
     }
 }
 

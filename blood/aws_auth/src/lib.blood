@@ -644,18 +644,6 @@ priv fn redact_url(raw: str) -> str {
     out.finish()
 }
 
-priv fn sat_add_i64(a: i64, b: i64) -> i64 {
-    std.i64.saturating_add(a, b)
-}
-
-priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
-    std.i64.saturating_sub(a, b)
-}
-
-priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
-    std.i64.saturating_mul(a, b)
-}
-
 priv fn sha256_hex_bytes(data: [u8]) -> str {
     let digest = std.crypto.sha256(data)
     std.enc.hex_32(digest)
@@ -1319,69 +1307,4 @@ priv fn is_valid_bedrock_bearer_request_url(raw_url: str, allow_query: bool) -> 
     }
     if !allow_query && parsed.has_query { return false }
     is_bedrock_service_endpoint_host(parsed.host)
-}
-
-/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo,
-/// query string, or fragment, and targets a strict Amazon Bedrock service or
-/// PrivateLink VPC endpoint host.
-pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: str) -> bool {
-    is_valid_bedrock_bearer_request_url(raw_url, false)
-}
-
-priv fn collect_scalars(s: str) -> Vec<std.text.Char> {
-    let out: Vec<std.text.Char> = []
-    let pos: u64 = 0
-    while pos < s.len() {
-        let d = std.text.decode_char(s, pos)
-        out.push(d.c)
-        pos += d.len
-    }
-    out
-}
-
-priv fn scalars_slice_to_str(chars: [std.text.Char], from: u64, to: u64) -> str {
-    let out = std.text.Builder.new()
-    for i in from..to {
-        out.push_char(chars[i])
-    }
-    out.finish()
-}
-
-priv fn first_last_four(chars: [std.text.Char]) -> str {
-    let n = chars.len
-    let head = scalars_slice_to_str(chars, 0, 4)
-    let tail = scalars_slice_to_str(chars, n - 4, n)
-    "${head}...${tail}"
-}
-
-/// Masks Bedrock credential field values for display, matching `auth.rs`:
-/// - `region`, `profile`: unchanged (trimmed)
-/// - `accessKeyId`: unchanged if <= 8 chars, else `first4...last4`
-/// - everything else: >= 20 -> `first4...last4`, 12..=19 -> `••••...last2`, < 12 -> `••••••••`
-pub fn mask_bedrock_field_values(values: Map<str, str>) -> Map<str, str> {
-    let masked: Map<str, str> = Map.new()
-    let keys = values.keys_view()
-    for i in 0..keys.len {
-        let k: view str = keys[i]
-        let .Some(v) = values.get_view(k) else { continue }
-        let trimmed: view str = v.trim_view()
-        let out: str = if k == "region" || k == "profile" {
-            trimmed.to_owned()
-        } else {
-            let chars = collect_scalars(trimmed)
-            let cv = chars.view_of()
-            if k == "accessKeyId" {
-                if cv.len <= 8 { trimmed.to_owned() } else { first_last_four(cv) }
-            } else if cv.len >= 20 {
-                first_last_four(cv)
-            } else if cv.len >= 12 {
-                let tail = scalars_slice_to_str(cv, cv.len - 2, cv.len)
-                "••••...${tail}"
-            } else {
-                "••••••••"
-            }
-        }
-        masked.insert(k.to_owned(), move out)
-    }
-    masked
 }

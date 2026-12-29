@@ -35,18 +35,3 @@ priv fn without(text: str, m: regex.Matcher, group: u64, mark: str) -> str {
     out.push(text[done..text.len()])
     out
 }
-
-priv const SECRET_NAMES: [str; 9] = ["API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "SENTRY_DSN", "AUTH"]
-
-/// An environment for a log, sorted by name.
-pub fn redact_env(env: std.sys.EnvMap) -> Vec<(str, str)> {
-    let all: Vec<(str, str)> = []
-    for e in env.entries_bytes() {
-        let (name, value) = (std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value))
-        let is_secret = false
-        for word in SECRET_NAMES { is_secret = is_secret || std.text.upper(name).contains(word) }
-        all.push((name, if is_secret { "[REDACTED]" } else { redact_secrets(value) }))
-    }
-    all.sort_by(|a, b| a.0.cmp(b.0))
-    all
-}

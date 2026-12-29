@@ -6,7 +6,7 @@ const MAX_DEPTH: u64 = 128
 
 /// What is known so far of the object `text` begins. Anything but an object gives an empty one.
 pub fn partial_object(text: str) -> Map<str, std.json.Value> {
-    config_core.object_of(partial_json(text)) ?? Map.new()
+    config_core.object_from(partial_json(text)) ?? Map.new()
 }
 
 /// What is known so far of the value `text` begins, or `{}` if that is nothing.

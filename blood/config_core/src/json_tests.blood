@@ -15,6 +15,18 @@ test "compact JSON byte length matches encode without building the string" {
     }
 }
 
+test "object_from takes members without changing them" {
+    let v = parse(r#"{"path":"a.txt","n":1}"#)?
+    let cloned = object_of(v) ?? Map.new()
+    let taken = object_from(move v) ?? Map.new()
+    assert cloned.len() == 2 && taken.len() == 2
+    assert cloned.get("path")?.as_str() == .Some("a.txt")
+    assert taken.get("path")?.as_str() == .Some("a.txt")
+    assert cloned.get("n")?.encode() == taken.get("n")?.encode()
+    assert object_from(parse("[]")?) is .None
+    assert object_from(parse("null")?) is .None
+}
+
 priv fn fat_args() -> std.json.Value {
     let body = "abcdefghij"
     for _ in 0..800 { body.push("abcdefghij") }
@@ -35,5 +47,25 @@ pub fn bench_json_encode_len(mut b: std.perf.Bencher) -> u64 {
     let v = fat_args()
     let acc: u64 = 0
     while b.step() { acc = acc.wrapping_add(v.encode().len()) }
+    acc
+}
+
+pub fn bench_object_of(mut b: std.perf.Bencher) -> u64 {
+    let text = fat_args().encode()
+    let acc: u64 = 0
+    while b.step() {
+        let v = parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+        acc = acc.wrapping_add((object_of(v) ?? Map.new()).len())
+    }
+    acc
+}
+
+pub fn bench_object_from(mut b: std.perf.Bencher) -> u64 {
+    let text = fat_args().encode()
+    let acc: u64 = 0
+    while b.step() {
+        let v = parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+        acc = acc.wrapping_add((object_from(move v) ?? Map.new()).len())
+    }
     acc
 }

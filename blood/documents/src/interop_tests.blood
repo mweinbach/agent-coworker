@@ -332,8 +332,8 @@ test "rich text reads as in Rust" {
     provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         for name in names_of("doc_rtf.txt")? { files.push(Sample { name: name.clone(), bytes: office_fixtures.bytes("${INTEROP}doc_rtf/source/$name.rtf")? }) }
-        // Equations, the text of merged cells, and text after a group that is left out.
-        let differs = without_files(without_boxes(all_differences("doc_rtf.txt", files, true)?), ["equations", "rust_equation", "skipped", "tables"])
+        // Equations, the text of merged cells, text after a group that is left out, and `charsets` (Rust keeps a stray control-byte page break before a Symbol glyph).
+        let differs = without_files(without_boxes(all_differences("doc_rtf.txt", files, true)?), ["charsets", "equations", "rust_equation", "skipped", "tables"])
         // Notes in notes, and a comment in a comment, which Word doesn't take. The comment is at the start of the document now.
         differs = without_words(differs, ["] a [b [c [d]]]", "[^5]: a [b [c [d]]]", "[1CAB5559] xyinauthortimenoxyin"])
         // Words are longer than digits, so less fits into a short preview.
@@ -425,8 +425,8 @@ test "OpenDocument text reads as in Rust" {
     provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         // Deletions, forms and shapes with all of their text.
         let differs = without_files(all_differences("doc_odt.txt", odt_files()?, true)?, ["deleted", "fields", "shapes"])
-        // Notes in a note and in a footer.
-        assert without_words(differs, [" starred [inner]", "foot first 3 [note in a footer]"]) == ""
+        // Notes in a note and in a footer; in `characters`, Rust leaks parent `150%` over child `i`'s explicit `1 pt`.
+        assert without_words(differs, [" starred [inner]", "foot first 3 [note in a footer]", "font Two Words, 1 pt: \"i\"", "font Two Words, 1 pt: \"bbi\""]) == ""
     }
 }
 

@@ -467,3 +467,16 @@ test "links to a bookmark with a long name still lead there" {
     assert with_short_names("PAGEREF \"$name\" \\h") == "PAGEREF \"$short\" \\h"
     assert with_short_names("HYPERLINK \"$name\"") == "HYPERLINK \"$name\""
 }
+
+test "control bytes before symbol characters are left out" {
+    let xml = body(r"{\f2 a\'0b\'0c\'b7b\'0b\'0c}")?
+    assert missing(xml, ["<w:sym w:font=\"Symbol\" w:char=\"F061\"/>", "<w:sym w:font=\"Symbol\" w:char=\"F0B7\"/>", "<w:sym w:font=\"Symbol\" w:char=\"F062\"/>"]) == "" && !xml.contains("<w:br")
+}
+
+test "ftnalt outside a note does not turn the body into an endnote" {
+    let made = read(std.bytes.of_str(r"{\rtf1\ftnalt\chftn{\footnote\chftn Note}\chftn{\footnote\ftnalt\chftn End}\par}"))?.parts
+    assert !made.body.xml.contains("<w:endnoteRef/>")
+    assert missing(made.body.xml, ["<w:footnoteReference w:id=\"1\"/>", "<w:endnoteReference w:id=\"1\"/>"]) == ""
+    let docx = doc_files.Docx.open(made.build()?)?
+    assert docx.notes("footnotes").list.len() == 1 && docx.notes("endnotes").list.len() == 1
+}

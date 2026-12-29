@@ -235,20 +235,29 @@ fn Reader.write_parts(mut r: Reader, text: str) {
     for i in 0..b.len {
         let .Some(code) = symbol_at(b, i) else { continue }
         let .Some(name) = font else { continue }
-        r.write(text[from..i])
+        r.write_shown(text[from..i])
         let at = r.made_look()
         let top = r.top()
         r.stories[top].story.symbol(name, code, r.texts[at].made)
         from = i + 3
     }
-    let rest = ""
-    for i in from..b.len {
+    r.write_shown(text[from..text.len()])
+}
+
+/// Writes text without characters that don't show.
+fn Reader.write_shown(mut r: Reader, text: str) {
+    if text.is_empty() { return }
+    let b: [u8] = text
+    let from: u64 = 0
+    let out = ""
+    for i in 0..b.len {
         if is_shown(b[i]) { continue }
-        rest.push(text[from..i])
+        if i > from { out.push(text[from..i]) }
         from = i + 1
     }
-    rest.push(text[from..text.len()])
-    r.write(rest)
+    if from == 0 { return r.write(text) }
+    if from < text.len() { out.push(text[from..text.len()]) }
+    if !out.is_empty() { r.write(out) }
 }
 
 /// Shows the list mark that came with the paragraph, if there is no list that makes one.

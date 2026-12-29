@@ -165,7 +165,12 @@ test "damaged places that were left open do no harm" {
     let e = Exceptions {}
     let story = doc_files.wml.Story.new(0)
     let _ = e.begin(mut story, "w:edGrp=\"everyone\"", .None)
-    for (text, left) in [("a<w:bookmarkStart w:id=\"7", "a<w:bookmarkStart w:id=\"7"), ("<w:bookmarkEnd w:id=\"7000000000\"/>b", "b"), ("<w:bookmarkStart w:id=\"7000000009\"/>c<w:bookmarkEnd w:id=\"7000000009\"/>", "c<w:permEnd w:id=\"10\"/>")] {
+    for (text, left) in [
+        ("a<w:bookmarkStart w:id=\"7", "a<w:bookmarkStart w:id=\"7"),
+        ("<w:bookmarkStart w:id=\"7\" w:name=\"n\"/><w:bookmarkEnd w:id=\"7\"/><w:bookmarkStart w:id=\"7000000000\" w:name=\"\"/>x<w:bookmarkEnd w:id=\"7000000000\"/>", "<w:bookmarkStart w:id=\"7\" w:name=\"n\"/><w:bookmarkEnd w:id=\"7\"/><w:permStart w:id=\"1\" w:edGrp=\"everyone\"/>x<w:permEnd w:id=\"1\"/>"),
+        ("<w:bookmarkEnd w:id=\"7000000000\"/>b", "b"),
+        ("<w:bookmarkStart w:id=\"7000000009\"/>c<w:bookmarkEnd w:id=\"7000000009\"/>", "c<w:permEnd w:id=\"10\"/>"),
+    ] {
         assert e.fill("$text") == left
     }
 }

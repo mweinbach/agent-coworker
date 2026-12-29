@@ -110,6 +110,12 @@ test "a document as XML in another encoding" {
     bytes.push(0xcf)
     bytes.push_bytes(std.bytes.of_str("</w:t></w:r></w:p></w:body></w:wordDocument>"))
     assert part_of(office_files.Package.open(read_word_xml(bytes)?.bytes.clone(), .Word)?, "word/document.xml").contains(">\u{41f}</w:t>")
+    let non_ascii = std.bytes.of_str("<?xml version='1.0' encoding=é?><w:wordDocument/>")
+    assert !error_of(non_ascii).is_empty()
+    let bad_byte = std.bytes.of_str("<?xml version='1.0' encoding=")
+    bad_byte.push(0xff)
+    bad_byte.push_bytes(std.bytes.of_str("?><w:wordDocument/>"))
+    assert !error_of(bad_byte).is_empty()
 }
 
 priv fn error_of(bytes: [u8]) -> str { let _ = read_word_xml(bytes) catch { doc_files.Error { message } => return message }; "" }
@@ -126,6 +132,15 @@ test "hostile files of Word 2003 give an error or a document" {
     let many = r#"<w:p><w:pPr><w:sectPr><w:hdr><w:p/></w:hdr></w:sectPr></w:pPr><w:r><w:footnote><w:p/></w:footnote></w:r></w:p>"#.repeat(3000)
     let made = read_word_xml(xml_bytes("<w:body>$many</w:body>"))?
     assert made.notes == ["Some headers and footers are left out, because there are too many."]
+}
+
+test "a header inside a deletion stays plain text" {
+    let old = r#"<w:body><aml:annotation aml:id="1" w:type="Word.Deletion" aml:author="Ann" aml:createdate="2004-01-02T03:04:00Z"><aml:content><w:p><w:pPr><w:sectPr><w:hdr w:type="odd"><w:p><w:r><w:t>Head</w:t></w:r></w:p></w:hdr></w:sectPr></w:pPr><w:r><w:t>Gone</w:t></w:r></w:p></aml:content></aml:annotation></w:body>"#
+    let p = opened_xml(old)?
+    let header = part_of(p, "word/header1.xml")
+    let body = part_of(p, "word/document.xml")
+    assert header.contains("<w:t xml:space=\"preserve\">Head</w:t>") && !header.contains("<w:del")
+    assert body.contains("<w:del ") && body.contains("<w:delText xml:space=\"preserve\">Gone</w:delText>")
 }
 
 // ---- Flat packages ----

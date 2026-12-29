@@ -167,10 +167,12 @@ fn xml_text(bytes: [u8]) -> str fails { doc_files.Error } {
         if head[..end].contains("encoding=") {
             let at = head[..end].find("encoding=") catch { NotFound { .. } => 0 }
             let rest = "${head[at + 9..end]}"
-            if rest.len() > 2 {
+            if rest.len() > 2 && rest.is_char_boundary(1) {
                 let quote = "${rest[..1]}"
-                let name = rest[1..].clone().split(quote)[0]
-                if page_named(name) is .Some(page) { if page != 65001 { if code_pages.Encoding.of_page(page) is .Some(encoding) { return code_pages.decode(bytes, encoding) } } }
+                if quote == "\"" || quote == "'" {
+                    let name = rest[1..].clone().split(quote)[0]
+                    if page_named(name) is .Some(page) { if page != 65001 { if code_pages.Encoding.of_page(page) is .Some(encoding) { return code_pages.decode(bytes, encoding) } } }
+                }
             }
         }
     }

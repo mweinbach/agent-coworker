@@ -76,13 +76,13 @@ fn Lists.read_uses(mut l: Lists, data: [u8], by_id: std.BTreeMap<u64, u64>, styl
         let head = part(data, 4 + i * 16, 16)
         let .Some(id) = u32_at(head, 0) else { break }
         let .Some(changed) = u8_at(head, 12) else { break }
-        let .Some(list) = by_id.get_cloned(id) else {
+        let found = by_id.get_cloned(id)
+        let has_list = found.is_some()
+        let use_of = doc_files.wml.ListUse { list: found ?? l.lists.len() }
+        if !has_list {
             // Paragraphs count the uses, so one of a list that isn't there keeps its place.
-            l.uses.push(doc_files.wml.ListUse { list: l.lists.len() })
             l.lists.push(doc_files.wml.List {})
-            continue
         }
-        let use_of = doc_files.wml.ListUse { list }
         at += 4
         for _ in 0..changed {
             let .Some(start) = i32_at(data, at) else { break }
@@ -91,10 +91,12 @@ fn Lists.read_uses(mut l: Lists, data: [u8], by_id: std.BTreeMap<u64, u64>, styl
             let look: Option<Box<doc_files.wml.ListLevel>> = .None
             if flags & 0x20 != 0 {
                 let .Some(level) = read_level(data, mut at, styles) else { break }
-                look = .Some(std.Box.new(level))
+                if has_list { look = .Some(std.Box.new(level)) }
             }
-            let start: Option<i64> = if flags & 0x10 != 0 { .Some(start) } else { .None }
-            use_of.changes.push(doc_files.wml.LevelChange { level: flags & 0xf, start, look })
+            if has_list {
+                let start: Option<i64> = if flags & 0x10 != 0 { .Some(start) } else { .None }
+                use_of.changes.push(doc_files.wml.LevelChange { level: flags & 0xf, start, look })
+            }
         }
         l.uses.push(use_of)
     }

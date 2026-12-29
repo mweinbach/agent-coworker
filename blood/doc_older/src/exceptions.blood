@@ -79,13 +79,16 @@ pub fn Exceptions.fill(e: Exceptions, move xml: str) -> str {
 
 priv fn replace_each(xml: str, sign: str, mut out: str, new: (u64) -> str) {
     let from: u64 = 0
-    while (try xml.find_from(sign, from)) is .Ok(place) {
+    let scan: u64 = 0
+    while (try xml.find_from(sign, scan)) is .Ok(place) {
         let at = place + sign.len()
-        let .Some(id) = number_at(xml, at) else { break }
+        scan = at
+        let .Some(id) = number_at(xml, at) else { continue }
         let end = xml.find_from("/>", at) catch { NotFound => break }
         out.push(xml[from..place])
         out.push(new(id))
         from = end + 2
+        scan = from
     }
     out.push(xml[from..xml.len()])
 }

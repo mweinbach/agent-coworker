@@ -50,6 +50,17 @@ test "lists keep their numbers and what a use changes" {
     assert has_in_order(made.text("word/numbering.xml"), ["<w:start w:val=\"3\"/>", "<w:numFmt w:val=\"lowerRoman\"/>", "<w:lvlText w:val=\"%1)\"/>", "bullet", "<w:startOverride w:val=\"9\"/>"])
 }
 
+test "list uses stay aligned after a missing list with overrides" {
+    let doc = new_doc()
+    doc.table(LISTS, list_table([(77, new_level(3, 0, "\0."))]))
+    // The first use names a missing list with a level override, and the second starts list 77 at 9.
+    let uses = joined([longs([2, 99, 0, 0, 1, 77, 0, 0, 1, -1, 5, 0x30]), new_level(4, 0, "\0."), longs([-1, 9, 0x10])])
+    doc.table(LIST_USES, uses)
+    doc.add(BODY, NewPara { changes: joined([b1(0x260a, 0), b2(0x460b, 2)]) }, [run("item")])
+    let made = converted(doc.write()?)?
+    assert has_in_order(made.text("word/numbering.xml"), ["<w:start w:val=\"3\"/>", "<w:startOverride w:val=\"9\"/>"])
+}
+
 test "tables keep merged cells, borders and shading" {
     let doc = new_doc()
     let blue: Vec<u8> = [0, 0, 0, 0xff, 0x10, 0x20, 0xf0, 0, 0, 0]

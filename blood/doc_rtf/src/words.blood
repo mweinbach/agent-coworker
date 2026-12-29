@@ -391,7 +391,7 @@ fn Reader.text_word(mut r: Reader, word: str, value: Option<i64>) {
         "chftn" => r.note_number()
         "ftnalt" => {
             let top = r.top()
-            r.stories[top].note = .Some(.Endnote)
+            if r.stories[top].note.is_some() { r.stories[top].note = .Some(.Endnote) }
         }
         "chpgn" => r.short_field(" PAGE ", "1")
         "sectnum" => r.short_field(" SECTION ", "1")

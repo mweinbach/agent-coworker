@@ -32,3 +32,17 @@ test "names of shapes, their turns, and what is cut away" {
     assert sides.right == 25000
     assert sides.left == 0
 }
+
+test "explicit font size drops inherited share" {
+    let parent = Props { share: .Some(1.2) }
+    let base = Props { chars: doc_files.wml.Chars { size: .Some(20) } }
+    let child = Props { chars: doc_files.wml.Chars { size: .Some(28) } }
+    child.fill_from(parent)
+    assert child.share.is_none()
+    child.fill_from(base)
+    assert child.chars.size == .Some(28) && child.share.is_none()
+    let plain = Props {}
+    plain.fill_from(parent)
+    plain.fill_from(base)
+    assert plain.chars.size == .Some(24) && plain.share.is_none()
+}

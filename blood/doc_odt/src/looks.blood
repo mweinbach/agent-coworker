@@ -260,12 +260,16 @@ fn read_tab(own: odf.Attributes) -> Option<doc_files.wml.Tab> {
 
 /// Takes what `p` doesn't say from what is under it.
 fn Props.fill_from(mut p: Props, under: Props) {
-    let rest = under.share
-    if p.share is .Some(by) {
-        if under.chars.size is .Some(size) {
-            p.chars.size = .Some(share_of_size(size, by))
-        } else {
-            rest = .Some(by * (under.share ?? 1.0))
+    let rest: Option<f64> = .None
+    if p.chars.size.is_none() {
+        if p.share is .Some(by) {
+            if under.chars.size is .Some(size) {
+                p.chars.size = .Some(share_of_size(size, by))
+            } else {
+                rest = .Some(by * (under.share ?? 1.0))
+            }
+        } else if under.chars.size.is_none() {
+            rest = under.share
         }
     }
     p.chars.fill_from(under.chars)

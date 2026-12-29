@@ -236,6 +236,8 @@ priv fn WordXml.band(mut w: WordXml, node: office_files.NodeId, tag: str, mut ou
     let kind = if tag == "hdr" { "header" } else { "footer" }
     let name = "$kind${w.bands}"
     let outer = std.mem.take(mut w.relations)
+    let deletions = std.mem.replace(mut w.deletions, 0)
+    let around = std.mem.take(mut w.around)
     let text = "${office_files.XML_START}<w:$tag $DECLARED>"
     let from = text.len()
     w.each(node, mut text)
@@ -244,6 +246,8 @@ priv fn WordXml.band(mut w: WordXml, node: office_files.NodeId, tag: str, mut ou
     let own: Vec<office_files.NewRelation> = []
     let done: Option<()> = try w.finish_part(name, kind, text, mut own)
     w.relations = outer
+    w.deletions = deletions
+    w.around = around
     if done.is_none() {
         w.is_too_long = true
         return

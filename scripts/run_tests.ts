@@ -45,7 +45,6 @@ const SERVER_TEST_FILES = new Set([
   "agent-spawn-context.test.ts",
 ]);
 const CLI_TEST_FILES = new Set(["cli-entrypoint.test.ts"]);
-const MANIFEST_TEST_FILES = new Set(["docs.check.test.ts"]);
 
 /** Returns the Rust dev binaries needed by explicit `bun run test -- <args>` targets. */
 export function requiredRustBinariesForArgs(args: readonly string[]): FullSuiteRustBinary[] {
@@ -57,7 +56,6 @@ export function requiredRustBinariesForArgs(args: readonly string[]): FullSuiteR
     if (normalized === "test" || normalized.endsWith("/test")) {
       needed.add("cowork-server");
       needed.add("cowork");
-      needed.add("cowork-protocol-manifest");
       continue;
     }
     if (normalized === "test/shared" || normalized.endsWith("/test/shared")) {
@@ -66,7 +64,6 @@ export function requiredRustBinariesForArgs(args: readonly string[]): FullSuiteR
     }
     if (SERVER_TEST_FILES.has(base)) needed.add("cowork-server");
     if (CLI_TEST_FILES.has(base)) needed.add("cowork");
-    if (MANIFEST_TEST_FILES.has(base)) needed.add("cowork-protocol-manifest");
   }
   return FULL_SUITE_RUST_BINARY_ENV.map(([bin]) => bin).filter((bin) => needed.has(bin));
 }
@@ -146,12 +143,7 @@ export function prepareFullSuiteRustEnv(
   env: NodeJS.ProcessEnv = process.env,
   deps: PrepareRustEnvDeps = {},
 ): Record<string, string> {
-  return prepareRustBinariesEnv(
-    repoRoot,
-    ["cowork-server", "cowork", "cowork-protocol-manifest"],
-    env,
-    deps,
-  );
+  return prepareRustBinariesEnv(repoRoot, ["cowork-server", "cowork"], env, deps);
 }
 
 export type TestBatch = {

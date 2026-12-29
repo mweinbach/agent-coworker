@@ -176,14 +176,13 @@ describe("project test runner", () => {
           return {
             "cowork-server": "/built/cowork-server",
             cowork: "/built/cowork",
-            "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
           };
         },
       },
     );
     expect(buildCalls).toEqual([
       {
-        names: ["cowork-server", "cowork", "cowork-protocol-manifest"],
+        names: ["cowork-server", "cowork"],
         unifyPackages: [
           "cowork-server",
           "cowork-cli",
@@ -196,17 +195,15 @@ describe("project test runner", () => {
     expect(builtEnv).toEqual({
       COWORK_TEST_SERVER_BINARY: "/built/cowork-server",
       COWORK_TEST_CLI_BINARY: "/built/cowork",
-      COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
     });
 
-    // When all three env vars already point to existing binaries, skip Cargo completely.
+    // When both env vars already point to existing binaries, skip Cargo completely.
     let cargoChecked = false;
     const prebuiltEnv = prepareFullSuiteRustEnv(
       repoRoot,
       {
         COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
         COWORK_TEST_CLI_BINARY: "/existing/cowork",
-        COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
       },
       {
         existsSyncImpl: () => true,
@@ -223,7 +220,6 @@ describe("project test runner", () => {
     expect(prebuiltEnv).toEqual({
       COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
       COWORK_TEST_CLI_BINARY: "/existing/cowork",
-      COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
     });
 
     // Rebuilds only missing or stale paths, and skips gracefully when cargo is unavailable.
@@ -241,16 +237,14 @@ describe("project test runner", () => {
           partialBuildCalls.push([...names]);
           return {
             cowork: "/built/cowork",
-            "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
           };
         },
       },
     );
-    expect(partialBuildCalls).toEqual([["cowork", "cowork-protocol-manifest"]]);
+    expect(partialBuildCalls).toEqual([["cowork"]]);
     expect(partialEnv).toEqual({
       COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
       COWORK_TEST_CLI_BINARY: "/built/cowork",
-      COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
     });
 
     expect(
@@ -274,9 +268,7 @@ describe("project test runner", () => {
       "cowork-server",
       "cowork",
     ]);
-    expect(requiredRustBinariesForArgs(["test/docs.check.test.ts"])).toEqual([
-      "cowork-protocol-manifest",
-    ]);
+    expect(requiredRustBinariesForArgs(["test/docs.check.test.ts"])).toEqual([]);
     expect(requiredRustBinariesForArgs(["test/shared/agent-spawn-context.test.ts"])).toEqual([
       "cowork-server",
     ]);

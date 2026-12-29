@@ -214,7 +214,7 @@ describe("docs checker parity", () => {
     }
   });
 
-  test("Rust protocol schema manifest matches the TS protocol version and method counts", () => {
+  test("Rust protocol schema manifest matches the TS protocol version and method counts", async () => {
     const manifest = loadRustProtocolSchemaManifest();
 
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
@@ -228,6 +228,30 @@ describe("docs checker parity", () => {
       "item/commandExecution/requestApproval",
       "cowork/view/show",
     ]);
+
+    const schemaJson = JSON.parse(
+      await fs.readFile(
+        path.join(repoRoot(), "crates", "cowork-protocol", "src", "ws_jsonrpc_schema.json"),
+        "utf-8",
+      ),
+    ) as {
+      properties: Record<
+        "requests" | "results" | "notifications" | "serverRequests",
+        { properties: Record<string, unknown> }
+      >;
+    };
+    expect([...manifest.methods.requests].sort()).toEqual(
+      Object.keys(schemaJson.properties.requests.properties).sort(),
+    );
+    expect([...manifest.methods.results].sort()).toEqual(
+      Object.keys(schemaJson.properties.results.properties).sort(),
+    );
+    expect([...manifest.methods.notifications].sort()).toEqual(
+      Object.keys(schemaJson.properties.notifications.properties).sort(),
+    );
+    expect([...manifest.methods.serverRequests].sort()).toEqual(
+      Object.keys(schemaJson.properties.serverRequests.properties).sort(),
+    );
   });
 
   test("extracts and resolves agent_docs/ repo paths in markdown and inline spans", () => {

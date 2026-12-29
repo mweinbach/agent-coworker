@@ -443,9 +443,8 @@ describe("main CI workflow", () => {
     expect(rustCacheWith("rust-test")?.["cache-scope"]).toBe("linux-dev");
     expect(rustCacheWith("rust-test")?.["save-cache"]).not.toBe("false");
 
-    // `lint` only runs `cowork-protocol-manifest`, so it keeps its own small cache scope.
-    expect(rustCacheWith("lint")?.["cache-scope"]).toBe("protocol-manifest");
-    expect(rustCacheWith("lint")?.["save-cache"]).not.toBe("false");
+    // `lint` reads protocol manifest metadata straight from `cowork-protocol` sources without Cargo.
+    expect(rustCacheWith("lint")).toBeUndefined();
 
     for (const readerJob of [
       "test",

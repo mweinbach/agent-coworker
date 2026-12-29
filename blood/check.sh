@@ -187,7 +187,7 @@ expand_rdeps() {
 }
 
 resolve_changed_pkgs() {
-  local repo_root changed_all=0 file pkg
+  local repo_root changed_all=0 file pkg crate_name reader
   repo_root="$(git rev-parse --show-toplevel)"
   local tmp_seeds
   tmp_seeds="$(mktemp)"
@@ -219,17 +219,23 @@ resolve_changed_pkgs() {
       crates/cowork-protocol/src/ws_jsonrpc_schema.json)
         printf 'protocol_schema/\n' >>"$tmp_seeds"
         ;;
-      crates/*/tests/fixtures/interop/*)
-        printf 'interop/\n' >>"$tmp_seeds"
-        ;;
       crates/cowork-office/tests/fixtures/*)
         printf 'office_fixtures/\n' >>"$tmp_seeds"
+        ;;
+      crates/*/tests/fixtures/interop/*)
+        printf 'interop/\n' >>"$tmp_seeds"
+        local crate_name="${file#crates/}"
+        crate_name="${crate_name%%/*}"
+        (grep -rlF --include='*.blood' "../crates/$crate_name/tests/fixtures/interop" . 2>/dev/null || true) \
+          | sed -n 's|^\./\([^/]*\)/.*|\1/|p' | sort -u | while IFS= read -r reader; do
+            is_first_party "$reader" && printf '%s\n' "$reader" >>"$tmp_seeds"
+          done
         ;;
     esac
   done < <(
     {
-      git -C "$repo_root" diff --name-only "$changed_base" --
-      git -C "$repo_root" ls-files --others --exclude-standard
+      git -C "$repo_root" -c core.quotepath=false diff --name-only --no-renames "$changed_base" --
+      git -C "$repo_root" -c core.quotepath=false ls-files --others --exclude-standard
     } | sort -u
   )
 

@@ -189,7 +189,8 @@ priv fn check_write(ctx: tool_core.Context, path: str, how: Access) needs { std.
     }
     if in_home(ctx, path) {
         let quick = (try host_path.parent(work)) == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
-        if !(scratch && quick) { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
+        let own = quick && under_one(path, [work])
+        if !(scratch && quick) && !own { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
     }
     let inputs = config.join(ctx.cwd, ".ModelScratchpad/workflows/inputs")
     if under_any_case(path, inputs) || under_any_case(path, config.canonicalize(inputs)) {

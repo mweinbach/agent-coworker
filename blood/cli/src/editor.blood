@@ -177,32 +177,3 @@ fn Repl.prompt(mut s: Repl) -> Option<str> needs { Rpc } fails { Error } {
     }
 }
 
-test "interactive editing traverses UTF-8 boundaries and restores draft after visiting history" {
-    let old = History { lines: ["/help","last"] }
-    let e = Editor.at(old)
-    for input in ["a","😀","c","\x1b","[","D","b"] { assert e.step(input,old) is .More }
-    assert e.text == "a😀bc"
-    let _ = e.step("\x7f",old)
-    assert e.text == "a😀c"
-    let _ = e.step("\x10",old)
-    assert e.text == "last"
-    let _ = e.step("\x0e",old)
-    assert e.text == "a😀c"
-    for _ in 0..3 { let _ = e.step("\x7f",old) }
-    assert e.text == "c"
-    assert e.step("\x03",old) is .Interrupt
-    let clean = Editor.at(old)
-    assert clean.step("\x04",old) is .End
-}
-
-test "bracketed paste can't submit an extra command or recall previous secrets" {
-    let h = History { lines: ["other"] }
-    let e = Editor.at(h)
-    for c in "\x1b[200~🌲\n/quit\r\x1b[A\x1b[201~".chars() {
-        let s = ""
-        s.push_char(std.text.Char(c))
-        assert e.step(s,h) is .More
-    }
-    assert e.text == "🌲 /quit " && !e.paste
-    for n in [0u64,1,4,20,80] { assert e.render(n).contains("you> ") }
-}

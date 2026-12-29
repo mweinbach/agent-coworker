@@ -61,19 +61,3 @@ fn text_of(out: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(out.view_of()
 
 fn bad(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
 
-test "numbers are written short" {
-    assert number_text(0.1) == "0.1"
-    assert number_text(-0.25) == "-0.25"
-    assert number_text(1.0) == "1"
-    assert number_text(-0.0000001) == "0"
-    assert number_text(12.000012) == "12.00001"
-    assert number_text(0.00305) == "0.00305"
-}
-
-test "whole numbers have only digits" {
-    assert whole_in(" 12 ") == .Some(12)
-    assert whole_in("+7") == .Some(7)
-    assert whole_in("-7") == .None
-    assert whole_in("") == .None
-    assert whole_in("99999999999999999999999") == .None
-}

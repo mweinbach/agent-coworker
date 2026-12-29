@@ -1,0 +1,10 @@
+namespace slide_odp
+
+test "addresses are what every program accepts" {
+    assert address_of(" http://example.com/a b ") == .Some("http://example.com/a%20b")
+    assert address_of("../other file.odp") == .Some("other%20file.odp")
+    assert address_of("http://example.com/<\"é\x07") == .Some("http://example.com/%3C%22é")
+    assert address_of(" ").is_none()
+    assert is_script(" JavaScript:alert(1)") && !is_script("https://example.com/javascript:")
+    assert plain_address("Slide%202%") == "Slide 2%"
+}

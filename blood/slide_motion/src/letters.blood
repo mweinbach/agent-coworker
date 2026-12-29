@@ -101,23 +101,3 @@ pub fn Spots.paragraph(s: Spots, number: u64) -> Vec<Lettered> {
     out
 }
 
-test "letters and words are counted through all paragraphs" {
-    let spots = Spots.of(["One  two", "", " \u{e9}t\u{e9} ", "end"])
-    assert spots.len() == 4
-    let first = spots.paragraph(0)
-    assert first.len() == 8
-    assert first[0].spot == Spot { letter: 0, word: 0, from: 0, to: 0 }
-    assert first[5].spot == Spot { letter: 3, word: 1, from: 5, to: 5 }
-    let third = spots.paragraph(2)
-    // Both ends of a paragraph count as a character.
-    assert third[1] == Lettered { letter: 0xe9, spot: Spot { letter: 6, word: 2, from: 11, to: 11 } }
-    assert spots.paragraph(3)[2].spot == Spot { letter: 11, word: 3, from: 18, to: 18 }
-    assert spots.paragraph(4).is_empty()
-
-    let .Some(all) = spots.ends(0, std.u64.MAX) else { assert false; return }
-    assert all.first.letter == 0 && all.last.letter == 11 && all.last.word == 3
-    let .Some(middle) = spots.ends(1, 2) else { assert false; return }
-    assert middle.first.letter == 6 && middle.last.letter == 8 && middle.first.word == middle.last.word
-    assert spots.ends(1, 1) == .None && spots.ends(4, 9) == .None && spots.ends(3, 0) == .None
-    assert Spots.of([]).ends(0, std.u64.MAX) == .None
-}

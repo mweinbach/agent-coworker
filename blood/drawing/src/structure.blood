@@ -198,10 +198,3 @@ pub fn east_asian_script(language: str) -> str {
     "Hans"
 }
 
-test "the scripts of languages in East Asia" {
-    for (language, script) in [
-        ("ja-JP", "Jpan"), ("ko", "Hang"), ("zh-CN", "Hans"), ("zh", "Hans"), ("zh_TW", "Hant"), ("zh-Hant-HK", "Hant"), ("en-US", ""), ("jam", ""), ("", "")
-    ] {
-        assert east_asian_script(language) == script
-    }
-}

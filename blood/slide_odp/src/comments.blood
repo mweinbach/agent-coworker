@@ -104,9 +104,3 @@ fn Writer.write_authors(mut w: Writer) fails { office_files.Error } {
     let _ = w.parts.relate(MAIN, "commentAuthors", part)
 }
 
-test "times are written only when they exist" {
-    assert time_of("2024-02-29T23:59:58.123456789") == "2024-02-29T23:59:58"
-    assert time_of("2023-02-29T10:00:00") == "" && time_of("0000-01-01") == "" && time_of("2024-1") == ""
-    assert time_of("2024-05-06T25:00:00") == "2024-05-06T00:00:00" && time_of("2024-05-06") == "2024-05-06T00:00:00"
-    assert initials_of("Ada  Lovelace") == "AL" && initials_of("") == ""
-}

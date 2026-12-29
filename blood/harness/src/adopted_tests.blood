@@ -1,0 +1,92 @@
+namespace harness
+
+test "a chat made by the Rust app opens, takes another turn and keeps its messages" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-adopted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        for state in [Option<std.json.Value>.None,.Some(loose.object([("provider",loose.text("openai")),("responseId",loose.text("r"))]))] {
+            let id = rust_chat(home,state)?
+            let .ThreadRead(before) = route(home,.ThreadRead(protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }))?
+                else { assert false; return }
+            assert wire.encode<protocol.ThreadReadResult>(before).contains("A cat.")
+            let ask = protocol.TurnStartParams {
+                thread_id: id.clone(), input: .Text("Which color?"), client_message_id: .Some("one"), references: .None, retry: .None, tools: .None,
+            }
+            let job = reserve(home,ask)?
+            assert job.record.data.messages.len() == 2 && saved_turns(job.record.data).len() == 2
+            save(home,job,Finished { messages: [], text: "Black.", success: true, items: [.AgentMessage { id: "a", text: "Black.", annotations: .None }] })?
+            assert reserve(home,ask)?.replay
+            let .ThreadRead(after) = route(home,.ThreadRead(protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }))?
+                else { assert false; return }
+            let shown = wire.encode<protocol.ThreadReadResult>(after)
+            assert shown.contains("What is in the box?") && shown.contains("A cat.") && shown.contains("Black.")
+            let _ = route(home,.SessionModelSet(protocol.SessionModelSetParams { thread_id: rust_chat(home,state)?, provider: .None, model: "local" }))?
+        }
+    }
+}
+
+test "a chat made by the Rust app shows its tool calls and how its turns ended" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-adopted-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let id = rust_chat(home,.None)?
+        // As in a journal that the Rust server wrote, the cost and the owner of a turn included.
+        let lines = [
+            ("thread/started",r#"{"thread":{"id":"ID"}}"#),
+            ("internal/turnOwner",r#"{"ownerPid":11796}"#),
+            ("turn/started",r#"{"threadId":"ID","turn":{"id":"t1","status":"inProgress","items":[]}}"#),
+            ("item/completed",r#"{"threadId":"ID","turnId":"t1","item":{"type":"userMessage","id":"u1","content":[{"type":"text","text":"Look"}]}}"#),
+            ("item/completed",r#"{"threadId":"ID","turnId":"t1","item":{"type":"toolCall","id":"c1","toolName":"bash","state":"output-available","result":{"stdout":"in the box"}}}"#),
+            ("cowork/session/turnUsage",r#"{"type":"turn_usage","sessionId":"ID","turnId":"t1"}"#),
+            ("turn/completed",r#"{"threadId":"ID","turn":{"id":"t1","status":"failed"}}"#),
+            ("turn/started",r#"{"threadId":"ID","turn":{"id":"t2","status":"inProgress","items":[]}}"#),
+        ]
+        {
+            let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+            defer storage.SessionDb.close(move db)
+            for (method,raw) in lines {
+                let _ = db.append_journal([entry(id,if raw.contains("t2") { "t2" } else { "t1" },method,std.json.Value.parse(raw.replace("ID",id))?,config.now_iso())])?
+            }
+        }
+        let read = protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }
+        let .ThreadRead(shown) = route(home,.ThreadRead(read.clone()))? else { assert false; return }
+        assert shown.replay_health is .Some(h) && h.trusted
+        assert shown.thread.turns is .Some(ts) && ts.len() == 2 && ts[0].status == "failed" && ts[0].items.len() == 2 && ts[1].status == "interrupted"
+        let job = reserve(home,protocol.TurnStartParams {
+            thread_id: id.clone(), input: .Text("Go on"), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        })?
+        save(home,job,Finished { messages: [], text: "Done.", success: true })?
+        let .ThreadRead(after) = route(home,.ThreadRead(read))? else { assert false; return }
+        assert after.thread.turns is .Some(ts) && ts.len() == 3 && wire.encode<protocol.Turn>(ts[0]).contains("in the box")
+        let page = since(home,id,0)?
+        assert page.health.trusted && !std.text.join(page.frames,"").contains("ownerPid")
+    }
+}
+
+test "turns from before the journal come from the messages" {
+    let now = "2026-12-27T00:00:00.000Z"
+    let data = storage.SessionData {
+        provider: .Openai, model: "local", title: "Old", working_directory: "/w", created_at: now.clone(), updated_at: now.clone(),
+        messages: [
+            rust_line(now,"m1",true,"One"), rust_line(now,"m2",false,"First."), rust_line(now,"m3",true,"Two"), rust_line(now,"m4",false,"Second."),
+        ],
+    }
+    let said = protocol.TurnItem.UserMessage { id: "u", content: [], client_message_id: .None, steer_request_id: .None, annotations: .None }
+    let turns = with_older(data,[protocol.Turn { id: "t2", status: "completed", items: [said] }])
+    assert turns.len() == 2 && turns[1].id == "t2" && wire.encode<protocol.Turn>(turns[0]).contains("First.")
+}
+
+test "a damaged list of turns is never replaced by one made from the messages" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let id = rust_chat(home,.Some(loose.object([("harnessTurns",loose.text("broken"))])))?
+        let ask = protocol.TurnStartParams {
+            thread_id: id, input: .Text("Go on"), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        }
+        assert (try reserve(home,ask)) is .Err(e) && e.message.contains("damaged")
+    }
+}

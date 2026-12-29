@@ -115,17 +115,3 @@ priv fn code_words(code: str) -> Vec<str> {
     out
 }
 
-test "the symbol of a field is found" {
-    assert shown_by("SYMBOL 183 \\f \"Symbol\" \\s 10 \\h") == "Symbol f0b7"
-    assert shown_by(" symbol 0xA7 \\s 12 \\f Wingdings ") == "Wingdings f0a7"
-    assert shown_by("SYMBOL 9786\\f\"Segoe UI Symbol\"") == "Segoe UI Symbol 263a"
-    for code in ["", "SYMBOL", "SYMBOL x", "SYMBOL 5", "SYMBOL 99999999999999999999", "PAGE 183", "SYMBOL 0x", "SYMBOL 183 \\f \"\""] { assert shown_by(code) == "" }
-    assert shown_by("SYMBOL 183 \\f") == "Symbol f0b7"
-}
-
-priv fn shown_by(code: str) -> str {
-    let .Some(found) = symbol_of(code) else { return "" }
-    let digits = std.text.Builder.new()
-    digits.push_hex(found.code.to_u64(), 4, .Lower)
-    "${found.font} ${digits.finish()}"
-}

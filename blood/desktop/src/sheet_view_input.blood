@@ -23,7 +23,6 @@ enum SheetAction {
     Complete(u64),
     Answer(bool),
     TabMenu { at: u64, x: f32, y: f32 },
-    /// Opens the file outside, or shows it in its folder.
     InsertChart(str),
     /// One member of an operation on the chosen chart.
     SetChart(str,str),

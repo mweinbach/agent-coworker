@@ -256,7 +256,7 @@ fn form_area(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, paren
                 .Up { .. } => .Send(form_msg(.Release { form, inside: e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h, x: e.x, y: e.y, mods: e.mods }))
                 .Cancel => .Send(form_msg(.Release { form, inside: false, x: 0.0, y: 0.0, mods: e.mods }))
                 .Wheel { dx: x, dy: y, .. } => if most.0 <= 0.0 && most.1 <= 0.0 { .Pass } else { .Send(form_msg(.Pan { form, area: parent ?? FORM_ITSELF, x: std.num.clamp(dx+x,0.0,most.0), y: std.num.clamp(dy+y,0.0,most.1) })) }
-                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Key { key, .. } => form_key_reply(form,key,e.mods)
                 .Text { text } => form_letter_reply(form,text,e.mods)
                 _ => .Pass
             }
@@ -280,9 +280,9 @@ priv fn form_thumbs(mut v: ui.View<Msg>, p: Paint, at: ui.Rect, full: ui.Size, m
 priv fn button_number(button: ui.Button) -> i16 { match button { .Left => 1, .Right => 2, _ => 4 } }
 
 /// Keys go to the macro from wherever the keyboard is in a form. Those of the app itself pass.
-priv fn form_key_reply(form: u32, key: ui.KeyIn, mods: ui.Mods, text: str) -> ui.Reply<Msg> {
+priv fn form_key_reply(form: u32, key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
     if mods.cmd && key is .Char { .. } { return .Pass }
-    .Send(form_msg(.Key { form, key, mods, text: text.clone() }))
+    .Send(form_msg(.Key { form, key, mods, text: "" }))
 }
 
 priv fn form_letter_reply(form: u32, text: str, mods: ui.Mods) -> ui.Reply<Msg> {
@@ -333,7 +333,7 @@ priv fn form_part(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, 
                 .Up { .. } => .Send(form_msg(.Release { form, inside: e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h, x: e.x, y: e.y, mods: e.mods }))
                 .Cancel => .Send(form_msg(.Release { form, inside: false, x: 0.0, y: 0.0, mods: e.mods }))
                 .Move => if wants.moves && can { .Send(form_msg(.Mouse { form, control: .Some(id), what: .Move, button: 0, x: e.x, y: e.y, mods: e.mods })) } else { .Pass }
-                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Key { key, .. } => form_key_reply(form,key,e.mods)
                 .Text { text } => form_letter_reply(form,text,e.mods)
                 _ => .Pass
             }
@@ -461,7 +461,7 @@ priv fn form_text_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: ma
         match move e.kind {
             .Focus => .Send(form_msg(.Focused { form, control: id }))
             .Text { text } => if (part.wants.keys || (e.mods.opt && f.has_letter(first_char(text) ?? ' '))) && !c.is_locked { form_letter_reply(form,text,e.mods) } else { .Pass }
-            .Key { key, .. } => if form_takes_key(part,key,e.mods) || (e.mods.opt && key is .Char { ch } && f.has_letter(ch)) { form_key_reply(form,key,e.mods,"") } else { .Pass }
+            .Key { key, .. } => if form_takes_key(part,key,e.mods) || (e.mods.opt && key is .Char { ch } && f.has_letter(ch)) { form_key_reply(form,key,e.mods) } else { .Pass }
             _ => .Pass
         }
     }
@@ -579,7 +579,7 @@ priv fn form_tabs(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView,
                     v.on_input() { move e =>
                         match move e.kind {
                             .Down { button, .. } => if can && button == .Left { .Send(form_msg(.Act { form, control: .Some(id), act: .Tab(tab.index) })) } else { .Take }
-                            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                            .Key { key, .. } => form_key_reply(form,key,e.mods)
                             .Text { text } => form_letter_reply(form,text,e.mods)
                             _ => .Pass
                         }
@@ -645,7 +645,7 @@ priv fn form_stepper(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartVi
             match move e.kind {
                 .Down { button, .. } => if can && button == .Left { .Send(form_msg(.Hold { form, control: id, up })) } else { .Take }
                 .Up { .. } | .Cancel => .Send(form_msg(.LetGo))
-                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Key { key, .. } => form_key_reply(form,key,e.mods)
                 _ => .Pass
             }
         }
@@ -720,7 +720,7 @@ priv fn form_scroll_bar(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: m
                     }
                     .Move => if g.macros.forms.thumb.is_some() { .Send(form_msg(.Slide(at))) } else { .Pass }
                     .Up { .. } | .Cancel => .Send(form_msg(.SlideEnd))
-                    .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                    .Key { key, .. } => form_key_reply(form,key,e.mods)
                     _ => .Pass
                 }
             }
@@ -795,7 +795,7 @@ priv fn form_rows(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_fo
                     v.on_input() { move e =>
                         match move e.kind {
                             .Down { button, clicks } => if can && button == .Left { .Send(form_msg(.Row { form, control: id, row: at, mods: e.mods, clicks })) } else { .Pass }
-                            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                            .Key { key, .. } => form_key_reply(form,key,e.mods)
                             .Text { text } => form_letter_reply(form,text,e.mods)
                             _ => .Pass
                         }
@@ -905,7 +905,7 @@ priv fn form_title(mut v: ui.View<Msg>, p: Paint, form: u32, words: str) {
             .Down { button, .. } => if button == .Left { .Send(form_msg(.Grab { form, x, y })) } else { .Take }
             .Move => .Send(form_msg(.Drag { form, x, y }))
             .Up { .. } | .Cancel => .Send(form_msg(.Drop(form)))
-            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+            .Key { key, .. } => form_key_reply(form,key,e.mods)
             .Text { text } => form_letter_reply(form,text,e.mods)
             _ => .Pass
         }
@@ -944,7 +944,7 @@ priv fn form_window(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, page: Paint)
         v.on_input() { move e =>
             match move e.kind {
                 .Down { .. } | .Wheel { .. } => .Take
-                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Key { key, .. } => form_key_reply(form,key,e.mods)
                 .Text { text } => form_letter_reply(form,text,e.mods)
                 _ => .Pass
             }

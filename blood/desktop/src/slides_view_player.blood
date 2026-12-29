@@ -17,16 +17,12 @@ struct SlideChange {
     duration: f64,
 }
 
-/// A sound to play at a moment, or a video.
-struct SlideCue { at: f64, sound: Option<slide_motion.Sound> = .None, shape: str = "" }
-
 struct SlidePlayer {
     act: Option<SlideAct> = .None,
     change: Option<SlideChange> = .None,
     /// When the slide was there completely.
     arrived: f64 = 0.0,
     is_still: bool = false,
-    cues: Vec<SlideCue> = [],
     /// Something started or ran since the last frame, so its end has yet to be drawn.
     has_run: bool = false,
     changes: u64 = 0,
@@ -43,7 +39,6 @@ fn SlidePlayer.enter(mut p: SlidePlayer, scene: SlideScene, back: bool, now: f64
     p.change = .None
     if back { return }
     if scene.transition is .Some(own) {
-        if own.sound is .Some(sound) { p.cues.push(SlideCue { at: now, sound: .Some(sound.clone()) }) }
         if own.kind is .Some(kind) && own.duration > 0.0 {
             p.changes += 1
             p.change = .Some(SlideChange {
@@ -65,19 +60,8 @@ priv fn SlidePlayer.begin(mut p: SlidePlayer) {
 priv fn SlidePlayer.next(mut p: SlidePlayer, now: f64) -> bool {
     let .Some(act) = std.mem.take(mut p.act) else { return false }
     let step = act.playing.next(act.scene.timeline,now)
-    p.cue(act.scene.timeline,step,now)
     p.act = .Some(act)
     step.is_some()
-}
-
-/// Notes the sounds of a step.
-priv fn SlidePlayer.cue(mut p: SlidePlayer, timeline: slide_motion.Timeline, place: Option<slide_motion.StepPlace>, now: f64) {
-    let .Some(at) = place else { return }
-    let .Some(step) = timeline.step(at) else { return }
-    for effect in step.effects {
-        if effect.sound is .Some(sound) { p.cues.push(SlideCue { at: now+effect.begin, sound: .Some(sound.clone()) }) }
-        if effect.command is .Some(.Play(_)) { p.cues.push(SlideCue { at: now+effect.begin, shape: effect.shape.clone() }) }
-    }
 }
 
 /// Ends the transition. Returns whether there was one.
@@ -101,7 +85,7 @@ fn SlidePlayer.back(mut p: SlidePlayer) -> bool {
     let .Some(act) = std.mem.take(mut p.act) else { return false }
     let moved = act.playing.back(act.scene.timeline)
     p.act = .Some(act)
-    if moved { p.has_run = true; p.cues = [SlideCue { at: 0.0, sound: .Some(.Stop) }] }
+    if moved { p.has_run = true }
     moved
 }
 
@@ -111,7 +95,6 @@ fn SlidePlayer.press(mut p: SlidePlayer, shape: str, now: f64) -> bool {
     p.has_run = true
     let .Some(act) = std.mem.take(mut p.act) else { return false }
     let step = act.playing.trigger(act.scene.timeline,slide_motion.Cause.click(shape),now)
-    p.cue(act.scene.timeline,step,now)
     p.act = .Some(act)
     step.is_some()
 }

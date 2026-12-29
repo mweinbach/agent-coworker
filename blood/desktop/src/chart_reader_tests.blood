@@ -8,8 +8,6 @@ priv fn chart_chat(finalized: bool = false) -> State {
     s.running = if finalized { "" } else { "run" }
     s.drawer = false
     s.side = false
-    s.error = ""
-    s.info = ""
     if finalized { s.feed.record("run","answer",.Agent,"Cowork",REVIEW_FENCES,"",true) }
     else { s.feed.stream("run","answer",.Agent,REVIEW_FENCES) }
     s

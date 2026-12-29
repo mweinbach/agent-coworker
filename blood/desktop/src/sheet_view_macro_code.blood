@@ -263,8 +263,6 @@ priv fn State.save_code(mut s: State, more: str) -> bool needs { drawing_fonts.F
     true
 }
 
-fn State.save_open_code(mut s: State) needs { drawing_fonts.FontFiles } { let _ = s.save_code("") }
-
 /// Shows a module, after its password when it has one.
 fn State.show_code(mut s: State, module: str, line: u32) {
     let known = s.sheet.macros.coder.known.clone()
@@ -340,7 +338,7 @@ fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFi
         }
         .Step(forward) => s.sheet.macros.coder.step(forward,false)
         .AllowUnsigned => { s.sheet.macros.coder.may_unsign = true; s.sheet.focus_on = code_focus() }
-        .Save => s.save_open_code()
+        .Save => { let _ = s.save_code("") }
         .SaveAnd(then) => {
             s.sheet.macros.coder.ask = .None
             if s.save_code("") { s.leave_code(move then) }

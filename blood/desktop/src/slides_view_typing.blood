@@ -39,7 +39,7 @@ fn SlideTyping.typed(t: SlideTyping) -> SlideTyped { SlideTyped { of: t.of.clone
 
 fn Slides.begin_typing(mut d: Slides, shape: str, cell: Option<slide_files.CellPlace>, is_new: bool) {
     d.selected = [shape.clone()]
-    d.ask(.Begin { slide: d.current.clone(), of: slide_files.WordsOf { shape: shape.clone(), cell }, at: d.place(), is_new })
+    d.ask(.Begin { slide: d.current.clone(), of: slide_files.WordsOf { shape: shape.clone(), cell }, is_new })
 }
 
 fn Slides.type_in_selected(mut d: Slides) -> bool {
@@ -297,7 +297,6 @@ fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, held: ui.Mods) {
         return
     }
     if far && !(key is .Char { .. }) || !far && !(key is .Tab) {
-        let old = t.focus
         let goal = t.goal
         let moved = true
         t.goal = .None
@@ -310,7 +309,7 @@ fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, held: ui.Mods) {
             .End => t.focus = if far { t.text.len() } else { para_end }
             _ => moved = false
         }
-        if moved { if !m.shift { t.anchor = t.focus }; t.letters = false; let _ = old; d.typing = .Some(t); return }
+        if moved { if !m.shift { t.anchor = t.focus }; t.letters = false; d.typing = .Some(t); return }
     }
     match key {
         .Escape => { d.typing = .Some(t); d.act(.Escape); return }

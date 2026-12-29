@@ -128,9 +128,7 @@ fn State.press_slicer(mut s: State, i: u64, px: f64, py: f64, mods: ui.Mods) -> 
         .Several => s.sheet.slicers.several = if s.sheet.slicers.several == name { "" } else { name }
         .Clear => { let _ = s.sheet_change(slice_op(name).flag("clear",true).done()) }
         .Level => {
-            let r = s.sheet.in_grid(s.sheet.drawing_frame_at(i))
             s.popup = Popup { key: "sheet-slicer-level", at: ui.Rect.new(s.sheet.corner.0+s.sheet.pointer.0,s.sheet.corner.1+s.sheet.pointer.1+4.0,0.0,0.0), items: level_items(slicer) }
-            let _ = r
         }
         .Bar => {
             let (_,_,at) = s.sheet.slicer_reach(i,slicer)

@@ -118,9 +118,6 @@ fn State.take_sheet_back(mut s: State) {
     if s.sheet.save.stale { s.read_sheet_again() }
 }
 
-/// Gives up what wasn't saved, and closes the tab.
-fn State.discard_sheet(mut s: State) { s.forget_preview() }
-
 /// Does something with the workbook of a request, which can be in a tab that doesn't show.
 fn State.with_sheet(mut s: State, id: u64, body: |mut State| -> ()) {
     if s.sheet.id == id { body(mut s); return }

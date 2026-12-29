@@ -39,12 +39,12 @@ struct SlideTask { deck: u64, ask: SlideAsk }
 struct SlideReply { deck: u64, answer: SlideAnswer }
 
 enum SlideAsk {
-    Open { name: str, bytes: Vec<u8>, password: Option<str> },
+    Open { bytes: Vec<u8>, password: Option<str> },
     Change { ops: Vec<std.json.Value>, files: Vec<(str,Vec<u8>)>, at: DeckPlace, tag: str, then: SlideThen },
     /// Undo, or redo.
-    Step { back: bool, at: DeckPlace },
+    Step { back: bool },
     /// Starts to type in a shape or cell.
-    Begin { slide: str, of: slide_files.WordsOf, at: DeckPlace, is_new: bool },
+    Begin { slide: str, of: slide_files.WordsOf, is_new: bool },
     /// Ends typing. Without a text, what was typed is left out.
     End { slide: str, typed: Option<SlideTyped>, drop: bool, at: DeckPlace },
     /// Formats some of the words that are typed.
@@ -347,7 +347,7 @@ fn OpenDeck.write(mut d: OpenDeck, slide: str, typed: SlideTyped) needs { drawin
 fn SlideDesk.answer(mut d: SlideDesk, deck: u64, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles, std.sys.Fs } {
     d.showing = deck
     match move ask {
-        .Open { name, bytes, password } => return d.open_file(deck,name,bytes,password)
+        .Open { bytes, password } => return d.open_file(deck,bytes,password)
         .Load { path, goal, folder } => {
             let taken = if d.decks.get_view(deck) is .Some(o) { o.ed.deck.package.size_at_most() } else { 0 }
             let room = MAX_SLIDES_FILE-std.num.min(taken,MAX_SLIDES_FILE)
@@ -401,7 +401,7 @@ fn file_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError 
     match move bytes { .Ok(b) => b, .Err(e) => fail e }
 }
 
-fn SlideDesk.open_file(mut d: SlideDesk, number: u64, name: str, bytes: [u8], password: Option<str>) -> SlideAnswer needs { drawing_fonts.FontFiles } {
+fn SlideDesk.open_file(mut d: SlideDesk, number: u64, bytes: [u8], password: Option<str>) -> SlideAnswer needs { drawing_fonts.FontFiles } {
     let _ = d.decks.remove(number)
     let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(d.book.clone()))
     let opened = if password is .Some(word) {
@@ -418,7 +418,6 @@ fn SlideDesk.open_file(mut d: SlideDesk, number: u64, name: str, bytes: [u8], pa
         match move first { .Ok(o) => o, .Err(e) => return refused(e) }
     }
     let presentations.Opened { deck, notes, is_old, .. } = opened
-    let _ = name
     d.take(number,slide_edit.Editor.new(deck,drawer),notes,is_old)
 }
 
@@ -467,17 +466,15 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             o.settle(mut d.count,[])?
             .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
         }
-        .Step { back, at } => {
+        .Step { back } => {
             o.untype()
             let .Some(step) = (if back { o.undo.try_pop() } else { o.redo.try_pop() }) else { return .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] } }
             let place = step.at.clone()
             let .Some(other) = o.go(move step) else { fail office_files.Error { message: "This can't be undone anymore." } }
             if back { o.redo.push(move other) } else { o.undo.push(move other) }
-            let _ = at
             .Changed { facts: o.facts(), at: .Some(place), then: .Nothing, made: [] }
         }
-        .Begin { slide, of, at, is_new } => {
-            let _ = at
+        .Begin { slide, of, is_new } => {
             let .Some((part,index)) = o.part_of(slide) else { fail office_files.Error { message: "The slide is gone." } }
             let options = slide_layout.DrawOptions { prompts: true, words: .Some(of.clone()) }
             let drawn = o.ed.drawer.draw(mut o.ed.deck,part,o.ed.deck.first_number()+index,options)?
@@ -697,7 +694,7 @@ fn SlideDesk.draw(mut d: SlideDesk, mut o: OpenDeck, want: DrawWant) -> DrawnVie
         match move drawn {
             .Ok(slide) => {
                 out.picture = d.paint(mut o.ed.drawer,slide.page,want.width)
-                if want.typed is .Some(typed) && slide.words is .Some(words) { out.lines = d.lines_of(mut o,want,typed,part,slide,words) }
+                if want.typed is .Some(typed) && slide.words is .Some(words) { out.lines = slide_typed_lines(mut o,want,typed,part,slide,words) }
                 out.shapes = slide.shapes
                 out.words = slide.words
             }
@@ -755,8 +752,7 @@ fn bullets_of(w: slide_files.Words) -> Vec<u64> {
 }
 
 /// Finds the lines of the typed words. Empty lines draw nothing, so a second layout with letters in them tells where they are.
-fn SlideDesk.lines_of(d: SlideDesk, mut o: OpenDeck, want: DrawWant, typed: SlideTyped, part: str, slide: slide_layout.DrawnSlide, words: slide_files.Words) -> Vec<SlideLine> needs { drawing_fonts.FontFiles } {
-    let _ = d
+priv fn slide_typed_lines(mut o: OpenDeck, want: DrawWant, typed: SlideTyped, part: str, slide: slide_layout.DrawnSlide, words: slide_files.Words) -> Vec<SlideLine> needs { drawing_fonts.FontFiles } {
     let (full,fake) = stand_ins(words.text)
     if fake.is_empty() { return slide_lines(own_letters(letters_of(slide,typed.of.shape),slide,typed.of,words.area),words.text,bullets_of(words),[]) }
     let before = o.ed.version()

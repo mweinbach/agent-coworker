@@ -126,7 +126,7 @@ fn form_place(text: str, place: u64) -> u64 {
     let was_return = false
     for c in text.chars() {
         if was_return && c != '\n' { passed += 1 }
-        if passed >= place && !(was_return && c == '\n' && passed < place) { return count }
+        if passed >= place { return count }
         was_return = c == '\r'
         if !was_return { passed += utf8_len(c) }
         count += 1

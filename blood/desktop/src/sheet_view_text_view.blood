@@ -292,9 +292,7 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             let high = look.size*1.25
             let at_y = y+(look.row-high)/2.0
             if look.is_hidden {
-                let dots = ""
-                for _ in 0..std.num.min(chars_in(text[row.0..row.1]),200) { dots.push("•") }
-                for d in 0..chars_in(dots) { let _ = v.paint_text("•",ui.PaintText { at: ui.Rect.new(start+d.to_f32()*each,at_y,each+2.0,high), color: look.ink, font: face }) }
+                for d in 0..std.num.min(chars_in(text[row.0..row.1]),200) { let _ = v.paint_text("•",ui.PaintText { at: ui.Rect.new(start+d.to_f32()*each,at_y,each+2.0,high), color: look.ink, font: face }) }
             } else {
                 let pen = PanePen { y: at_y, high, right: look.w, each, color: look.ink }
                 if colored {

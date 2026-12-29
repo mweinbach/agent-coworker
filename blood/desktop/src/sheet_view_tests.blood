@@ -167,7 +167,7 @@ test "a change that is refused behind another tab stays and says so" {
     assert s.sheet.notice == "" && s.parked_edits() == BUDGET_PATH
     s.act(.Rail(.Close(.File(BUDGET_PATH))))
     assert s.sheet.id == id && s.sheet.ask is .Leave && s.sheet.save.stuck
-    s.discard_sheet()
+    s.forget_preview()
     assert !s.pending_file_changes() && !s.chrome.rail.contains(.File(BUDGET_PATH))
 }
 

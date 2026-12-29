@@ -206,7 +206,7 @@ fn State.got_slides(mut s: State, q: Pending, status: u16, move body: Vec<u8>) {
 fn Slides.load(mut d: Slides, move bytes: Vec<u8>) {
     d.file.problem = ""
     d.file.bytes = bytes.clone()
-    d.ask(.Open { name: last_name(d.file.path), bytes, password: .None })
+    d.ask(.Open { bytes, password: .None })
 }
 
 fn State.slides_result(mut s: State, p: Pending, v: std.json.Value) {
@@ -365,7 +365,7 @@ fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
             if word == "" || s.slides.file.bytes.is_empty() { return }
             s.slides.file.wrong = false
             s.slides.file.loading = true
-            s.slides.ask(.Open { name: last_name(s.slides.file.path), bytes: s.slides.file.bytes.clone(), password: .Some(word) })
+            s.slides.ask(.Open { bytes: s.slides.file.bytes.clone(), password: .Some(word) })
         }
         .EditAnyway => {
             s.slides.file.unguarded = true

@@ -312,8 +312,8 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .HideSlides(hidden) => d.run([slide_op("hide_slide",id,[("hidden",loose.flag(hidden))]) for id in d.chosen()])
         .MoveSlide(back) => d.move_slide(back)
         .MoveSlides(to) => d.move_slides(to)
-        .Undo => if d.facts.can_undo { d.ask(.Step { back: true, at: d.place() }) }
-        .Redo => if d.facts.can_redo { d.ask(.Step { back: false, at: d.place() }) }
+        .Undo => if d.facts.can_undo { d.ask(.Step { back: true }) }
+        .Redo => if d.facts.can_redo { d.ask(.Step { back: false }) }
         .Stage(e) => d.stage_event(move e)
         .Resume { of, anchor, focus } => { d.resume = .Some((anchor,focus)); d.begin_typing(of.shape,of.cell,false) }
         .NotesText(text) => if d.notes.slide != "" { d.notes.type_text(text) }
@@ -768,7 +768,7 @@ fn Slides.refresh(mut d: Slides) {
     if !d.is_open() || d.facts.slides.is_empty() { return }
     // An edit on its way changes the picture anyway.
     if d.waiting == 0 && !d.drawing && d.has_slide() { d.ask_view() }
-    if d.waiting > 0 || !d.asked_thumbs.is_empty() && d.asked_thumbs.len() >= THUMBS_IN_HAND { return }
+    if d.waiting > 0 || d.asked_thumbs.len() >= THUMBS_IN_HAND { return }
     let here = d.index()
     let (first,end): (u64,u64) = if d.list is .Some(list) { let at = list.shown(); (at.first,at.end) } else { (0,0) }
     let kept: Vec<(str,SlideThumb)> = []

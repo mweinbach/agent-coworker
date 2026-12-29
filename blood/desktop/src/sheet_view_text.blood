@@ -263,13 +263,6 @@ fn line_at(text: str, at: u64) -> u64 {
     n
 }
 
-/// The byte of a column in a line, or its end.
-fn byte_of_column(text: str, line: (u64,u64), column: u64) -> u64 {
-    let at = line.0
-    for _ in 0..column { if at >= line.1 { return line.1 } else { at = next_char(text,at) } }
-    std.num.min(at,line.1)
-}
-
 fn next_char(text: str, at: u64) -> u64 {
     let i = at+1
     while i < text.len() && text.byte(i) & 0xc0 == 0x80 { i += 1 }

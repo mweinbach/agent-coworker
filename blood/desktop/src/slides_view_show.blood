@@ -111,7 +111,7 @@ fn Slides.take_scene(mut d: Slides, move scene: SlideScene, move parts: Option<S
 
 fn SlideShow.scene(own: SlideShow, want: SceneWant) -> Option<u64> { own.ready.find_index { scene => scene.want == want } }
 
-/// Asks for the slides that are needed now and next. Returns whether the first is there.
+/// Asks for the slides that are needed now and next.
 priv fn Slides.ask_scenes(mut d: Slides, wants: Vec<SceneWant>) {
     for want in wants {
         if d.show.scene(want).is_some() || d.show.asked.contains(want) { continue }
@@ -196,7 +196,6 @@ fn Slides.play(mut d: Slides, now: f64) -> bool {
     if d.show.kind == .Off { return true }
     if d.show.player.tick(now) { d.show.stale = true }
     if d.show.kind == .Full && d.show.player.due() is .Some(due) && now >= due { d.advance(true,now); if d.show.kind == .Off { return true } }
-    d.show.player.cues = []
     if d.show.stale && !d.show.drawing && d.show.player.want(now,d.show_pixels()) is .Some(want) {
         d.show.stale = want.is_moving
         d.show.drawing = true

@@ -139,3 +139,38 @@ test "every field has a name for a screen reader" {
         }
     }
 }
+
+/// Presses and lets go in the middle of the control.
+priv fn Walk.click(mut a: Walk, mut s: State, id: ui.Id) needs { ui.WindowHost } {
+    let .Some(at) = a.w.rect_of(id) else { assert false; return }
+    let (x,y) = (at.x+at.w*0.4,at.y+at.h*0.6)
+    a.w.input_with(mut s,.Down { x, y },draw,on_scene)
+    a.settle(mut s)
+    a.w.input_with(mut s,.Move { x: x+30.0, y: y+20.0 },draw,on_scene)
+    a.settle(mut s)
+    a.w.input_with(mut s,.Up { x: x+30.0, y: y+20.0 },draw,on_scene)
+    a.settle(mut s)
+}
+
+test "a PDF has a ring only for who came with the keyboard" {
+    provide { ui.WindowHost, std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("scene")
+        assert s.pdf_scene("pdf-preview")
+        let desk = PdfScene {}
+        let a = Walk.new(mut s)
+        for _ in 0..6 { if !desk.step(mut s,"pdf-preview",a.w,1.0,[]) { break }; a.settle(mut s) }
+        let pages = pdf_root(s).child("pages")
+        a.click(mut s,pages)
+        // The keyboard comes to the pages a moment after the press.
+        a.w.input_with(mut s,.Focus { id: pages },draw,on_scene)
+        a.settle(mut s)
+        assert a.w.focused() == pages && s.keys.shown == pages && !s.keys.ringed
+        a.press(mut s,.Char { ch: 'c' },ui.Mods { cmd: true })
+        assert !s.keys.ringed
+        a.press(mut s,.Tab)
+        a.press(mut s,.Tab,BACK)
+        assert a.w.focused() == pages && s.keys.ringed
+        a.click(mut s,pages)
+        assert !s.keys.ringed
+    }
+}

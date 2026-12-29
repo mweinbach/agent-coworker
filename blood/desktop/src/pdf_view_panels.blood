@@ -14,7 +14,7 @@ fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
         if d.is_editing || d.is_dirty() || d.is_stale || d.error != "" { pdf_edit_bar(d,mut v,p); hairline(mut v,"edit-line",p) }
         pdf_notices(d,mut v,p)
         if d.picked is .Some(picked) { if d.note(picked) is .Some(note) { pdf_note_bar(picked,note,mut v,p); hairline(mut v,"note-line",p) } }
-        pdf_pages(d,mut v,p)
+        pdf_pages(d,mut v,p,s.pages.ease.mark)
         if s.file_shown() { pdf_keys(d,mut v,s.screen == .Preview) }
     }
 }
@@ -138,8 +138,10 @@ priv fn pdf_note_bar(picked: PdfPicked, note: pdf_tools.PageNote, mut v: ui.View
     }
 }
 
-priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
+priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint, mark: u32) {
     let spots = d.shown(0.0)
+    let grounds = d.grounds(spots,mark)
+    let veils: Vec<ui.PaintRect> = []
     v.stack("pages",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.well), clip_children: true }) }) { mut v =>
         for spot in spots { paper_sheet(mut v,spot,d.pane) }
         for i in 0..d.strips.len() {
@@ -150,10 +152,29 @@ priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
                 let k = d.scale/strip.piece.scale
                 let at = ui.Rect.new(spot.x.to_f32(),(spot.y+(strip.piece.row*PDF_STRIP).to_f64()*k).to_f32(),(strip.width.to_f64()*k).to_f32(),(strip.height.to_f64()*k).to_f32())
                 if at.y >= d.pane.h || at.y+at.h <= 0.0 { continue }
-                put_at(mut v,"strip-$i",at) { mut v => v.image("strip",ui.Size { w: at.w, h: at.h },strip.image); v.decorative() }
+                put_at(mut v,"strip-$i",at) { mut v =>
+                    // The paper once more, because a strip of another zoom may still lie below, then what is chosen, then the ink.
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,0.0,at.w,at.h), fill: ui.Color.from_rgb(0xffffff,1.0) })
+                    for g in grounds {
+                        if g.page != spot.index || g.at.y >= at.y+at.h || g.at.y+g.at.h <= at.y { continue }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(g.at.x-at.x,g.at.y-at.y,g.at.w,g.at.h), fill: ui.Color.from_rgb(g.rgb,1.0), radius: g.radius })
+                    }
+                    v.image("strip",ui.Size { w: at.w, h: at.h },strip.image)
+                    v.decorative()
+                }
+                for g in grounds {
+                    let (top,low) = (std.num.max(g.at.y,at.y),std.num.min(g.at.y+g.at.h,at.y+at.h))
+                    if g.page != spot.index || top >= low { continue }
+                    for (x,w) in strip.cover.hidden_in((g.at.x-at.x).to_f64()/k,(top-at.y).to_f64()/k,g.at.w.to_f64()/k,(low-top).to_f64()/k) {
+                        veils.push(ui.PaintRect { at: ui.Rect.new(at.x+(x*k).to_f32(),top,(w*k).to_f32(),low-top), fill: veil_of(g.rgb) })
+                    }
+                }
             }
         }
-        v.stack("marks",ui.Box { h: .Fill }) { mut v => for spot in spots { pdf_fields(d,spot,mut v,p); pdf_marks(d,spot,mut v,p) } }
+        v.stack("marks",ui.Box { h: .Fill }) { mut v =>
+            for veil in veils { let _ = v.paint_rect(veil) }
+            for spot in spots { pdf_fields(d,spot,mut v,p); pdf_marks(d,spot,mut v,p) }
+        }
         for spot in spots { pdf_field_text(d,spot,mut v,p) }
         for spot in spots { pdf_pins(d,spot,mut v,p) }
         scroll_thumb(d.pane,d.top,d.whole_height,mut v,p)
@@ -162,7 +183,7 @@ priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
     v.on_input() { move e => match e.kind {
         .Down { button, clicks } => match button {
             .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.pane.h.to_f64() { .Send(.Pdf(.ScrollTo(thumb_target(d.pane,d.whole_height,e.y)))) } else { .Send(.Pdf(.Press { x: e.x, y: e.y, clicks, extends: e.mods.shift })) }
-            .Right => .Send(.Popup(.Open(Popup { key: "context pdf", at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0), items: pdf_context(d) })))
+            .Right => .Send(.Pdf(.Menu { x: e.x, y: e.y, at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0) }))
             _ => .Pass
         }
         .Move => if d.press.is_some() { .Send(.Pdf(.Drag { x: e.x, y: e.y })) } else {
@@ -171,15 +192,16 @@ priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
         }
         .Up { .. } | .Cancel => if d.press.is_some() { .Send(.Pdf(.Release)) } else { .Pass }
         .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Pdf(.Pinch { by: 0.0-dy/200.0, x: e.x, y: e.y })) } else { .Send(.Pdf(.Scroll { dx, dy })) }
-        .Key { key: .F { n: 10 }, .. } if e.mods.shift => .Send(.Popup(.Open(Popup { key: "context pdf", at: ui.Rect.new(e.rect.x+e.rect.w*0.4,e.rect.y+e.rect.h*0.3,0.0,0.0), items: pdf_context(d) })))
+        .Key { key: .F { n: 10 }, .. } if e.mods.shift => .Send(.Popup(.Open(Popup { key: "context pdf", at: ui.Rect.new(e.rect.x+e.rect.w*0.4,e.rect.y+e.rect.h*0.3,0.0,0.0), items: pdf_context(d,.None) })))
         .Key { key, .. } => if pdf_key(d,key,e.mods) is .Some(a) { .Send(.Pdf(a)) } else { .Pass }
         _ => .Pass
     } }
 }
 
-fn pdf_context(d: PdfDoc) -> Vec<MenuItem> {
+/// The menu of the pages. `link` is what is under the pointer.
+fn pdf_context(d: PdfDoc, link: Option<pdf_tools.LinkTarget>) -> Vec<MenuItem> {
     let off = d.range.is_none()
-    [
+    let out: Vec<MenuItem> = [
         MenuItem { label: "Copy", icon: "copy", keys: "⌘C", disabled: off, msg: .Pdf(.Copy) },
         MenuItem { label: "Select all", icon: "text-wrap", keys: "⌘A", msg: .Pdf(.All) },
         MenuItem { label: "Highlight", icon: "highlighter", group: .Some(""), disabled: off, msg: .Pdf(.Mark(.Highlight)) },
@@ -187,6 +209,8 @@ fn pdf_context(d: PdfDoc) -> Vec<MenuItem> {
         MenuItem { label: "Strike through", icon: "strikethrough", disabled: off, msg: .Pdf(.Mark(.Strike)) },
         MenuItem { label: "Add a note", detail: "Then click the page", icon: "message-square", msg: .Pdf(.NoteTool) },
     ]
+    if link is .Some(.Url(url)) { out.insert(1,MenuItem { label: "Copy link", icon: "link", msg: .Pdf(.CopyLink(url.clone())) }) ?? return out }
+    out
 }
 
 priv fn pdf_marks(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
@@ -195,25 +219,9 @@ priv fn pdf_marks(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
         let _ = v.paint_text("This page could not be drawn.",ui.PaintText { at: ui.Rect.new(spot.x.to_f32()+16.0,spot.y.to_f32()+24.0,spot.w.to_f32()-32.0,20.0), font: font(13.0,0), color: ui.Color.from_rgb(0xb3261e,1.0) })
     }
     let .Some(layer) = d.layer_of(spot.index) else { return }
-    if d.range is .Some(r) && spot.index >= r.from.page && spot.index <= r.to.page {
-        for line in layer.lines(if spot.index == r.from.page { r.from.at } else { 0 },if spot.index == r.to.page { r.to.at } else { std.u64.MAX }) {
-            let _ = v.paint_rect(ui.PaintRect { at: pdf_place(d,spot,line,0.0), fill: wash_of(.Selected,p) })
-        }
-    }
-    if d.find is .Some(find) {
-        // The hits are sorted, and a document can have many.
-        let lo: u64 = 0
-        let hi = find.found.len()
-        while lo < hi { let mid = (lo+hi)/2; if find.found[mid].page < spot.index { lo = mid+1 } else { hi = mid } }
-        for i in lo..find.found.len() {
-            let hit = find.found[i]
-            if hit.page != spot.index { break }
-            let here = i == find.at
-            for line in layer.lines(hit.from,hit.to) {
-                let at = pdf_place(d,spot,line,1.0)
-                if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
-                let _ = v.paint_rect(ui.PaintRect { at, fill: wash_of(if here { .Current } else { .Found },p), radius: 2.0, border_w: if here { 1.0 } else { 0.0 }, border_color: p.accent })
-            }
+    if d.find is .Some(find) && find.at < find.found.len() && find.found[find.at].page == spot.index {
+        for line in layer.lines(find.found[find.at].from,find.found[find.at].to) {
+            let _ = v.paint_rect(ui.PaintRect { at: pdf_place(d,spot,line,1.0), fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: p.accent })
         }
     }
     if d.picked is .Some(picked) && picked.page == spot.index && d.note(picked) is .Some(note) && note.kind != "Text" {
@@ -253,12 +261,16 @@ priv fn pdf_keys(d: PdfDoc, mut v: ui.View<Msg>, is_alone: bool) {
     for letter in "=-0ca".chars() { if pdf_key(d,.Char { ch: letter },cmd) is .Some(a) { v.key(.Char { ch: letter },cmd,.Pdf(a)) } }
     let keys: Vec<ui.KeyIn> = [.Left,.Right,.PageUp,.PageDown,.Home,.End,.Up,.Down,.Space,.Delete,.Backspace]
     for key in keys { if pdf_key(d,key,ui.Mods {}) is .Some(a) { v.key(key,ui.Mods {},.Pdf(a)) } }
+    for key in [ui.KeyIn.Left,.Right,.Up,.Down] {
+        for m in [ui.Mods { shift: true },ui.Mods { shift: true, opt: std.os.macos(), cmd: !std.os.macos() }] { if d.reach_key(key,m) is .Some(a) { v.key(key,m,.Pdf(a)) } }
+    }
     if pdf_key(d,.Space,ui.Mods { shift: true }) is .Some(a) { v.key(.Space,ui.Mods { shift: true },.Pdf(a)) }
 }
 
 /// What a key does in the pages. All others are commands of the window.
 priv fn pdf_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
     let screen = std.num.max(d.pane.h-48.0,40.0)
+    if d.reach_key(key,m) is .Some(a) { return .Some(a) }
     if command(m) {
         let .Char { ch } = key else { return .None }
         return match if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch } {

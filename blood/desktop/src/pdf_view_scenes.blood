@@ -7,6 +7,7 @@ pdf-editing
 pdf-marks
 pdf-find
 pdf-context
+pdf-chosen
 pdf-zoomed
 pdf-leave
 pdf-changed
@@ -72,11 +73,14 @@ priv fn State.pdf_scene_does(mut s: State, name: str, step: u64) -> bool {
         ("pdf-marks",6) => s.pdf_action(.NoteTool)
         ("pdf-marks",7) => { let spot = s.pdf.doc[0].spot(0); let k = s.pdf.doc[0].scale; s.pdf_action(.Press { x: (spot.x+470.0*k).to_f32(), y: (spot.y+150.0*k).to_f32(), clicks: 1, extends: false }) }
         ("pdf-marks",8) => { s.pdf_action(.Release); s.pdf_action(.Comment("Is the deposit refundable?")) }
+        // All of the second page, whose bars have a color of their own.
+        ("pdf-chosen",1) => s.pdf_action(.All)
+        ("pdf-chosen",2) => s.pdf_action(.Go(1))
         ("pdf-find",1) => { s.pdf_action(.Find(.Open)); s.pdf_action(.Words("room")) }
         ("pdf-find",2) => s.pdf_action(.Find(.Next))
         ("pdf-context",1) => {
             s.pdf.doc[0].choose("Finch Films")
-            s.popup = Popup { key: "context pdf", at: ui.Rect.new(300.0,300.0,0.0,0.0), items: pdf_context(s.pdf.doc[0]) }
+            s.popup = Popup { key: "context pdf", at: ui.Rect.new(300.0,300.0,0.0,0.0), items: pdf_context(s.pdf.doc[0],.None) }
         }
         ("pdf-zoomed",1) => s.pdf_action(.Pinch { by: 0.7, x: 200.0, y: 200.0 })
         ("pdf-leave",2) => s.pdf_action(.Rotate)

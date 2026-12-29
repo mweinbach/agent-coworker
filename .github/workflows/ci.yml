@@ -89,11 +89,6 @@ jobs:
       - name: Install mobile dependencies
         run: bun install --cwd apps/mobile --frozen-lockfile
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          cache-scope: protocol-manifest
-
       - name: Check for tracked build artifacts
         run: |
           tracked_tsbuildinfo=$(git ls-files | grep -c '\.tsbuildinfo' || true)

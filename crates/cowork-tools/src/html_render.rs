@@ -7,6 +7,7 @@
 //! macOS) so the model can inspect a screenshot, measured height, console logs, and missing images
 //! before publishing.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use cowork_config::ensure_private_dir_sync;
+use cowork_config::sync::Mutex;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_protocol::html_render::{
     HTML_PREVIEW_TOOL_NAME, HTML_RENDER_COLUMN_WIDTH, HTML_RENDER_LAYOUT_GUIDE,
@@ -31,8 +33,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::context::{
-    BuiltinTool, HtmlPreviewRequest, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
-    assert_read_path_allowed, normalize_and_validate_args,
+    BuiltinTool, HtmlPreviewRequest, HtmlPreviewResponse, ToolError, ToolExecutionContext,
+    ToolOutput, ToolResult, assert_read_path_allowed, normalize_and_validate_args,
+    resolve_tool_path,
 };
 use crate::fs_tools::{
     is_symlink_open_error, model_supports_image_input, open_no_follow, open_read_checked,
@@ -41,6 +44,131 @@ use crate::fs_tools::{
 
 const RENDER_DIR_NAME: &str = "html-renders";
 const SESSION_INDEX_DIR_NAME: &str = "sessions";
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 16;
+const PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_ID_PREFIX: &str = "hp-";
+const MAX_CLICK_SELECTOR_CHARS: usize = 512;
+
+struct CachedPreview {
+    cowork_home: PathBuf,
+    session_id: String,
+    preview_id: String,
+    html: String,
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: VecDeque<CachedPreview>,
+    total_bytes: usize,
+}
+
+impl PreviewCache {
+    fn insert(
+        &mut self,
+        cowork_home: PathBuf,
+        session_id: String,
+        preview_id: String,
+        html: String,
+    ) {
+        let size = html.len();
+        if size > PREVIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove(&cowork_home, &session_id, &preview_id);
+        while self.entries.len() >= PREVIEW_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(size) > PREVIEW_CACHE_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.html.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.push_back(CachedPreview {
+            cowork_home,
+            session_id,
+            preview_id,
+            html,
+        });
+    }
+
+    fn get(&mut self, cowork_home: &Path, session_id: &str, preview_id: &str) -> Option<String> {
+        let pos = self.entries.iter().position(|e| {
+            e.cowork_home == cowork_home && e.session_id == session_id && e.preview_id == preview_id
+        })?;
+        let entry = self.entries.remove(pos)?;
+        let html = entry.html.clone();
+        self.entries.push_back(entry);
+        Some(html)
+    }
+
+    fn remove(&mut self, cowork_home: &Path, session_id: &str, preview_id: &str) {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.cowork_home == cowork_home && e.session_id == session_id && e.preview_id == preview_id
+        }) && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.html.len());
+        }
+    }
+
+    fn purge_sessions(&mut self, cowork_home: &Path, session_ids: &[String]) {
+        self.entries.retain(|e| {
+            let drop_it =
+                e.cowork_home == cowork_home && session_ids.iter().any(|s| s == &e.session_id);
+            if drop_it {
+                self.total_bytes = self.total_bytes.saturating_sub(e.html.len());
+            }
+            !drop_it
+        });
+    }
+}
+
+fn preview_cache() -> &'static Mutex<PreviewCache> {
+    static CACHE: LazyLock<Mutex<PreviewCache>> = LazyLock::new(Mutex::default);
+    &CACHE
+}
+
+fn is_valid_preview_id(id: &str) -> bool {
+    id.strip_prefix(PREVIEW_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn cache_preview_html(ctx: &ToolExecutionContext, html: &str) -> Option<String> {
+    let sid = ctx.session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let id = format!("{PREVIEW_ID_PREFIX}{}", Uuid::new_v4().simple());
+    preview_cache().lock().insert(
+        ctx.cowork_home.clone(),
+        sid.to_owned(),
+        id.clone(),
+        html.to_owned(),
+    );
+    Some(id)
+}
+
+pub(crate) fn lookup_cached_preview(
+    ctx: &ToolExecutionContext,
+    preview_id: &str,
+) -> ToolResult<String> {
+    let trimmed = preview_id.trim();
+    let sid = ctx.session_id.trim();
+    if sid.is_empty() || !is_valid_preview_id(trimmed) {
+        return Err(ToolError::InvalidArguments(format!(
+            "Unknown or expired `previewId` '{preview_id}'. Pass `path` or `html`, or run `html_preview` again."
+        )));
+    }
+    preview_cache()
+        .lock()
+        .get(&ctx.cowork_home, sid, trimmed)
+        .ok_or_else(|| {
+            ToolError::InvalidArguments(format!(
+                "Unknown or expired `previewId` '{preview_id}'. Pass `path` or `html`, or run `html_preview` again."
+            ))
+        })
+}
 
 /// Directory under `<cowork_home>` where published inline HTML renders are stored.
 pub fn html_renders_dir(cowork_home: &Path) -> PathBuf {
@@ -91,6 +219,9 @@ fn session_index_key(session_id: &str) -> String {
 
 /// Removes all persisted HTML renders owned by any of `session_ids`. Best-effort.
 pub fn delete_session_html_renders(cowork_home: &Path, session_ids: &[String]) {
+    preview_cache()
+        .lock()
+        .purge_sessions(cowork_home, session_ids);
     let root = html_renders_dir(cowork_home);
     let sessions_dir = root.join(SESSION_INDEX_DIR_NAME);
     for session_id in session_ids {
@@ -191,13 +322,8 @@ fn read_html_file(raw_path: &str, ctx: &ToolExecutionContext) -> ToolResult<Stri
             "Pass inline `html` (and `data:` URIs for images) instead of a local `path`. Only writable sessions may pass a local file path.".into(),
         ));
     }
-    let path = Path::new(raw_path);
-    if !path.is_absolute() {
-        return Err(ToolError::InvalidArguments(
-            "`path` must be an absolute path to a full HTML document (.html or .htm).".into(),
-        ));
-    }
-    let resolved = assert_read_path_allowed(path, ctx)?;
+    let path = resolve_tool_path(raw_path, &ctx.working_directory)?;
+    let resolved = assert_read_path_allowed(&path, ctx)?;
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
@@ -520,6 +646,46 @@ fn prepare_html_document(
     Ok(inject_bootstrap(&inlined))
 }
 
+fn resolve_prepared_html(
+    html: Option<String>,
+    path: Option<String>,
+    preview_id: Option<String>,
+    ctx: &ToolExecutionContext,
+) -> ToolResult<(String, Option<String>)> {
+    match (html, path, preview_id) {
+        (Some(inline), None, None) => Ok((prepare_html_document(Some(inline), None, ctx)?, None)),
+        (None, Some(file_path), None) => {
+            Ok((prepare_html_document(None, Some(file_path), ctx)?, None))
+        }
+        (None, None, Some(id)) => {
+            let prepared = lookup_cached_preview(ctx, &id)?;
+            Ok((prepared, Some(id.trim().to_owned())))
+        }
+        _ => Err(ToolError::InvalidArguments(
+            "Provide exactly one of `html`, `path`, or `previewId`.".into(),
+        )),
+    }
+}
+
+fn capture_summary_json(resp: &HtmlPreviewResponse, appearance: Option<&str>) -> Value {
+    let mut summary = json!({
+        "width": resp.width,
+        "contentHeight": resp.content_height,
+        "capturedHeight": resp.captured_height,
+        "consoleMessages": resp.console_messages,
+    });
+    if let Some(theme) = appearance {
+        summary["appearance"] = json!(theme);
+    }
+    if let Some(clicked) = resp.clicked {
+        summary["clicked"] = json!(clicked);
+    }
+    if !resp.missing_images.is_empty() {
+        summary["missingImages"] = json!(resp.missing_images);
+    }
+    summary
+}
+
 pub(crate) struct HtmlPreviewTool;
 
 #[async_trait]
@@ -529,7 +695,7 @@ impl BuiltinTool for HtmlPreviewTool {
     }
 
     fn description(&self) -> &str {
-        "Render a self-contained HTML page offscreen to inspect its screenshot, measured height, console output, and any missing images before calling html_render. Pass exactly one of html (inline HTML up to 512k chars) or path (absolute path to a full .html/.htm document)."
+        "Render a self-contained HTML page offscreen to inspect its screenshot, measured height, console output, and any missing images before calling html_render. Pass exactly one of html (inline HTML up to 512k chars), path (path to a full .html/.htm document, absolute or relative to the working directory), or previewId (from an earlier html_preview in this session). When iterating on a page, prefer writing it once with write, editing with edit, and passing path—or reuse previewId across appearances/clicks/html_render—instead of resending inline HTML."
     }
 
     fn input_schema(&self) -> Value {
@@ -539,13 +705,19 @@ impl BuiltinTool for HtmlPreviewTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Absolute path to a full HTML document (.html or .htm), not a fragment."
+                    "description": "Path to a full HTML document (.html or .htm), absolute or relative to the working directory."
                 },
                 "html": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": HTML_RENDER_MAX_INLINE_CHARS,
                     "description": "Full, self-contained HTML document (inline CSS and JS)."
+                },
+                "previewId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Reuse a prepared page returned by an earlier html_preview call in this session (e.g. to check another appearance, width, or click state)."
                 },
                 "width": {
                     "type": "integer",
@@ -556,7 +728,24 @@ impl BuiltinTool for HtmlPreviewTool {
                 "appearance": {
                     "type": "string",
                     "enum": ["dark", "light"],
-                    "description": "Override theme appearance for the preview capture."
+                    "description": "Override theme appearance for a single preview capture."
+                },
+                "appearances": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "enum": ["dark", "light"]
+                    },
+                    "description": "Capture multiple theme appearances in one call (e.g. [\"light\", \"dark\"]). Do not combine with appearance."
+                },
+                "click": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_CLICK_SELECTOR_CHARS,
+                    "description": "Optional CSS selector to click once after load before measuring and taking the screenshot (useful for inspecting tabs or interactive states)."
                 }
             }
         })
@@ -574,6 +763,9 @@ impl BuiltinTool for HtmlPreviewTool {
         let path = args
             .remove("path")
             .and_then(|v| v.as_str().map(str::to_owned));
+        let preview_id_arg = args
+            .remove("previewId")
+            .and_then(|v| v.as_str().map(str::to_owned));
         let width = args
             .get("width")
             .and_then(Value::as_u64)
@@ -584,70 +776,153 @@ impl BuiltinTool for HtmlPreviewTool {
             .get("appearance")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let appearances: Option<Vec<String>> = args
+            .get("appearances")
+            .and_then(Value::as_array)
+            .map(|items| {
+                let mut seen = Vec::new();
+                for item in items {
+                    if let Some(s) = item.as_str()
+                        && !seen.iter().any(|existing| existing == s)
+                    {
+                        seen.push(s.to_owned());
+                    }
+                }
+                seen
+            });
+        if appearance.is_some() && appearances.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "Provide either `appearance` or `appearances`, not both.".into(),
+            ));
+        }
+        let click_selector = args
+            .remove("click")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_owned()))
+            .filter(|s| !s.is_empty());
 
         let ctx_for_prepare = ctx.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_html_document(html, path, &ctx_for_prepare)
+        let (prepared, reused_id) = tokio::task::spawn_blocking(move || {
+            resolve_prepared_html(html, path, preview_id_arg, &ctx_for_prepare)
         })
         .await
         .map_err(|e| ToolError::Execution(e.to_string()))??;
 
+        let cached_id = reused_id.or_else(|| cache_preview_html(ctx, &prepared));
+
         let Some(bridge) = ctx.html_preview_bridge.as_ref() else {
-            return Ok(ToolOutput::Json(json!({
+            let mut out = json!({
                 "available": false,
                 "message": "html_preview is unavailable in this environment (currently macOS only). Call html_render directly with an estimated height."
-            })));
-        };
-
-        let resp = match bridge
-            .preview(HtmlPreviewRequest {
-                html: prepared,
-                width,
-                appearance,
-                measure_widths: Vec::new(),
-            })
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) if err == "unsupported_platform" => {
-                return Ok(ToolOutput::Json(json!({
-                    "available": false,
-                    "message": "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
-                })));
+            });
+            if let Some(id) = cached_id {
+                out["previewId"] = json!(id);
             }
-            Err(err) => return Err(ToolError::Execution(format!("HTML preview failed: {err}"))),
+            return Ok(ToolOutput::Json(out));
         };
 
-        let mut summary = json!({
-            "width": resp.width,
-            "contentHeight": resp.content_height,
-            "capturedHeight": resp.captured_height,
-            "consoleMessages": resp.console_messages,
-        });
-        if !resp.missing_images.is_empty() {
-            summary["missingImages"] = json!(resp.missing_images);
+        let multi_mode = appearances.is_some();
+        let targets: Vec<Option<String>> = match appearances {
+            Some(list) if !list.is_empty() => list.into_iter().map(Some).collect(),
+            _ => vec![appearance],
+        };
+
+        let mut captures: Vec<(Option<String>, HtmlPreviewResponse)> =
+            Vec::with_capacity(targets.len());
+        for target_appearance in targets {
+            let resp = match bridge
+                .preview(HtmlPreviewRequest {
+                    html: prepared.clone(),
+                    width,
+                    appearance: target_appearance.clone(),
+                    click_selector: click_selector.clone(),
+                    measure_widths: Vec::new(),
+                })
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) if err == "unsupported_platform" => {
+                    let mut out = json!({
+                        "available": false,
+                        "message": "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
+                    });
+                    if let Some(id) = cached_id {
+                        out["previewId"] = json!(id);
+                    }
+                    return Ok(ToolOutput::Json(out));
+                }
+                Err(err) => {
+                    return Err(ToolError::Execution(format!("HTML preview failed: {err}")));
+                }
+            };
+            captures.push((target_appearance, resp));
         }
 
-        if !model_supports_image_input(ctx) || resp.screenshot_png.is_empty() {
-            if !model_supports_image_input(ctx) {
+        let can_see_images = model_supports_image_input(ctx);
+        if !multi_mode {
+            let (theme, resp) = captures.into_iter().next().unwrap();
+            let mut summary = capture_summary_json(&resp, theme.as_deref());
+            if let Some(id) = cached_id {
+                summary["previewId"] = json!(id);
+            }
+            if !can_see_images || resp.screenshot_png.is_empty() {
+                if !can_see_images {
+                    summary["note"] =
+                        json!("This model does not support image input; screenshot omitted.");
+                }
+                return Ok(ToolOutput::Json(summary));
+            }
+            return Ok(ToolOutput::Content(vec![
+                ToolResultPart::Text {
+                    text: summary.to_string(),
+                },
+                ToolResultPart::Media {
+                    kind: MediaKind::Image,
+                    source: MediaSource::Base64 {
+                        mime_type: "image/png".into(),
+                        data: BASE64.encode(&resp.screenshot_png),
+                    },
+                },
+            ]));
+        }
+
+        let capture_summaries: Vec<Value> = captures
+            .iter()
+            .map(|(theme, resp)| capture_summary_json(resp, theme.as_deref()))
+            .collect();
+        let mut summary = json!({
+            "width": width,
+            "captures": capture_summaries,
+        });
+        if let Some(id) = cached_id {
+            summary["previewId"] = json!(id);
+        }
+        if !can_see_images || captures.iter().all(|(_, r)| r.screenshot_png.is_empty()) {
+            if !can_see_images {
                 summary["note"] =
                     json!("This model does not support image input; screenshot omitted.");
             }
             return Ok(ToolOutput::Json(summary));
         }
-
-        Ok(ToolOutput::Content(vec![
-            ToolResultPart::Text {
-                text: summary.to_string(),
-            },
-            ToolResultPart::Media {
+        let mut parts = vec![ToolResultPart::Text {
+            text: summary.to_string(),
+        }];
+        for (theme, resp) in captures {
+            if resp.screenshot_png.is_empty() {
+                continue;
+            }
+            let label = theme.as_deref().unwrap_or("default");
+            parts.push(ToolResultPart::Text {
+                text: format!("Preview ({label}):"),
+            });
+            parts.push(ToolResultPart::Media {
                 kind: MediaKind::Image,
                 source: MediaSource::Base64 {
                     mime_type: "image/png".into(),
                     data: BASE64.encode(&resp.screenshot_png),
                 },
-            },
-        ]))
+            });
+        }
+        Ok(ToolOutput::Content(parts))
     }
 }
 
@@ -656,7 +931,7 @@ pub(crate) struct HtmlRenderTool;
 static HTML_RENDER_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
     format!(
         "Escape hatch for bespoke self-contained HTML pages (HTML, CSS, SVG, Canvas, WebGL, Web Audio, JS) rendered inline above your reply when native inline `ui` JSX blocks (cards, stats, controls, diffs, native `<Chart>`, and `<svg>`) are not enough. \
-Pass exactly one of html or path, plus title and height. Shown automatically — do not write a reference marker in your reply. \
+Pass exactly one of html, path, or previewId (from an earlier html_preview in this session), plus title and height. Shown automatically — do not write a reference marker in your reply. \
 {HTML_RENDER_LAYOUT_GUIDE} {HTML_RENDER_THEME_GUIDE}"
     )
 });
@@ -679,13 +954,19 @@ impl BuiltinTool for HtmlRenderTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Absolute path to a full HTML document (.html or .htm), not a fragment."
+                    "description": "Path to a full HTML document (.html or .htm), absolute or relative to the working directory."
                 },
                 "html": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": HTML_RENDER_MAX_INLINE_CHARS,
                     "description": "Full, self-contained HTML document (inline CSS and JS)."
+                },
+                "previewId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Publish a prepared page returned by an earlier html_preview call in this session without resending its HTML (works in read-only sessions too)."
                 },
                 "title": {
                     "type": "string",
@@ -715,6 +996,9 @@ impl BuiltinTool for HtmlRenderTool {
         let path = args
             .remove("path")
             .and_then(|v| v.as_str().map(str::to_owned));
+        let preview_id_arg = args
+            .remove("previewId")
+            .and_then(|v| v.as_str().map(str::to_owned));
         let title = args
             .get("title")
             .and_then(Value::as_str)
@@ -735,8 +1019,8 @@ impl BuiltinTool for HtmlRenderTool {
             as u32;
 
         let ctx_for_prepare = ctx.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_html_document(html, path, &ctx_for_prepare)
+        let (prepared, _) = tokio::task::spawn_blocking(move || {
+            resolve_prepared_html(html, path, preview_id_arg, &ctx_for_prepare)
         })
         .await
         .map_err(|e| ToolError::Execution(e.to_string()))??;
@@ -1063,5 +1347,160 @@ mod tests {
                 Err(ToolError::InvalidArguments(_))
             ));
         }
+    }
+
+    struct RecordingPreviewBridge {
+        requests: Mutex<Vec<HtmlPreviewRequest>>,
+    }
+
+    #[async_trait]
+    impl crate::context::HtmlPreviewBridge for RecordingPreviewBridge {
+        async fn preview(&self, req: HtmlPreviewRequest) -> Result<HtmlPreviewResponse, String> {
+            let clicked = req.click_selector.as_ref().map(|s| s == "#tab-2");
+            let width = req.width;
+            self.requests.lock().push(req);
+            Ok(HtmlPreviewResponse {
+                width,
+                content_height: 320,
+                captured_height: 320,
+                console_messages: Vec::new(),
+                missing_images: Vec::new(),
+                screenshot_png: b"\x89PNG\r\n\x1a\n".to_vec(),
+                screenshot_width: width,
+                screenshot_height: 320,
+                heights: Vec::new(),
+                clicked,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_supports_relative_path_appearances_click_and_preview_id_reuse() {
+        let (_tmp, mut ctx) = test_ctx();
+        let bridge = std::sync::Arc::new(RecordingPreviewBridge {
+            requests: Mutex::new(Vec::new()),
+        });
+        ctx.html_preview_bridge = Some(bridge.clone());
+        let page = "<!doctype html><html><body><button id='tab-2'>Two</button></body></html>";
+        fs::create_dir_all(ctx.working_directory.join("out")).unwrap();
+        fs::write(ctx.working_directory.join("out/report.html"), page).unwrap();
+        let tools = create_builtin_tools(&ctx);
+
+        // Relative path + multiple appearances + click selector.
+        let out = tools["html_preview"]
+            .execute(
+                json!({
+                    "path": "out/report.html",
+                    "appearances": ["light", "dark"],
+                    "click": "#tab-2"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let ToolOutput::Content(parts) = out else {
+            panic!("expected multipart preview output, got {out:?}");
+        };
+        let ToolResultPart::Text { text } = &parts[0] else {
+            panic!("expected JSON summary part");
+        };
+        let summary: Value = serde_json::from_str(text).unwrap();
+        let preview_id = summary["previewId"].as_str().unwrap().to_owned();
+        assert!(preview_id.starts_with("hp-"));
+        assert_eq!(summary["captures"].as_array().unwrap().len(), 2);
+        assert_eq!(summary["captures"][0]["appearance"], "light");
+        assert_eq!(summary["captures"][0]["clicked"], true);
+        assert_eq!(summary["captures"][1]["appearance"], "dark");
+        assert_eq!(bridge.requests.lock().len(), 2);
+        assert_eq!(
+            bridge.requests.lock()[0].click_selector.as_deref(),
+            Some("#tab-2")
+        );
+
+        // Reuse previewId in html_render without resending HTML, even in read-only mode.
+        let mut ro_ctx = ctx.clone();
+        ro_ctx.read_only_role = true;
+        let rendered = tools["html_render"]
+            .execute(
+                json!({
+                    "previewId": preview_id,
+                    "title": "Report",
+                    "height": 320
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ro_ctx,
+            )
+            .await
+            .unwrap();
+        let r = extract_html_render_ref("html_render", Some(&rendered.to_json_value())).unwrap();
+        let saved = String::from_utf8(
+            read_html_render_file(&ctx.cowork_home, &r.attachment_id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(saved.contains("id='tab-2'"));
+
+        // Different session cannot reuse another session's previewId.
+        let mut other = ctx.clone();
+        other.session_id = "other-session".to_owned();
+        assert!(
+            tools["html_render"]
+                .execute(
+                    json!({
+                        "previewId": summary["previewId"],
+                        "title": "Leak",
+                        "height": 320
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    &other,
+                )
+                .await
+                .is_err()
+        );
+
+        // Combining appearance and appearances is rejected.
+        assert!(
+            tools["html_preview"]
+                .execute(
+                    json!({
+                        "html": page,
+                        "appearance": "light",
+                        "appearances": ["dark"]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    &ctx,
+                )
+                .await
+                .is_err()
+        );
+
+        // Deleting the session purges its cached previewId.
+        delete_session_html_renders(&ctx.cowork_home, std::slice::from_ref(&ctx.session_id));
+        assert!(
+            tools["html_render"]
+                .execute(
+                    json!({
+                        "previewId": summary["previewId"],
+                        "title": "Gone",
+                        "height": 320
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    &ctx,
+                )
+                .await
+                .is_err()
+        );
     }
 }

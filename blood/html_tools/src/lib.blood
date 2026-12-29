@@ -31,8 +31,31 @@ pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core
         if appearance is .Some(theme) && theme != "light" && theme != "dark" {
             fail tool_core.error("`appearance` must be dark or light.")
         }
+        let appearances: Option<Vec<str>> = if loose.member(args, "appearances") is .Some(raw_list) {
+            if !(raw_list is .List { .. }) { fail tool_core.error("`appearances` must be an array of dark/light.") }
+            let items = loose.items_of(raw_list)
+            if items.is_empty() || items.len() > 2 { fail tool_core.error("`appearances` must contain 1 or 2 entries.") }
+            let seen: Vec<str> = []
+            for item in items {
+                let .Str { value: theme } = item else { fail tool_core.error("`appearances` must contain dark or light.") }
+                if theme != "light" && theme != "dark" { fail tool_core.error("`appearances` must contain dark or light.") }
+                if !seen.contains(theme) { seen.push(theme.clone()) }
+            }
+            .Some(seen)
+        } else { .None }
+        if appearance.is_some() && appearances.is_some() {
+            fail tool_core.error("Provide either `appearance` or `appearances`, not both.")
+        }
+        let click: Option<str> = match loose.string_at(args, "click") {
+            .Some(raw) => {
+                let t = raw.trim()
+                if t == "" || std.text.char_count(t) > 512 { fail tool_core.error("`click` must be 1-512 characters.") }
+                .Some(t.clone())
+            }
+            .None => .None
+        }
         let page = prepare_document(ctx, args)?
-        return inspect(ctx, page, width.to_u32(), appearance)?
+        return inspect(ctx, page, width.to_u32(), appearance, appearances, click)?
     }
     if name != protocol.html_render.HTML_RENDER_TOOL_NAME { fail tool_core.error("Unknown HTML tool: ${name}") }
     let title = (loose.string_at(args, "title") ?? "").trim()

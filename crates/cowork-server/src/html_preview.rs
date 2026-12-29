@@ -80,6 +80,8 @@ struct HelperRequest<'a> {
     width: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     appearance: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    click_selector: Option<&'a str>,
     capture_screenshot: bool,
     measure_widths: &'a [u32],
     timeout_ms: u64,
@@ -108,6 +110,8 @@ struct HelperResponse {
     screenshot_height: u32,
     #[serde(default)]
     heights: Vec<[u32; 2]>,
+    #[serde(default)]
+    clicked: Option<bool>,
 }
 
 /// Entry point for `cowork-server __html-preview`. Must be called on the main thread before any
@@ -323,6 +327,7 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             html: &req.html,
             width: req.width,
             appearance: req.appearance.as_deref(),
+            click_selector: req.click_selector.as_deref(),
             capture_screenshot: true,
             measure_widths: &req.measure_widths,
             timeout_ms: PREVIEW_TIMEOUT_MS,
@@ -345,6 +350,7 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             screenshot_width: resp.screenshot_width,
             screenshot_height: resp.screenshot_height,
             heights: resp.heights,
+            clicked: resp.clicked,
         })
     }
 
@@ -356,6 +362,7 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             html: &html,
             width: cowork_protocol::html_render::HTML_RENDER_COLUMN_WIDTH,
             appearance: None,
+            click_selector: None,
             capture_screenshot: false,
             measure_widths: &widths,
             timeout_ms: MEASURE_TIMEOUT_MS,

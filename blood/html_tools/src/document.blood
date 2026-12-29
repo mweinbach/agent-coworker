@@ -4,16 +4,17 @@ namespace html_tools
 fn prepare_document(ctx: tool_core.Context, args: std.json.Value) -> str
     needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
     alive()?
-    let raw = match (loose.string_at(args, "html"), loose.string_at(args, "path")) {
-        (.Some(html), .None) => {
+    let raw = match (loose.string_at(args, "html"), loose.string_at(args, "path"), loose.string_at(args, "previewId")) {
+        (.Some(html), .None, .None) => {
             if html.trim().is_empty() { fail tool_core.error("`html` must not be empty.") }
             if std.text.char_count(html) > protocol.html_render.HTML_RENDER_MAX_INLINE_CHARS {
                 fail tool_core.error("`html` exceeds 512000 characters. Write the page to an .html file and pass `path` instead.")
             }
             html.clone()
         }
-        (.None, .Some(path)) => read_document(ctx, path)?
-        _ => fail tool_core.error("Provide exactly one of `html` or `path`.")
+        (.None, .Some(path), .None) => read_document(ctx, path)?
+        (.None, .None, .Some(id)) => fail tool_core.error("Unknown or expired `previewId` '${id}'. Pass `path` or `html`, or run `html_preview` again.")
+        _ => fail tool_core.error("Provide exactly one of `html`, `path`, or `previewId`.")
     }
     alive()?
     let inlined = inline_images(ctx, raw)?
@@ -42,8 +43,9 @@ fn local_allowed(ctx: tool_core.Context) -> bool {
 fn local(ctx: tool_core.Context, path: str, limit: u64) -> Vec<u8>
     needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
     alive()?
+    let lexical = tool_files.lexical_path(ctx, path)?
     let real = tool_files.read_path(ctx, path)?
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Symlink {
+    if (try std.sys.Fs.lstat(lexical)) is .Ok(st) && st.kind is .Symlink {
         fail tool_core.error("Expected a regular file without links.")
     }
     let fd = tool_files.open_checked(ctx, real)?
@@ -60,8 +62,8 @@ priv fn read_document(ctx: tool_core.Context, path: str) -> str
     if !local_allowed(ctx) {
         fail tool_core.error("Pass inline `html` (and `data:` URIs for images) instead of a local `path`. Only writable sessions may pass a local file path.")
     }
-    if !host_path.is_abs(path) || path.trim() != path || path.starts_with("//") || path.starts_with(r"\\") {
-        fail tool_core.error("`path` must be an absolute path to a full HTML document (.html or .htm).")
+    if path.trim().is_empty() || path.starts_with("//") || path.starts_with(r"\\") {
+        fail tool_core.error("`path` must point to a full HTML document (.html or .htm).")
     }
     let lower = std.text.ascii_lower_str(path)
     if !lower.ends_with(".htm") && !lower.ends_with(".html") { fail tool_core.error("`path` must resolve to a .html or .htm file.") }

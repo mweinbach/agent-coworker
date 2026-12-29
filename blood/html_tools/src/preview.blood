@@ -5,6 +5,7 @@ pub struct PreviewRequest {
     pub html: str,
     pub width: u32,
     pub appearance: Option<str> = .None,
+    pub click_selector: Option<str> = .None,
     pub measure_widths: Vec<u32> = [],
 }
 
@@ -20,6 +21,7 @@ pub struct PreviewResponse {
     pub screenshot_width: u32 = 0,
     pub screenshot_height: u32 = 0,
     pub heights: Vec<protocol.html_render.MeasuredHeight> = [],
+    pub clicked: Option<bool> = .None,
 }
 
 /// Start a fresh, isolated helper with no page privileges, network, cookies, local files or inherited
@@ -80,34 +82,21 @@ fn measure(page: str) -> Option<Vec<protocol.html_render.MeasuredHeight>>
     .Some(pairs)
 }
 
-fn inspect(ctx: tool_core.Context, page: str, width: u32, appearance: Option<str>) -> tool_core.Output
-    needs { HtmlPreview, std.tasks.Tasks, std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
-    alive()?
-    let result = scope {
+priv fn run_one_preview(page: str, width: u32, appearance: Option<str>, click: Option<str>) -> Result<PreviewResponse, str>
+    needs { HtmlPreview, std.tasks.Tasks, std.sys.Clock, tool_core.Host } {
+    scope {
         let both = std.tasks.scope_token()
         let work = fork {
             defer both.cancel()
-            HtmlPreview.preview(PreviewRequest { html: page.clone(), width, appearance: appearance.clone() })
+            HtmlPreview.preview(PreviewRequest { html: page.clone(), width, appearance: appearance.clone(), click_selector: click.clone() })
         }
         let ready = wait_for(both, PREVIEW_NS)
         let got = work.join_ok()
         if ready { got } else { Result.Err<PreviewResponse, str>("timed out") }
     }
-    alive()?
-    match result {
-        .Ok(response) => summary(response, ctx.supports_images)?
-        .Err(why) => {
-            let message = match why {
-                "unavailable" => "html_preview is unavailable in this environment (currently macOS only). Call html_render directly with an estimated height."
-                "unsupported_platform" => "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
-                _ => fail tool_core.error("HTML preview failed: ${clip(why, 512)}")
-            }
-            .Json(loose.object([("available", loose.flag(false)), ("message", loose.text(message))]))
-        }
-    }
 }
 
-priv fn summary(r: PreviewResponse, supports_images: bool) -> tool_core.Output fails { tool_core.Error } {
+priv fn capture_json(r: PreviewResponse, theme: Option<str>, supports_images: bool, include_note: bool) -> std.json.Value fails { tool_core.Error } {
     if r.width == 0 || r.width > protocol.html_render.HTML_RENDER_MAX_WIDTH || r.captured_height > protocol.html_render.HTML_RENDER_MAX_CAPTURE_HEIGHT
         || r.screenshot_png.len() > 24 * 1024 * 1024 { fail tool_core.error("HTML preview failed: invalid or oversized capture.") }
     let messages: Vec<std.json.Value> = []
@@ -120,15 +109,75 @@ priv fn summary(r: PreviewResponse, supports_images: bool) -> tool_core.Output f
     o.push("contentHeight", std.json.Value.from_u64(r.content_height.to_u64()))
     o.push("capturedHeight", std.json.Value.from_u64(r.captured_height.to_u64()))
     o.push("consoleMessages", loose.list(messages))
+    if theme is .Some(t) { o.push("appearance", loose.text(t)) }
+    if r.clicked is .Some(c) { o.push("clicked", loose.flag(c)) }
     if !r.missing_images.is_empty() {
         let missing: Vec<std.json.Value> = []
         for i in 0..std.num.min(r.missing_images.len(), 100) { missing.push(loose.text(clip(r.missing_images[i], 4_096))) }
         o.push("missingImages", loose.list(missing))
     }
-    if !supports_images { o.push("note", loose.text("This model does not support image input; screenshot omitted.")) }
-    let data = o.finish()
+    if include_note && !supports_images { o.push("note", loose.text("This model does not support image input; screenshot omitted.")) }
+    o.finish()
+}
+
+fn summary(r: PreviewResponse, supports_images: bool) -> tool_core.Output fails { tool_core.Error } {
+    let data = capture_json(r, .None, supports_images, true)?
     if !supports_images || r.screenshot_png.is_empty() { return .Json(move data) }
     .Content([.Text { text: data.encode() }, tool_core.image("image/png", std.enc.base64_str(r.screenshot_png, .Standard))])
+}
+
+priv fn unavailable_reply(why: str) -> tool_core.Output fails { tool_core.Error } {
+    let message = match why {
+        "unavailable" => "html_preview is unavailable in this environment (currently macOS only). Call html_render directly with an estimated height."
+        "unsupported_platform" => "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
+        _ => fail tool_core.error("HTML preview failed: ${clip(why, 512)}")
+    }
+    .Json(loose.object([("available", loose.flag(false)), ("message", loose.text(message))]))
+}
+
+fn inspect(ctx: tool_core.Context, page: str, width: u32, appearance: Option<str>, appearances: Option<Vec<str>>, click: Option<str>) -> tool_core.Output
+    needs { HtmlPreview, std.tasks.Tasks, std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let multi = appearances.is_some()
+    let targets: Vec<Option<str>> = match appearances {
+        .Some(list) => [Option.Some(t.clone()) for t in list]
+        .None => [appearance.clone()]
+    }
+    let captures: Vec<(Option<str>, PreviewResponse)> = []
+    for t in targets {
+        let res = run_one_preview(page, width, t.clone(), click.clone())
+        alive()?
+        match res {
+            .Ok(r) => captures.push((t.clone(), r))
+            .Err(why) => return unavailable_reply(why)?
+        }
+    }
+    if !multi {
+        let (t, r) = captures[0]
+        let data = capture_json(r, t, ctx.supports_images, true)?
+        if !ctx.supports_images || r.screenshot_png.is_empty() { return .Json(move data) }
+        return .Content([.Text { text: data.encode() }, tool_core.image("image/png", std.enc.base64_str(r.screenshot_png, .Standard))])
+    }
+    let rows: Vec<std.json.Value> = []
+    let has_img = false
+    for (t, r) in captures {
+        rows.push(capture_json(r, t, ctx.supports_images, false)?)
+        if !r.screenshot_png.is_empty() { has_img = true }
+    }
+    let o = std.json.object()
+    o.push("width", std.json.Value.from_u64(width.to_u64()))
+    o.push("captures", loose.list(rows))
+    if !ctx.supports_images { o.push("note", loose.text("This model does not support image input; screenshot omitted.")) }
+    let data = o.finish()
+    if !ctx.supports_images || !has_img { return .Json(move data) }
+    let parts: Vec<inference.ToolResultPart> = [.Text { text: data.encode() }]
+    for (t, r) in captures {
+        if r.screenshot_png.is_empty() { continue }
+        let label = t ?? "default"
+        parts.push(.Text { text: "Preview (${label}):" })
+        parts.push(tool_core.image("image/png", std.enc.base64_str(r.screenshot_png, .Standard)))
+    }
+    .Content(move parts)
 }
 
 priv fn clip(s: str, limit: u64) -> str {

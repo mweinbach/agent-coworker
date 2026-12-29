@@ -215,6 +215,8 @@ static NSString *const kCaptureHookJS =
 @property(nonatomic, copy) NSString *html;
 @property(nonatomic, assign) NSInteger width;
 @property(nonatomic, copy) NSString *appearance;
+@property(nonatomic, copy) NSString *clickSelector;
+@property(nonatomic, strong) NSNumber *clicked;
 @property(nonatomic, assign) BOOL captureScreenshot;
 @property(nonatomic, copy) NSArray<NSNumber *> *measureWidths;
 @property(nonatomic, assign) NSInteger timeoutMs;
@@ -396,9 +398,44 @@ static NSString *const kCaptureHookJS =
              completionHandler:^(id _Nullable result, NSError *_Nullable error) {
                __strong typeof(weakSelf) strong = weakSelf;
                if (strong && !strong.finished) {
-                 [strong inspectDocument];
+                 [strong maybeClickAndInspect];
                }
              }];
+}
+
+- (void)maybeClickAndInspect {
+  if (self.clickSelector.length == 0) {
+    [self inspectDocument];
+    return;
+  }
+  __weak typeof(self) weakSelf = self;
+  NSString *clickJS =
+      @"return new Promise(function(resolve){"
+      @"  try{"
+      @"    var el=document.querySelector(selector);"
+      @"    if(!el){resolve(false);return;}"
+      @"    if(typeof el.click==='function'){el.click();}"
+      @"    else{el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));}"
+      @"    setTimeout(function(){resolve(true);},80);"
+      @"  }catch(e){"
+      @"    if(Array.isArray(window.__coworkPreviewMsgs)&&window.__coworkPreviewMsgs.length<20){"
+      @"      window.__coworkPreviewMsgs.push({level:'error',text:'click selector failed: '+String(e&&e.message||e)});"
+      @"    }"
+      @"    resolve(false);"
+      @"  }"
+      @"});";
+  [self.webView callAsyncJavaScript:clickJS
+                          arguments:@{@"selector" : self.clickSelector}
+                            inFrame:nil
+                     inContentWorld:WKContentWorld.pageWorld
+                  completionHandler:^(id _Nullable result, NSError *_Nullable error) {
+                    __strong typeof(weakSelf) strong = weakSelf;
+                    if (!strong || strong.finished) return;
+                    BOOL didClick =
+                        [result isKindOfClass:[NSNumber class]] && [result boolValue];
+                    strong.clicked = @(didClick);
+                    [strong inspectDocument];
+                  }];
 }
 
 - (void)inspectDocument {
@@ -467,7 +504,7 @@ static NSString *const kCaptureHookJS =
                                                        missingImages:missing
                                                              heights:heights];
                                   } else {
-                                    [strong finishWithDict:@{
+                                    NSMutableDictionary *res = [@{
                                       @"width" : @(strong.width),
                                       @"contentHeight" : @(contentHeight),
                                       @"capturedHeight" : @(0),
@@ -477,7 +514,9 @@ static NSString *const kCaptureHookJS =
                                       @"screenshotWidth" : @(0),
                                       @"screenshotHeight" : @(0),
                                       @"heights" : heights,
-                                    }];
+                                    } mutableCopy];
+                                    if (strong.clicked != nil) res[@"clicked"] = strong.clicked;
+                                    [strong finishWithDict:res];
                                   }
                                 }];
                   }];
@@ -569,7 +608,7 @@ static NSString *const kCaptureHookJS =
                               return;
                             }
                             NSString *b64 = [png base64EncodedStringWithOptions:0];
-                            [s2 finishWithDict:@{
+                            NSMutableDictionary *res = [@{
                               @"width" : @(s2.width),
                               @"contentHeight" : @(contentHeight),
                               @"capturedHeight" : @(capturedHeight),
@@ -579,7 +618,9 @@ static NSString *const kCaptureHookJS =
                               @"screenshotWidth" : @((NSInteger)CGImageGetWidth(cg)),
                               @"screenshotHeight" : @((NSInteger)CGImageGetHeight(cg)),
                               @"heights" : heights,
-                            }];
+                            } mutableCopy];
+                            if (s2.clicked != nil) res[@"clicked"] = s2.clicked;
+                            [s2 finishWithDict:res];
                           }];
         }];
 }
@@ -609,6 +650,8 @@ char *cowork_html_preview_run(const char *request_json_utf8) {
     if (width > 4000) width = 4000;
     NSString *appearance =
         [req[@"appearance"] isKindOfClass:[NSString class]] ? req[@"appearance"] : nil;
+    NSString *clickSelector =
+        [req[@"clickSelector"] isKindOfClass:[NSString class]] ? req[@"clickSelector"] : nil;
     BOOL capture = [req[@"captureScreenshot"] isKindOfClass:[NSNumber class]]
                        ? [req[@"captureScreenshot"] boolValue]
                        : YES;
@@ -625,6 +668,7 @@ char *cowork_html_preview_run(const char *request_json_utf8) {
     runner.html = html;
     runner.width = width;
     runner.appearance = appearance;
+    runner.clickSelector = clickSelector;
     runner.captureScreenshot = capture;
     runner.measureWidths = measureWidths;
     runner.timeoutMs = timeoutMs;

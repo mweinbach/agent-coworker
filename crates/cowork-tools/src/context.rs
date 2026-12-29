@@ -310,6 +310,7 @@ pub struct HtmlPreviewRequest {
     pub html: String,
     pub width: u32,
     pub appearance: Option<String>,
+    pub click_selector: Option<String>,
     pub measure_widths: Vec<u32>,
 }
 
@@ -333,6 +334,7 @@ pub struct HtmlPreviewResponse {
     pub screenshot_width: u32,
     pub screenshot_height: u32,
     pub heights: Vec<[u32; 2]>,
+    pub clicked: Option<bool>,
 }
 
 /// Host-supplied offscreen HTML previewer (e.g. macOS `WKWebView` helper subprocess).

@@ -177,3 +177,32 @@ test "lines of a small metafile are thin" {
         assert widths.len() == 1 && widths[0] == 0.25
     }
 }
+
+test "bitmap_with_alpha accepts 12-byte DIB headers" {
+    let header = all_of([ints([12]), small_ints([2, 1, 1, 24])])
+    let pixels: Vec<u8> = [0, 0, 255, 255, 0, 0, 0, 0]
+    let got = bitmap_with_alpha(header, pixels)
+    assert got is .Some(_)
+    if got is .Some(pic) {
+        assert (pic.width, pic.height) == (2, 1)
+        assert pixel_at(pic, 0, 0) == [255, 0, 0, 255]
+        assert pixel_at(pic, 1, 0) == [0, 0, 255, 255]
+    }
+}
+
+test "Draft.add updates closed state" {
+    let open_path = Draft {}
+    open_path.move_to(drawing.Point.at(0.0, 0.0))
+    open_path.line_to(drawing.Point.at(10.0, 0.0))
+    let d = Draft {}
+    d.add(open_path.path)
+    assert !d.closed
+    d.line_to(drawing.Point.at(10.0, 10.0))
+    assert d.path.segments.len() == 3
+    let closed_path = Draft {}
+    closed_path.move_to(drawing.Point.at(20.0, 0.0))
+    closed_path.line_to(drawing.Point.at(30.0, 0.0))
+    closed_path.close()
+    d.add(closed_path.path)
+    assert d.closed
+}

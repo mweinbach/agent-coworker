@@ -528,8 +528,13 @@ fn plus_pixel(d: [u8], x: u64, format: u64, palette: [drawing.Color]) -> Option<
         }
         // Thirteen bits for each color, without a curve.
         12 => .Some(drawing.Color.rgb(deep(d, x * 6 + 4)?, deep(d, x * 6 + 2)?, deep(d, x * 6)?))
-        13 | 14 => {
+        13 => {
             let c = drawing.Color { r: deep(d, x * 8 + 4)?, g: deep(d, x * 8 + 2)?, b: deep(d, x * 8)?, a: (std.num.min(le_u16(d, x * 8 + 6)?, 8192) * 255 / 8192).to_u8() }
+            .Some(c)
+        }
+        14 => {
+            let raw_a = std.num.min(le_u16(d, x * 8 + 6)?, 8192)
+            let c = drawing.Color { r: deep_over(d, x * 8 + 4, raw_a)?, g: deep_over(d, x * 8 + 2, raw_a)?, b: deep_over(d, x * 8, raw_a)?, a: (raw_a * 255 / 8192).to_u8() }
             .Some(c)
         }
         _ => .None
@@ -539,7 +544,11 @@ fn plus_pixel(d: [u8], x: u64, format: u64, palette: [drawing.Color]) -> Option<
 fn wide(v: u64, most: u64) -> u8 { (v * 255 / most).to_u8() }
 
 /// A linear color from 0 to 8192 as one of a screen.
-fn deep(d: [u8], at: u64) -> Option<u8> {
-    let v = std.num.min(le_u16(d, at)?, 8192).to_f64() / 8192.0
+fn deep(d: [u8], at: u64) -> Option<u8> { deep_over(d, at, 8192) }
+
+/// A linear color from 0 to 8192, un-premultiplied by `alpha` (also 0 to 8192), as one of a screen.
+fn deep_over(d: [u8], at: u64, alpha: u64) -> Option<u8> {
+    let raw = std.num.min(le_u16(d, at)?, 8192)
+    let v = if alpha == 0 { 0.0 } else { std.f64.min(raw.to_f64() / alpha.to_f64(), 1.0) }
     .Some(std.f64.round(255.0 * if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }).to_u8())
 }

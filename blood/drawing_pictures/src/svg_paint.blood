@@ -80,7 +80,11 @@ fn Tree.stops(t: Tree, gradient: u64) -> Vec<drawing.GradientStop> {
         if t.nodes[child].name != "stop" { continue }
         if t.get(child, "offset") is .Some(text) {
             if length_of(text.to_owned()) is .Some(l) {
-                match l.unit { .None => { before = l.n }, .Percent => { before = l.n / 100.0 }, _ => {} }
+                match l.unit {
+                    .None => { before = std.f64.max(before, std.f64.clamp(l.n, 0.0, 1.0)) }
+                    .Percent => { before = std.f64.max(before, std.f64.clamp(l.n / 100.0, 0.0, 1.0)) }
+                    _ => {}
+                }
             }
         }
         let color = drawing.BLACK
@@ -90,7 +94,7 @@ fn Tree.stops(t: Tree, gradient: u64) -> Vec<drawing.GradientStop> {
         }
         let opacity: f64 = 1.0
         if t.own(child, "stop-opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
-        out.push(drawing.GradientStop { offset: std.f64.clamp(before, 0.0, 1.0), color: paler(color, opacity) })
+        out.push(drawing.GradientStop { offset: before, color: paler(color, opacity) })
         if out.len() >= 2000 { break }
     }
     sorted_stops(out)

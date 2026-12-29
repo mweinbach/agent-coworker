@@ -417,6 +417,7 @@ fn aspect_of(text: str) -> Aspect {
     let align = words[at].clone()
     if align == "none" { return Aspect { slice, any: true } }
     if align.len() != 8 { return Aspect {} }
+    for i in 0..8 { if align.byte(i) >= 128 { return Aspect {} } }
     Aspect { x: align_share(align[1..4]), y: align_share(align[5..8]), slice }
 }
 

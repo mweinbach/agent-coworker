@@ -369,7 +369,7 @@ fn declare(mut attrs: Vec<Attr>, d: Declaration) {
 fn put(mut attrs: Vec<Attr>, name: str, value: str, important: bool) {
     for a in mut attrs {
         if a.name == name {
-            if !a.important {
+            if !a.important || important {
                 a.value = value.clone()
                 a.important = important
             }

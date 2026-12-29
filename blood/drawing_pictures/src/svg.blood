@@ -296,6 +296,7 @@ fn SvgPlayer.nested(
     w = place.use_w ?? w
     h = place.use_h ?? h
     let box = sized_box(x, y, w, h)
+    if is_sized && tree.cuts(node) && box.is_none() { return Extent {} }
     let view = tree.view_box(node)
     let moved = drawing.Transform.translate(x, y)
     if view is .Some(v) { if box.is_some() { moved = tree.aspect(node).fit(v, w, h).then(moved) } }
@@ -305,7 +306,7 @@ fn SvgPlayer.nested(
     let inside = p.children(tree, node, inner, style, mut ops, mut fonts)
     let layered: Vec<drawing.Op> = []
     if !p.layer(tree, node, inner, inside, ops, mut layered, mut fonts) { return Extent {} }
-    if is_sized && tree.cuts(node) && box is .Some(_) { cut_to(box, outer, layered, mut out) } else { out.append_move(move layered) }
+    if is_sized && tree.cuts(node) { cut_to(box, outer, layered, mut out) } else { out.append_move(move layered) }
     inside.moved(moved).moved(own)
 }
 
@@ -349,9 +350,12 @@ fn SvgPlayer.repeat_of(
         let (w, h) = tree.size(node, place.view, style.font_size)
         if w > 0.0 && h > 0.0 { inner.view = drawing.Rect.new(place.view.x, place.view.y, w, h) }
         let size = sized_box(x, y, w, h)
-        if tree.view_box(target) is .Some(v) { if size.is_some() { moved = tree.aspect(target).fit(v, w, h).then(moved) } }
+        if tree.view_box(target) is .Some(v) {
+            inner.view = v
+            if size.is_some() { moved = tree.aspect(target).fit(v, w, h).then(moved) }
+        }
         inner.t = moved.then(outer)
-        if tree.is_shown(target) {
+        if (!tree.cuts(target) || size.is_some()) && tree.is_shown(target) {
             let inner_style = tree.style(target, style, inner.view)
             let parts: Vec<drawing.Op> = []
             let layered: Vec<drawing.Op> = []
@@ -359,7 +363,7 @@ fn SvgPlayer.repeat_of(
             if p.layer(tree, target, inner, box, parts, mut layered, mut fonts) {
                 box = box.moved(moved)
                 if p.layer(tree, node, Place { t: outer, ..inner }, box, layered, mut ops, mut fonts) {
-                    if tree.cuts(target) && size.is_some() { cut_to(size, outer, ops, mut out) } else { out.append_move(move ops) }
+                    if tree.cuts(target) { cut_to(size, outer, ops, mut out) } else { out.append_move(move ops) }
                 }
             }
         }

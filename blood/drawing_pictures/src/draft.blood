@@ -67,9 +67,13 @@ fn Draft.add(mut d: Draft, other: drawing.Path) {
             .Move(p) => {
                 d.start = p
                 d.last = .Some(p)
+                d.closed = false
             }
-            .Line(p) | .Quad(_, p) | .Cubic(_, _, p) => d.last = .Some(p)
-            .Close => {}
+            .Line(p) | .Quad(_, p) | .Cubic(_, _, p) => {
+                d.last = .Some(p)
+                d.closed = false
+            }
+            .Close => { d.closed = true }
         }
         d.path.segments.push(s)
     }

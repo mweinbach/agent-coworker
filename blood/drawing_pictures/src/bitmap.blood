@@ -60,7 +60,7 @@ pub fn decode_bitmap(bytes: [u8]) -> Option<drawing.Picture> {
 /// A bitmap whose pixels have their own alpha, multiplied into the colors. The usual decoder ignores it.
 fn bitmap_with_alpha(header: [u8], pixels: [u8]) -> Option<drawing.Picture> {
     let picture = bitmap(header, pixels)?
-    if le_u16(header, 14)? != 32 || le_u32(header, 16)? != 0 { return .Some(picture) }
+    if le_u32(header, 0)? == 12 || le_u16(header, 14)? != 32 || le_u32(header, 16)? != 0 { return .Some(picture) }
     let from_top = le_i32(header, 8)? < 0.0
     let (row, height) = (picture.width * 4, picture.height)
     if pixels.len < row * height { return .None }

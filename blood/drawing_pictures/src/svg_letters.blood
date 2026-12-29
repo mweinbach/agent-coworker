@@ -106,7 +106,7 @@ fn Letters.trim(mut l: Letters, keeps: bool) {
         } else if is_last && !keeps_b && l.snippets[b].text.ends_with(" ") {
             without_last(mut l.snippets[b].text)
         }
-        if is_last && l.snippets[b].text.is_empty() && l.snippets[a].text.ends_with(" ") { without_last(mut l.snippets[a].text) }
+        if is_last && !keeps_a && l.snippets[b].text.is_empty() && l.snippets[a].text.ends_with(" ") { without_last(mut l.snippets[a].text) }
         if !l.snippets[a].text.trim().is_empty() { filled = .Some(a) }
     }
 }

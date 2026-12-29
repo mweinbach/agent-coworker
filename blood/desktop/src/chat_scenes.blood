@@ -439,4 +439,8 @@ priv const SCRIPT_STEPS: str = r##"{"id": "q", "type": "userMessage", "content":
 {"id":"s4","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"cell_id":"7"},"result":"Script completed\nWall time 12.4 seconds\nOutput:\nAll sheets were read."}
 {"id":"s5","type":"toolCall","toolName":"exec_command + update_plan","state":"completed","args":{"code":"await tools.update_plan({ plan: [] });\nconst r = await tools.exec_command({ cmd: \"rg -n 'data center' notes\" });\ntext(r.output);"},"result":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"notes/us.md:4: data center buildout"}]}
 {"id":"s6","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"code":"text(rows.length);"},"result":[{"type":"input_text","text":"Script failed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"ReferenceError: rows is not defined"}]}
+{"id":"w1","type":"toolCall","toolName":"nativeWebSearch","state":"completed","args":{"queries":["data center power demand 2026","IEA electricity report 2026"]},"result":{}}
+{"id":"w2","type":"toolCall","toolName":"nativeUrlContext","state":"completed","args":{"url":"https://example.org/reports/electricity-2026"},"result":{}}
+{"id":"w3","type":"toolCall","toolName":"nativeFindInPage","state":"completed","args":{"url":"https://example.org/reports/electricity-2026","pattern":"data centres"},"result":{}}
+{"id":"w4","type":"toolCall","toolName":"nativeWebSearch","state":"input-streaming"}
 {"id": "m", "type": "agentMessage", "text": "I found three regional notes, three PDFs and an Excel model."}"##

@@ -270,3 +270,16 @@ test "a file that was shown is named with its place, and counts like a file" {
     held.add(kept)
     assert kept.verb() == "Offered to show" && held.sentence() == "Offered to show Budget.xlsx"
 }
+
+test "Codex's searches say what was looked for, on which page, and give the reply its sources" {
+    let search = step_from(r#"{"type":"toolCall","toolName":"nativeWebSearch","state":"completed","args":{"queries":["latest rust","rust 1.90"]},"result":{}}"#)
+    assert search.verb() == "Searched the web" && search.object == "latest rust; rust 1.90"
+    let running = step_from(r#"{"type":"toolCall","toolName":"nativeWebSearch","state":"input-streaming"}"#)
+    assert running.verb() == "Searching the web" && running.object == ""
+    let page = step_from(r#"{"type":"toolCall","toolName":"nativeUrlContext","state":"completed","args":{"url":"https://a.org/x"},"result":{}}"#)
+    assert page.verb() == "Fetched" && page.object == "https://a.org/x"
+    let find = step_from(r#"{"type":"toolCall","toolName":"nativeFindInPage","state":"completed","args":{"url":"https://a.org/x","pattern":"stable"},"result":{}}"#)
+    assert find.verb() == "Looked for" && find.object == "“stable” in https://a.org/x"
+    let pages = found_in(std.json.Value.parse(r#"{"url":"https://a.org/x"}"#)?,.Null)
+    assert pages.len() == 1 && pages[0].host == "a.org"
+}

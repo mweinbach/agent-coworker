@@ -41,8 +41,9 @@
 ///   itself. If it names none, it doesn't show when a tool of its shows.
 /// - If the settings or the lists of connectors can't be read, that is an error. Rust then shows all connectors as
 ///   enabled, or none.
+/// - Codex's own searches of the web show, with the pages that it opens and what it looks for in them.
 ///
-/// As in Rust, Codex's own searches of the web don't show, and the effort `ultra` isn't passed on.
+/// As in Rust, the effort `ultra` isn't passed on.
 namespace codex_app_server
 
 /// The provider's id, and the name of its section in the options.

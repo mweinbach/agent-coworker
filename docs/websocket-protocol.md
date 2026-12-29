@@ -495,7 +495,9 @@ enough. The transcript, the chat's title, and the projected user message only ho
 
 Only `path` is required. `place` is text for the model, such as `Slide 2`, `Budget!B2:C9`, or
 `Line 14`. `unsaved` says that the file on disk is older than what the user sees, `hidden` that the
-file is open but not in view, and `otherTabs` (at most 32) names the other open files. `viewing` is
+file is open but not in view, and `otherTabs` (at most 32) names the other open files. `dismissed`
+says that the user closed the file in the message box: it is still open, and the client leaves out
+`place`, `paragraph` and `selection`. `viewing` is
 not part of a message's identity: a retry with the same `clientMessageId` and another `viewing` is
 the same message. The Rust server refuses this field, as it refuses every field it does not know.
 

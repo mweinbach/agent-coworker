@@ -68,8 +68,3 @@ pub fn windows_allows(name: str) -> bool {
     let port = stem[3..].clone()
     !(port.len() == 1 && port.byte(0) >= '0' && port.byte(0) <= '9' || port is "¹" | "²" | "³")
 }
-
-test "Windows keeps some names for devices" {
-    for name in ["notes.md", "console", "com.txt", "com10", "nul-values.csv", "a b"] { assert windows_allows(name) }
-    for name in ["con", "NUL.txt", "com1", "lpt¹", "a:b", "what?", "end.", "end ", ""] { assert !windows_allows(name) }
-}

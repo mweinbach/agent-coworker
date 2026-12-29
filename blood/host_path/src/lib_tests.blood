@@ -18,3 +18,8 @@ test "a network folder keeps its server and share together" {
     assert names(r"\\files\team\Q3\plan.docx") == ["Q3", "plan.docx"]
     assert same(r"C:\Work\A.txt", r"c:\work\a.TXT")
 }
+
+test "Windows keeps some names for devices" {
+    for name in ["notes.md", "console", "com.txt", "com10", "nul-values.csv", "a b"] { assert windows_allows(name) }
+    for name in ["con", "NUL.txt", "com1", "lpt¹", "a:b", "what?", "end.", "end ", ""] { assert !windows_allows(name) }
+}

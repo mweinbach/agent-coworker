@@ -26,7 +26,7 @@ Run these from `blood/`:
 
 That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to every first-party package returned by `./packages.sh` (derived directly from `workspace.blood`), so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. Pass `check`, `lint`, or `test` plus extra flags (e.g. `./check.sh test --slowest 5`) to run one phase. CI uses the same `./check.sh` helper on macOS and Linux.
 
-Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory. `./check.sh test --shard 2/5` runs the second of five parts. CI runs the parts side by side.
+Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory. `./check.sh test --shard 2/5` runs the second of five parts. CI runs the parts side by side. Parts are packed by measured compile time in `test_costs.txt` (test-file line count stacked `server/` with other long compiles into a 29-minute part while another part finished in 8 minutes). Do not pass `src/lib.blood` to `blood test`: Blood then compiles every reverse-dep of that module.
 
 `.blood/` is the compiler's local store. `vendor/`, `pkg/`, `config_core/src/bundled.blood` and `prompts/src/bundled.blood` come from `update.sh`. Git ignores all five. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 

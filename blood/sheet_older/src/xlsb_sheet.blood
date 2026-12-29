@@ -68,12 +68,12 @@ fn read_sheet(
             if sheet.cells.size() > most { fail office_files.Error { message: TOO_LARGE } }
             continue
         }
-        settings += record.data.len
-        if settings > MAX_SETTINGS { continue }
-        if left_out(record.kind) is .Some(lost) { book.note(lost) }
         // A view that someone saved has settings of its own.
         if record.kind == 423 { in_view = true }
         if record.kind == 424 { in_view = false }
+        settings += record.data.len
+        if settings > MAX_SETTINGS { continue }
+        if left_out(record.kind) is .Some(lost) { book.note(lost) }
         if in_view { continue }
         let _ = reader.read(record, globals.links, links)
         let _ = rules.read(record, globals.links)
@@ -563,20 +563,22 @@ fn SheetReader.write(
         sheet.add(Element.new(s.parts[i].name).with("r:id", s.parts[i].id))
         added.push(s.parts[i].name.clone())
     }
-    for is_control in [false, true] {
-        let items = if is_control { std.mem.take(mut s.controls.children) }
-            else { std.mem.take(mut s.objects.children) }
-        let kept = Element.new(if is_control { "controls" } else { "oleObjects" })
-        for i in 0..items.len() {
-            let .Element(item) = items[i] else { continue }
-            let is_whole = true
-            if item.attribute("r:id") is .Some(id) {
-                let kinds = if is_control { ["control", "ctrlProp"] } else { ["oleObject", "package"] }
-                is_whole = leads_to(links, id, kinds) && copier.connect(mut sheet, links, id, mut book)?
+    if has_boxes {
+        for is_control in [false, true] {
+            let items = if is_control { std.mem.take(mut s.controls.children) }
+                else { std.mem.take(mut s.objects.children) }
+            let kept = Element.new(if is_control { "controls" } else { "oleObjects" })
+            for i in 0..items.len() {
+                let .Element(item) = items[i] else { continue }
+                let is_whole = true
+                if item.attribute("r:id") is .Some(id) {
+                    let kinds = if is_control { ["control", "ctrlProp"] } else { ["oleObject", "package"] }
+                    is_whole = leads_to(links, id, kinds) && copier.connect(mut sheet, links, id, mut book)?
+                }
+                if is_whole { kept.push(item.clone()) }
             }
-            if is_whole && has_boxes { kept.push(item.clone()) }
+            sheet.add_list(kept, false)
         }
-        sheet.add_list(kept, false)
     }
     for i in 0..links.len {
         match links[i].word() {

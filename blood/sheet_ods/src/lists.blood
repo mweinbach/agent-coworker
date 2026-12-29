@@ -175,8 +175,12 @@ fn joined(own: sheet_older.Filter, more: sheet_older.Filter, joins: bool) -> Opt
 fn NamedRange.sorting(range: NamedRange, x: office_files.Xml) -> Option<sheet_older.Element> {
     let sort = x.child(range.source, "sort")?
     let area = range.area
-    if range.has_header && area.top < area.bottom { area.top += 1 }
     let by_column = x.attr_is(range.source, "table:orientation", "column")
+    if range.has_header {
+        if by_column {
+            if area.left < area.right { area.left += 1 }
+        } else if area.top < area.bottom { area.top += 1 }
+    }
     let sorting = sheet_older.Sorting { area: .Some(area), by_column, minds_case: flag(x, sort, "table:case-sensitive", false) }
     let count: u64 = 0
     let next = x.first_element(sort)

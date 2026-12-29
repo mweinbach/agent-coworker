@@ -591,3 +591,38 @@ test "scenarios of a binary workbook stay in their sheet" {
         assert first_sheet(made)?.contains("<scenarios current=\"0\" sqref=\"B5:C6\"><scenario name=\"Best\" hidden=\"1\" count=\"1\" user=\"Me\" comment=\"Hope\"><inputCells r=\"B3\" val=\"10\"/></scenario></scenarios>")
     }
 }
+
+test "cells after a saved view are kept even when settings overflow" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        let large = Data.new()
+        for _ in 0..250000u32 { large.bytes.push_u32_le(1) }
+        put(mut sheet, 423, Data.new())
+        for _ in 0..68u32 { put(mut sheet, 0x1FFF, Data { bytes: large.bytes.clone() }) }
+        put(mut sheet, 424, Data.new())
+        put_row(mut sheet, 0)
+        put_number(mut sheet, 0, 1.0)
+        let made = with_sheet(sheet)?
+        assert first_sheet(made)?.contains("<c r=\"A1\"><v>1</v></c>")
+    }
+}
+
+test "controls and objects are not copied when legacyDrawing is missing" {
+    provide { std.sys.Host } {
+        let package = sample()?
+        package.set("xl/embeddings/orphan.bin", std.bytes.of_str("data"))
+        let sheet_rels = "xl/worksheets/_rels/sheet1.bin.rels"
+        let rel = "<Relationship Id=\"rIdOrphan\" Type=\"$TYPE_BASE/oleObject\" Target=\"/xl/embeddings/orphan.bin\"/></Relationships>"
+        package.set(sheet_rels, std.bytes.of_str(package.text(sheet_rels)?.replace("</Relationships>", rel)))
+        let sheet = std.bytes.Bytes.new()
+        put(mut sheet, 639, Data.new().n32([1, 0, 1]).n16(0).text("Package").text("rIdOrphan"))
+        put_row(mut sheet, 0)
+        put_number(mut sheet, 0, 1.0)
+        package.set("xl/worksheets/sheet1.bin", sheet)
+        let made = convert_package(package, true, office_files.Progress.new())?
+        let out_pkg = office_files.Package.open(made.bytes.clone(), .Sheet)?
+        assert !first_sheet(made)?.contains("<oleObjects")
+        assert !part_of(made, "xl/worksheets/_rels/sheet1.xml.rels")?.contains("rIdOrphan")
+        assert !out_pkg.has("xl/embeddings/orphan.bin")
+    }
+}

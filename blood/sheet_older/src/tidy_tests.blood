@@ -135,3 +135,10 @@ test "a sheet for a chart has one, also when the file has none" {
     assert package.text("xl/chartsheets/sheet1.xml")?.contains("<drawing r:id=\"rId1\"/>")
     assert package.text("xl/drawings/_rels/drawing1.xml.rels")?.contains("charts/chart1.xml") && package.text("xl/charts/chart1.xml")?.contains(EMPTY_PLOT)
 }
+
+test "table styles keep pivot default and drop empty defaults" {
+    assert table_styles([], .None, .None).is_none()
+    assert table_styles([], .Some(""), .None).is_none()
+    assert table_styles([], .None, .Some("")).is_none()
+    assert table_styles([], .None, .Some("PivotStyleLight16")) is .Some(e) && e.to_xml() == "<tableStyles count=\"0\" defaultPivotStyle=\"PivotStyleLight16\"/>"
+}

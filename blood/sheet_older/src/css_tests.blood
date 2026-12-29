@@ -54,3 +54,10 @@ test "rules count for tags and classes, and others are left out" {
         look.add_css(text)
     }
 }
+
+test "rules inside a media block after a closing brace are kept" {
+    let rules = StyleRules {}
+    rules.read("@media print { a { color: red } } @media screen { b { color: blue } }")
+    assert rules.declarations("a", "", []).contains("red")
+    assert rules.declarations("b", "", []).contains("blue")
+}

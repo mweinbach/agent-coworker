@@ -434,11 +434,11 @@ fn StyleRules.read(mut sheet: StyleRules, css: str) {
         if open == b.len { return }
         let selectors = sheet_model.trim(text[at..open]).to_owned()
         at = open + 1
+        while selectors.starts_with("}") { selectors = sheet_model.trim(selectors[1..]).to_owned() }
         // What is for screens or paper only counts as the rest does.
         if selectors.starts_with("@media") { continue }
         let end = std.bytes.find_byte(b, open, b.len, '}')
         at = std.num.min(end + 1, b.len)
-        while selectors.starts_with("}") { selectors = sheet_model.trim(selectors[1..]).to_owned() }
         if selectors.starts_with("@page") && sheet.page.is_empty() { sheet.page = text[open + 1..end].clone() }
         if selectors.starts_with("@") { continue }
         sheet.add(selectors, text[open + 1..end].clone())

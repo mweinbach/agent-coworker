@@ -143,10 +143,12 @@ pub fn table_part(part: u32, size: u32, change: u32) -> Option<Element> {
 
 /// The list of the table styles, with the names of those that new tables and pivot tables get.
 pub fn table_styles(move styles: Vec<Element>, table: Option<str>, pivot: Option<str>) -> Option<Element> {
-    if styles.is_empty() && table.is_none() { return .None }
+    let table_name: Option<str> = if table is .Some(name) && !name.is_empty() { .Some(name.clone()) } else { .None }
+    let pivot_name: Option<str> = if pivot is .Some(name) && !name.is_empty() { .Some(name.clone()) } else { .None }
+    if styles.is_empty() && table_name.is_none() && pivot_name.is_none() { return .None }
     let list = Element.new("tableStyles").with("count", styles.len())
-    if table is .Some(name) && !name.is_empty() { list.set("defaultTableStyle", name.clone()) }
-    if pivot is .Some(name) && !name.is_empty() { list.set("defaultPivotStyle", name.clone()) }
+    if table_name is .Some(name) { list.set("defaultTableStyle", name.clone()) }
+    if pivot_name is .Some(name) { list.set("defaultPivotStyle", name.clone()) }
     for style in move styles {
         let count = style.count()
         list.push(style.with("count", count))

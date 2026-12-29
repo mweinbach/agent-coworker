@@ -325,3 +325,44 @@ test "a note names what is left out of a whole workbook" {
     // What a link brought is not a sheet.
     assert !office_files.Package.open(made.bytes.clone(), .Sheet)?.names().contains("xl/worksheets/sheet2.xml")
 }
+
+test "a link around a shape that is left out does not move to the next shape" {
+    let rect = "<draw:rect svg:width=\"20pt\" svg:height=\"20pt\"/>"
+    let missing = "<draw:frame svg:width=\"20pt\" svg:height=\"20pt\"><draw:image xlink:href=\"Pictures/missing.png\"/></draw:frame>"
+    let shapes = "<table:shapes><draw:a xlink:href=\"https://example.com/\"><draw:glue-point/></draw:a><draw:a xlink:href=\"https://example.org/\"><draw:a/></draw:a><draw:a xlink:href=\"https://example.net/\">$missing</draw:a>$rect</table:shapes>"
+    let made = convert_ods(made_file("", table_of("A", shapes), [])?, office_files.Progress.new())?
+    let drawing = part_of(made, "xl/drawings/drawing1.xml")?
+    assert times_in(drawing, "<xdr:sp ") == 1 && !drawing.contains("<a:hlinkClick ")
+}
+
+test "a sort across columns keeps its header column out" {
+    let rows = row_of("<table:table-cell office:value-type=\"string\"><text:p>Label</text:p></table:table-cell><table:table-cell office:value-type=\"float\" office:value=\"2\"/>")
+    rows.push(row_of("<table:table-cell office:value-type=\"string\"><text:p>Score</text:p></table:table-cell><table:table-cell office:value-type=\"float\" office:value=\"1\"/>"))
+    let ranges = "<table:database-ranges><table:database-range table:target-range-address=\"A.A1:A.C2\" table:display-filter-buttons=\"true\" table:orientation=\"column\"><table:sort><table:sort-by table:field-number=\"1\" table:order=\"descending\"/></table:sort></table:database-range></table:database-ranges>"
+    let made = convert_ods(made_file("", "${table_of("A", rows)}$ranges", [])?, office_files.Progress.new())?
+    let sheet = first_sheet(made)?
+    assert sheet.contains("<sortState columnSort=\"1\" ref=\"B1:C2\"><sortCondition descending=\"1\" ref=\"B2:C2\"/></sortState>")
+}
+
+test "angles that round to a full turn stay horizontal" {
+    let props = Props {}
+    for raw in ["-0.4", "-0.5", "359.5", "359.6", "360", "0"] {
+        props.set("style:rotation-angle", raw)
+        assert rotation_of(props) == 0
+    }
+    props.set("style:rotation-angle", "359.4")
+    assert rotation_of(props) == 91
+    props.set("style:rotation-angle", "90")
+    assert rotation_of(props) == 90
+    props.set("style:rotation-angle", "-90")
+    assert rotation_of(props) == 180
+}
+
+test "empty header rows and columns do not add print titles" {
+    let rows = "<table:table-header-rows></table:table-header-rows>${row_of("<table:table-cell/>")}<table:table-header-rows/><table:table-header-rows></table:table-header-rows><table:table-header-columns/><table:table-header-columns></table:table-header-columns>"
+    let made = convert_ods(made_file("", table_of("A", rows), [])?, office_files.Progress.new())?
+    assert !part_of(made, "xl/workbook.xml")?.contains("_xlnm.Print_Titles")
+    let with_header = "<table:table-header-rows>${row_of("<table:table-cell/>")}</table:table-header-rows>"
+    let kept = convert_ods(made_file("", table_of("A", with_header), [])?, office_files.Progress.new())?
+    assert part_of(kept, "xl/workbook.xml")?.contains("_xlnm.Print_Titles")
+}

@@ -285,7 +285,9 @@ fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Can
                 if target.address is .Some(outside) { canvas.click = .Some(canvas.links.add_outside("hyperlink", outside)) }
                 if target.place is .Some(place) { canvas.click = .Some(canvas.links.add("hyperlink", "#$place")) }
             }
-            return r.shape(x, ShapeAt { id: inner, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut out)?
+            let drawn = r.shape(x, ShapeAt { id: inner, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut out)?
+            if drawn.is_none() { canvas.click = .None }
+            return drawn
         }
         "g" => return r.shape_group(x, at, mut canvas, mut out)?
         "control" => return r.control(x, at, mut canvas, mut out)

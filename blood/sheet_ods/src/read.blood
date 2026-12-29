@@ -378,8 +378,8 @@ fn Reader.read_table(mut r: Reader, content: str, mut x: office_files.XmlReader,
                 "table:table-column" => r.read_column(x, mut table)
                 "table:table-column-group" => if event == .Start { table.column_groups.start(is_on(x.attr("table:display"), true)) }
                 "table:table-row-group" => if event == .Start { table.row_groups.start(is_on(x.attr("table:display"), true)) }
-                "table:table-header-rows" => if table.header_rows.is_none() { table.header_rows = .Some(Span { first: table.next_row, last: table.next_row }) }
-                "table:table-header-columns" => if table.header_columns.is_none() { table.header_columns = .Some(Span { first: table.next_col, last: table.next_col }) }
+                "table:table-header-rows" => if event == .Start && table.header_rows.is_none() { table.header_rows = .Some(Span { first: table.next_row, last: table.next_row }) }
+                "table:table-header-columns" => if event == .Start && table.header_columns.is_none() { table.header_columns = .Some(Span { first: table.next_col, last: table.next_col }) }
                 _ => {}
             }
         }
@@ -388,9 +388,9 @@ fn Reader.read_table(mut r: Reader, content: str, mut x: office_files.XmlReader,
 }
 
 /// Rows or columns that are on every page, up to the one before `next`.
-fn Span.up_to(span: Span, next: u32) -> Span {
-    let last = if next > 0 { next - 1 } else { 0 }
-    Span { first: std.num.min(span.first, last), last }
+fn Span.up_to(span: Span, next: u32) -> Option<Span> {
+    if next <= span.first { return .None }
+    .Some(Span { first: span.first, last: next - 1 })
 }
 
 /// Follows the end of a group, or of the rows and columns that are on every page.
@@ -398,8 +398,8 @@ fn Table.end_part(mut t: Table, name: str) {
     match name {
         "table:table-column-group" => t.column_groups.end()
         "table:table-row-group" => t.row_groups.end()
-        "table:table-header-rows" => if t.header_rows is .Some(span) { t.header_rows = .Some(span.up_to(t.next_row)) }
-        "table:table-header-columns" => if t.header_columns is .Some(span) { t.header_columns = .Some(span.up_to(t.next_col)) }
+        "table:table-header-rows" => if t.header_rows is .Some(span) { t.header_rows = span.up_to(t.next_row) }
+        "table:table-header-columns" => if t.header_columns is .Some(span) { t.header_columns = span.up_to(t.next_col) }
         _ => {}
     }
 }

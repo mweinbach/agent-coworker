@@ -1,0 +1,10 @@
+namespace slide_older
+
+test "windows paths become addresses" {
+    assert address_of("C:\\My Files\\a.doc", "") == .Some("file:///C:/My%20Files/a.doc")
+    assert address_of("\\\\server\\a.xls", "") == .Some("file://server/a.xls")
+    assert address_of("..\\b.ppt", "3") == .Some("../b.ppt")
+    assert address_of("http://example.com/a b", "part") == .Some("http://example.com/a%20b#part")
+    assert address_of("http://example.com/<\"é\x07", "") == .Some("http://example.com/%3C%22é")
+    assert address_of(" ", "x").is_none()
+}

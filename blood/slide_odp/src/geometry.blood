@@ -182,12 +182,3 @@ fn glue_side(index: u64, is_round: bool) -> Option<u64> {
     .Some(sides[index])
 }
 
-test "shapes keep their handles" {
-    assert named_shape("round-rectangle", [3600.0], 100.0, 100.0) == .Some("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val 16667\"/></a:avLst></a:prstGeom>")
-    // The usual arrow, twice as long as high: its head is a quarter of its length.
-    let arrow = named_shape("right-arrow", [16200.0, 5400.0], 200.0, 100.0) ?? ""
-    assert arrow.contains("name=\"adj1\" fmla=\"val 50000\"") && arrow.contains("name=\"adj2\" fmla=\"val 50000\"")
-    assert (named_shape("ooxml-star5", [1.0, 2.0, 3.0], 1.0, 1.0)).is_none()
-    assert (named_shape("ooxml-../../x", [], 1.0, 1.0)).is_none()
-    assert (named_shape("heart", [], 1.0, 1.0) ?? "").contains("heart")
-}

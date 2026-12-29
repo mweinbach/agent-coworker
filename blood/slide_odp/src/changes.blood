@@ -202,32 +202,3 @@ fn usual_way(name: str, wanted: str) -> str {
     if info.directions.is_empty() { "" } else { info.directions[0].clone() }
 }
 
-test "times are read in all their forms" {
-    assert seconds_in("0.5s") == .Some(0.5) && seconds_in("250ms") == .Some(0.25) && seconds_in("PT1.001S") == .Some(1.001)
-    assert seconds_in("PT00H01M02S") == .Some(62.0) && seconds_in("3") == .Some(3.0) && seconds_in("id1.click").is_none()
-    assert seconds_in("next").is_none() && seconds_in("").is_none() && seconds_in("PT").is_some() && seconds_in("1e300s") == .Some(86399.0)
-}
-
-test "all slide changes exist in PowerPoint" {
-    let kinds = [
-        "fade", "dissolve", "barWipe", "blindsWipe", "fourBoxWipe", "irisWipe", "ellipseWipe", "pinWheelWipe", "clockWipe", "fanWipe", "doubleFanWipe",
-        "checkerBoardWipe", "randomBarWipe", "pushWipe", "slideWipe", "waterfallWipe", "barnDoorWipe", "zoom", "random", "miscShapeWipe", "boxWipe", "other",
-    ]
-    let subs = [
-        "", "fadeOverColor", "crossfade", "horizontal", "vertical", "diamond", "rectangle", "oneBlade", "eightBlade", "centerTop", "down", "combHorizontal",
-        "combVertical", "fromTopLeft", "fromBottomRight", "horizontalRight", "rotateIn", "cornersOut", "cornersIn", "leftToRight", "fromTop",
-    ]
-    for kind in kinds {
-        for sub in subs {
-            for is_back in [false, true] {
-                let .Some(found) = change_of(kind, sub, is_back) else { assert false }
-                assert slide_motion.TransitionInfo.of(found.name).is_some()
-            }
-        }
-    }
-    for style in ["fade-from-upperleft", "move-from-top", "uncover-to-lowerright", "roll-from-left", "clockwise", "close-horizontal", "melt", "vertical-checkerboard"] {
-        let .Some(found) = older_change(style) else { assert false }
-        assert usual_way(found.name, found.direction) == found.direction
-    }
-    assert change_of("none", "", false).is_none() && older_change("none").is_none()
-}

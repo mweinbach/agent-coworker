@@ -1,0 +1,24 @@
+namespace slide_odp
+
+test "paths of files become those of PowerPoint" {
+    assert motion_path("M0.05-0.04h0.1v-0.1") == slide_motion.clean_path("M 0.05 -0.04 L 0.15 -0.04 L 0.15 -0.14 E")
+    assert motion_path("").is_none() && motion_path("nonsense").is_none() && motion_path("M0 0").is_none()
+    assert share_text(-0.5) == "-0.500000" && share_text(1.25) == "1.250000" && share_text(0.0 / 0.0) == "0.000000"
+}
+
+test "all effects exist in PowerPoint" {
+    for name in ["appear", "fly-in", "venetian-blinds", "wheel", "dissolve", "random-bars", "fade-in-and-zoom", "turn-and-grow", "ascend", "sink-down", "peek-in", "wedge", "collapse", "pinwheel", "unknown", "bounce"] {
+        assert slide_motion.EffectKind.find(known_entrance(name).name, .Some(.Entrance)).is_some()
+    }
+    for name in ["fill-color", "line-color", "spin", "teeter", "bold-flash", "bold-reveal", "reveal-underline", "contrasting-color", "color-blend", "flicker", "unknown", "color-wave", "transparency", "grow-and-shrink"] {
+        assert slide_motion.EffectKind.find(known_emphasis(name).name, .Some(.Emphasis)).is_some()
+    }
+    let .Some(fly) = slide_motion.EffectKind.find("fly", .Some(.Entrance)) else { assert false }
+    assert way_of(fly, "from-top-left") == .Some("from_top_left") && way_of(fly, "2") == .Some("from_right") && way_of(fly, "odd").is_none()
+}
+
+test "paragraphs that come one after the other are one build" {
+    let b = Builds {}
+    assert b.group(3, .Paragraphs(0, 0)) == 0 && b.group(3, .Paragraphs(1, 1)) == 0 && b.group(4, .Whole) == 0
+    assert b.group(3, .Paragraphs(0, 0)) == 1 && b.group(3, .Whole) == 2 && b.group(3, .Paragraphs(1, 1)) == 3
+}

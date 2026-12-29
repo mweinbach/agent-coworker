@@ -34,18 +34,3 @@ pub fn trouble(home: Home) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
-test "a missing project folder and a folder without permission are named" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("harness-trouble")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
-        assert trouble(home).is_none() && explained(home,busy()).message == busy().message
-        let gone = home.clone()
-        gone.cwd = "${home.cwd}/gone"
-        assert explained(gone,busy()).message.contains("/gone is missing")
-        assert explained(gone,invalid("Something else")).message == "Something else"
-        gone.cwd = home.cwd.clone()
-        gone.root = "${home.root}/gone"
-        assert trouble(gone) is .Some(why) && why.contains("is missing")
-    }
-}

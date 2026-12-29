@@ -308,4 +308,21 @@ describe("repository architecture and config invariants", () => {
     );
     expect(portPlans).toEqual([]);
   });
+
+  test("Blood tests outside desktop live in dedicated test files to avoid caller widening", () => {
+    // Passing a non-test `.blood` file to `blood test` runs 1-hop callers across downstream
+    // packages (`scope=local`), pulling heavy packages like `desktop`, `delivery`, or
+    // `presentations` into small packages like `client`, `config`, and `drawing`.
+    const offenders = trackedFilesUnder(["blood"]).filter((rel) => {
+      if (!rel.endsWith(".blood") || !rel.includes("/src/")) return false;
+      if (rel.startsWith("blood/desktop/")) return false;
+      const base = path.basename(rel);
+      if (base.endsWith("_tests.blood") || base.endsWith("_test.blood") || base === "tests.blood") {
+        return false;
+      }
+      const text = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      return /^test "/m.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
 });

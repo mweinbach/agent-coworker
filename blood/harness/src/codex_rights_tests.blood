@@ -1,0 +1,62 @@
+namespace harness
+
+test "Codex may write where Cowork's own tools may, and only there" {
+    let ctx = tool_core.Context.local("/work/project","/home/u")
+    let r = codex_rights(ctx)
+    assert r.reach == .WorkspaceWrite && !r.network && !r.yolo && !r.read_only_role && r.target_paths.is_empty()
+    ctx.targets = ["src"]
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "/work/project/src" }], network: true }
+    let child = codex_rights(ctx)
+    assert child.reach == .WorkspaceWrite && child.network && child.target_paths == ["/work/project/src"]
+    ctx.policy = .WorkspaceWrite { roots: [], network: false }
+    assert codex_rights(ctx).reach == .ReadOnly
+    ctx.targets = []
+    ctx.policy = .NoProjectWrite { projects: ["/work/project"], network: false }
+    assert codex_rights(ctx).reach == .ReadOnly
+    ctx.policy = .FullAccess { network: false }
+    ctx.read_only = true
+    let looks = codex_rights(ctx)
+    assert looks.reach == .DangerFullAccess && looks.read_only_role && !looks.network
+}
+
+test "Codex searches the web unless the user, the role or the network rules it out" {
+    let ctx = tool_core.Context.local("/work/project","/home/u")
+    ctx.provider = "codex-cli"
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "/work/project" }], network: true }
+    assert codex_searches(ctx)
+    for (options, searches) in [
+        (r#"{"codex-cli":{"webSearchMode":"live"}}"#,true), (r#"{"codex-cli":{"webSearchBackend":"native"}}"#,true),
+        (r#"{"codex-cli":{"webSearchMode":"disabled"}}"#,false), (r#"{"codex-cli":{"webSearchBackend":"exa"}}"#,false),
+    ] {
+        ctx.provider_options = std.json.Value.parse(options)?
+        assert codex_searches(ctx) == searches
+    }
+    ctx.provider_options = loose.object([])
+    ctx.allowed_tools = .Some(["read"])
+    assert !codex_searches(ctx)
+    ctx.allowed_tools = .Some(["read","webSearch"])
+    assert codex_searches(ctx)
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "/work/project" }], network: false }
+    assert !codex_searches(ctx)
+    ctx.policy = .FullAccess { network: true }
+    ctx.provider = "openai"
+    assert !codex_searches(ctx)
+}
+
+test "Codex gets the turn's folders and no temporary folder that holds Cowork's files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let home = Home { cwd: "/work/project", root: "/own/tmp/home", provider: .CodexCli, model: "m" }
+        home.user_env = std.sys.EnvMap.from([("TMPDIR","/own/tmp/")])?
+        let programs = providers.Programs { codex: .Some(providers.Codex {
+            command: "/bin/codex", args: [], home: "/own/tmp/home", version: "1", env: std.sys.EnvMap.empty(), setup: codex_app_server.Setup { cwd: "/work/project" },
+        }) }
+        limit_codex(home,tool_core.Context.local("/work/project","/own/tmp/home"),mut programs)
+        let .Some(codex) = programs.codex else { assert false; return }
+        assert codex.setup.writable_roots == ["/work/project"] && codex.setup.temp_dirs == ["/tmp"]
+        assert codex.setup.rights is .Some(r) && r.reach == .WorkspaceWrite
+        home.user_env = std.sys.EnvMap.from([("TMPDIR","/other/tmp")])?
+        limit_codex(home,tool_core.Context.local("/work/project","/own/tmp/home"),mut programs)
+        assert programs.codex is .Some(c) && c.setup.temp_dirs == ["/tmp","/other/tmp"]
+    }
+}

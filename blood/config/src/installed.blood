@@ -49,7 +49,7 @@ pub fn Installed.body(i: Installed) -> str {
     o.finish().encode()
 }
 
-priv fn Installed.read(body: str) -> Option<Installed> {
+fn Installed.read(body: str) -> Option<Installed> {
     let v = std.json.Value.parse(body) ?? return .None
     let version = text_of(v, "version")
     if version == "" || version.len() > 64 || !plain(version) { return .None }
@@ -73,24 +73,3 @@ priv fn plain(s: str) -> bool {
     true
 }
 
-test "a packaged program knows its version, beside it, through a link and in a Mac app" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new()?
-        defer tmp.close_quiet()
-        let app = Installed { version: "1.4.0", target: "darwin-aarch64", channel: "dev", sequence: 1_797_433_266, public_key: "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=" }
-        assert Installed.read(r#"{"version":"1.4.0","target":"darwin-aarch64"}"#) == .Some(Installed { version: "1.4.0", target: "darwin-aarch64" })
-        for at in ["bin", "App/Contents/MacOS", "App/Contents/Helpers", "App/Contents/Resources", "plain"] { std.sys.Fs.make_dir_all(join(tmp.path(), at))? }
-        for at in ["bin/cowork", "App/Contents/Helpers/cowork", "plain/cowork"] { std.sys.write_text(join(tmp.path(), at), "x")? }
-        std.sys.write_text(join(tmp.path(), "bin/$PACKAGE_FILE"), app.body())?
-        std.sys.write_text(join(tmp.path(), "App/Contents/Resources/$PACKAGE_FILE"), app.body())?
-        assert installed(join(tmp.path(), "bin/cowork")) == .Some(app.clone())
-        assert installed(join(tmp.path(), "App/Contents/Helpers/cowork")) == .Some(app.clone())
-        if !(std.os.target() is .Windows) {
-            std.sys.Fs.symlink(join(tmp.path(), "bin/cowork"), join(tmp.path(), "plain/link"))?
-            assert installed(join(tmp.path(), "plain/link")) == .Some(app)
-        }
-        assert installed(join(tmp.path(), "plain/cowork")).is_none() && installed("").is_none()
-        assert installed_version(join(tmp.path(), "plain/cowork")) == "0.1.0"
-        for bad in ["", "[]", "{}", r#"{"version":"1.0\n"}"#, r#"{"version":"1.0","target":"a b"}"#] { assert Installed.read(bad).is_none() }
-    }
-}

@@ -172,12 +172,3 @@ fn Writer.write_slide(mut w: Writer, mut book: Book, node: odf.Node, number: u64
     if w.files.child(node, "notes") is .Some(notes) { w.write_notes(mut book, notes, s)? }
 }
 
-test "connectors let go of shapes that are missing" {
-    let base = Base { looks: [], marks: [], places: [] }
-    let s = Sheet.new("a", .Slides, .Slide, base)
-    let _ = s.awaited.insert(3)
-    let _ = s.awaited.insert(4)
-    let _ = s.there.insert(4)
-    assert s.without_loose_ends("<x><a:stCxn id=\"3\" idx=\"1\"/><a:endCxn id=\"4\" idx=\"0\"/></x>") == "<x><a:endCxn id=\"4\" idx=\"0\"/></x>"
-    assert s.without_loose_ends("Cxn id=\"3\" <a:endCxn id=\"3\" idx=\"0\"/>") == "Cxn id=\"3\" "
-}

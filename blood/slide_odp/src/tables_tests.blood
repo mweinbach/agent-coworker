@@ -1,0 +1,10 @@
+namespace slide_odp
+
+test "cells cover each other only once" {
+    let g = Grid { columns: [Column {}, Column {}], rows: [Row { cells: [Cell { across: 9, down: 9 }] }, Row { cells: [Cell { across: 2 }, Cell {}] }, Row {}] }
+    g.settle()
+    assert g.rows[0].cells[0].across == 2 && g.rows[0].cells[0].down == 3
+    assert g.rows[1].cells[0].is_covered_up && !g.rows[1].cells[0].is_covered_left && g.rows[2].cells[1].is_covered_left
+    assert border_xml("lnL", "0.5pt solid #ff0000") == "<a:lnL w=\"6350\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill><a:prstDash val=\"solid\"/></a:lnL>"
+    assert border_xml("lnL", "none") == "" && border_xml("lnL", "0cm solid #000000") == ""
+}

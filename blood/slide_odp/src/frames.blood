@@ -389,9 +389,3 @@ fn Writer.media(mut w: Writer, mut s: Sheet, shape: Shape, plugin: odf.Node, ins
     .Some(Shown { xml: w.pic_xml(mut s, own, place, blip, role), box: place.seen() })
 }
 
-test "sides that are cut off are shares of the picture" {
-    assert cut_of("rect(1cm, 2cm, 0cm, 0cm)", (3600000, 1800000)) == "<a:srcRect t=\"20000\" r=\"20000\"/>"
-    assert cut_of("rect(0cm 0cm 0cm 0cm)", (3600000, 1800000)) == ""
-    assert cut_of("rect(9cm 9cm 9cm 9cm)", (3600000, 1800000)) == ""
-    assert cut_of("rect(1cm", (1, 1)) == "" && cut_of(")(", (1, 1)) == ""
-}

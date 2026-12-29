@@ -1,0 +1,9 @@
+namespace slide_odp
+
+test "connectors with right angles keep where they bend" {
+    assert (bend_of(odf.path_marks("M3000 3651h2250v1250")) ?? "").contains("bentConnector2")
+    assert (bend_of(odf.path_marks("M11026 4823h2399v5365h2401")) ?? "").contains("fmla=\"val 49979\"")
+    assert (bend_of(odf.path_marks("M10400 3750h3501v2000h-501")) ?? "").contains("fmla=\"val 116700\"")
+    assert bend_of(odf.path_marks("M2250 9000v-501h4251v3251h-501")).is_none()
+    assert bend_of(odf.path_marks("M0 0c1 1 2 2 3 3")).is_none()
+}

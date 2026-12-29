@@ -1,0 +1,19 @@
+namespace slide_odp
+
+test "transforms are done one after the other" {
+    // Turned to the left by a quarter, around the corner, and then moved.
+    let m = matrix_of("rotate (1.5707963267949) translate (10cm 20cm)")
+    let (place, is_slanted) = m.place(3600000, 1800000)
+    assert !is_slanted && place.turn == 16200000 && !place.flips_down
+    assert place.width == 3600000 && place.height == 1800000
+    let seen = place.seen()
+    assert (seen.x - 3600000).abs() < 3 && (seen.y - 3600000).abs() < 3
+    assert seen.width == 1800000 && seen.height == 3600000
+
+    let (_, slanted) = matrix_of("skewX(0.5) translate(1cm,1cm)").place(1000000, 1000000)
+    assert slanted
+    let (large, _) = matrix_of("scale(1e300) matrix(1 2 3").place(1000000, 1000000)
+    assert large.width <= MAX_LENGTH
+    let (mirrored, _) = matrix_of("scale(-1 1)").place(1000000, 1000000)
+    assert mirrored.flips_down && mirrored.turn == 10800000
+}

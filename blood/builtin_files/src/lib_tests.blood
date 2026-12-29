@@ -16,3 +16,7 @@ test "the embedded files match skills/ and workflows/" {
         assert count("../skills")? + count("../workflows")? == NAMES.len()
     }
 }
+
+test "no skill names a tool for finding tools, because its name differs between models" {
+    for name in NAMES { assert !(bundled(name) ?? "").contains("toolSearch") }
+}

@@ -28,6 +28,8 @@
 ///   as the user thinks, [[holds_for_user]] keeps Codex from telling the model that the script is still running.
 /// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex
 ///   wouldn't understand Rust's answer.
+/// - Codex's own memories, list of skills and child agents are off, and it doesn't add the project's `AGENTS.md` a second
+///   time. Nothing turns off the user's own `AGENTS.md` in Codex's folder. In Rust, most models have all of these.
 /// - If the folder to work in doesn't exist, the error says so.
 /// - Only the names that Codex 0.180 uses are read. Rust also knows older ones.
 /// - A preview of exactly 32 KiB isn't called truncated.

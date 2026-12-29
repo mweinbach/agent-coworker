@@ -255,11 +255,35 @@ install_js_deps() (
 )
 
 persist_shell_env
-install_bun
-install_blood
-install_linux_system_deps
-link_default_clang
-install_wgpu_native
-ensure_rust_toolchain
-install_js_deps "$REPO_ROOT"
-install_js_deps "$REPO_ROOT/apps/mobile"
+
+# Run independent setup tracks concurrently (matching scripts/cloud_session_start.sh)
+# instead of waiting on each download/install sequentially.
+pids=()
+(
+  install_bun
+  js_pids=()
+  install_js_deps "$REPO_ROOT" &
+  js_pids+=("$!")
+  install_js_deps "$REPO_ROOT/apps/mobile" &
+  js_pids+=("$!")
+  js_failed=0
+  for pid in "${js_pids[@]}"; do
+    if ! wait "$pid"; then js_failed=1; fi
+  done
+  exit "$js_failed"
+) &
+pids+=("$!")
+(install_blood) &
+pids+=("$!")
+(install_linux_system_deps && link_default_clang && install_wgpu_native) &
+pids+=("$!")
+(ensure_rust_toolchain) &
+pids+=("$!")
+
+failed=0
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
+    failed=1
+  fi
+done
+exit "$failed"

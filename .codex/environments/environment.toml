@@ -2,7 +2,7 @@ version = 1
 name = "agent-coworker"
 
 [setup]
-script = "bun install"
+script = 'bun install && { main_repo="$(git worktree list --porcelain 2>/dev/null | sed -n "1s/^worktree //p")"; if command -v blood >/dev/null 2>&1 || [ -x "${BLOOD_HOME:-$HOME/.blood}/default/blood" ] || { [ -n "$main_repo" ] && [ -d "$main_repo/blood/pkg" ] && [ -d "$main_repo/blood/vendor/psychoscript" ]; }; then blood/bootstrap-worktree.sh; fi; }'
 
 [[actions]]
 name = "Run Desktop"

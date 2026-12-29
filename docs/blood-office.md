@@ -149,14 +149,13 @@ The rules of [blood-port.md](blood-port.md) apply. These matter most here:
 
 ## Set up a worktree
 
-A worktree has none of the files that Git ignores. Copy them from the main checkout. Don't run `blood/update.sh`, as it changes the compiler for everyone.
+A worktree has none of the files that Git ignores. Run `blood/bootstrap-worktree.sh` to copy `pkg/`, `vendor/`, `package.lock`, and the generated embedded files from the main checkout via APFS clonefile / reflink (falling back to `blood/update.sh --no-toolchain` if the main checkout isn't populated yet) without changing `~/.blood/default` for sibling worktrees:
 
 ```sh
-main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood blood/drawing_fonts/src/noto_sans.blood blood/desktop/src/inter.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
+blood/bootstrap-worktree.sh
 ```
 
-`cp -c` makes copies that take no room on APFS. Never share `target/` or `.blood/` with another checkout.
+Never share Rust `target/` across concurrent checkouts. Blood 0.0.26 stores its workspace cache under `~/.cache/blood` rather than a per-checkout `blood/.blood` directory (if an older `blood/.blood` remains, do not copy it with `cp -Rc` into every worktree).
 
 ## Compare with Rust
 

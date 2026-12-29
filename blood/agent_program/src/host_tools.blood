@@ -3,8 +3,9 @@ namespace agent_program
 
 /// Cowork's side of a turn. Calls can take as long as the user takes to answer, and several can run at once.
 pub shareable service HostTools {
-    /// Runs one of Cowork's own tools. `args` is an object.
-    fn run(name: str, args: std.json.Value) -> ToolOutput;
+    /// Runs one of Cowork's own tools. `args` is an object. `in_script` says that a script of the model's gets the result, not
+    /// the model itself.
+    fn run(name: str, args: std.json.Value, in_script: bool) -> ToolOutput;
     /// Whether the program may do what it describes in `params`. `method` is what it calls the question.
     fn approves(method: str, params: std.json.Value) -> bool;
     /// Asks the user, and returns the answer in the form the program expects.
@@ -13,7 +14,7 @@ pub shareable service HostTools {
 
 /// For a turn without tools. It allows nothing.
 pub layer NoHostTools: HostTools {
-    fn run(_name: str, _args: std.json.Value) -> ToolOutput { ToolOutput.failed("Cowork's tools aren't available in this turn.") }
+    fn run(_name: str, _args: std.json.Value, _in_script: bool) -> ToolOutput { ToolOutput.failed("Cowork's tools aren't available in this turn.") }
     fn approves(_method: str, _params: std.json.Value) -> bool { false }
     fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([("answers", loose.object([]))]) }
 }

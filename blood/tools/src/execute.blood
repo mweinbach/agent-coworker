@@ -24,7 +24,7 @@ priv layer Programs(move table: std.sync.Shared<Registry>): program_tools.Dispat
     }
 }
 
-priv layer Execute(move table: std.sync.Shared<Registry>, source: tool_catalog.Caller): tool_catalog.Executor needs { Step } {
+priv layer Execute(move table: std.sync.Shared<Registry>, source: tool_catalog.Caller, in_script: bool): tool_catalog.Executor needs { Step } {
     defer release(move table)
     fn parallel(call: tool_catalog.Call) -> bool {
         if program_tools.pending() { return false }
@@ -40,11 +40,11 @@ priv layer Execute(move table: std.sync.Shared<Registry>, source: tool_catalog.C
         }
     }
     fn run(call: tool_catalog.Call) -> Result<tool_core.Output, tool_core.Error> {
-        table.with { r => try direct_call(r, source, call) }
+        table.with { r => try direct_call(r, source, call, in_script) }
     }
 }
 
-priv fn direct_call(r: Registry, source: tool_catalog.Caller, call: tool_catalog.Call) -> tool_core.Output
+priv fn direct_call(r: Registry, source: tool_catalog.Caller, call: tool_catalog.Call, in_script: bool) -> tool_core.Output
     needs { Step } fails { tool_core.Error } {
     let ctx = r.ctx.clone()
     ctx.call_id = call.id.clone()
@@ -60,17 +60,17 @@ priv fn direct_call(r: Registry, source: tool_catalog.Caller, call: tool_catalog
             tool_core.before(name)?
             let args = tool_core.validate(d.parameters, call.args)?
             let answer = program_tools.run(ctx, name, args)?
-            return publish_answer(r, ctx, call, move answer)?
+            return publish_answer(r, ctx, call, move answer, false)?
         }
         fail disabled(name)
     }
     let answer = invoke_tool(r, ctx, source, name, call.args)?
-    publish_answer(r, ctx, call, move answer)?
+    publish_answer(r, ctx, call, move answer, in_script)?
 }
 
-priv fn publish_answer(r: Registry, ctx: tool_core.Context, call: tool_catalog.Call, move answer: tool_core.Output) -> tool_core.Output
+priv fn publish_answer(r: Registry, ctx: tool_core.Context, call: tool_catalog.Call, move answer: tool_core.Output, in_script: bool) -> tool_core.Output
     needs { tool_core.Host, tool_files.FileSys, std.sys.Fs } fails { tool_core.Error } {
-    tool_files.spill(ctx, call.name, tool_files.wrapped_name(call.name, call.args), call.id, move answer, r.threshold)?
+    tool_files.spill(ctx, call.name, tool_files.wrapped_name(call.name, call.args), call.id, move answer, r.threshold, in_script)?
 }
 
 priv fn disabled(name: str) -> tool_core.Error { tool_core.error("Tool '${name}' isn't enabled for this step.") }

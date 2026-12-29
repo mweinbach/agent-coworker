@@ -19,6 +19,24 @@ priv fn call_of(tool: str, turn: str) -> std.json.Value {
     loose.object([("threadId", loose.text("thread")), ("turnId", loose.text(turn)), ("tool", loose.text(tool)), ("arguments", loose.object([]))])
 }
 
+test "a call from a script is known by its id" {
+    let plan = Plan.of(asking(.None), SETUP)
+    for (id, wanted) in [("exec-6e58f799", true), ("call_1", false)] {
+        let call = config_core.object_of(call_of("find", "turn")) ?? Map.new()
+        call.insert("callId", loose.text(id))
+        assert plan.ask("thread", "turn", "item/tool/call", config_core.object_value(call)) is .Run { in_script, .. } && in_script == wanted
+    }
+}
+
+test "scripts learn how to show pictures when a tool gives some" {
+    let request = asking(.None)
+    assert !Plan.of(request, SETUP).new_thread().encode().contains("data:image/")
+    request.tools.push(inference.ToolDefinition { name: "pdf_render", description: "Draws.", parameters: .Null })
+    let thread = Plan.of(request, SETUP).new_thread()
+    assert (loose.string_at(thread, "developerInstructions") ?? "").contains(ABOUT_PICTURES)
+    assert (loose.string_at(loose.items_of(at(thread, "dynamicTools"))[1], "description") ?? "") == "Draws. ${PICTURES_IN_SCRIPT}"
+}
+
 test "only tools of the turn run, and only for this turn" {
     // Without a list of allowed tools.
     let plan = Plan.of(asking(.None), SETUP)

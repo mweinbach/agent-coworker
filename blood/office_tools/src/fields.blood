@@ -276,13 +276,14 @@ fn sheet_edit_tool(edits: str) -> inference.ToolDefinition {
 fn sheet_read_tool() -> inference.ToolDefinition {
     let form = fields_of([
         ("file", r#"{"type":"string","description":"Path to the spreadsheet: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, or .tsv."}"#),
-        ("range", r#"{"type":"string","description":"Cells to read, such as 'Budget!A1:F40', 'Budget!A:C', or 'Budget!2:9'. Put sheet names with spaces in single quotes."}"#),
+        ("range", r#"{"type":"string","description":"Cells to read, such as 'Budget!A1:F40', 'Budget!A:C', or 'Budget!2:9', or the name of a sheet. Put sheet names with spaces in single quotes."}"#),
+        ("ranges", r#"{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Several ranges or sheets to read in one call, such as ['Budget!A1:F40', 'Costs!A:C', 'Summary']."}"#),
         ("sheet", r#"{"type":"string","description":"Sheet to read when 'range' does not name one."}"#),
         ("show", r#"{"type":"string","enum":["values","formulas","raw"],"description":"'values' shows cells as formatted (default), 'formulas' shows formulas where there are any, and 'raw' shows stored numbers with all digits."}"#),
         ("formats", r#"{"type":"boolean","description":"Also list number formats, fonts, fills, borders, and column widths of the range."}"#),
         ("find", r#"{"type":"string","description":"Return only the cells whose text or formula contains this, in the range, the sheet, or the whole workbook."}"#),
     ], ["file"])
-    tool_core.definition("sheet_read", "Read an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file. With only 'file' it lists the sheets with their size, tables, charts, errors, and first rows. With 'range' it returns cells with their addresses, as values or as formulas, and on request the formats. 'find' searches cells. Reports protection, macros and conversion notes.", form)
+    tool_core.definition("sheet_read", "Read an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file. With only 'file' it lists the sheets with their size, tables, charts, errors, and first rows. With 'range', or 'ranges' for several places at once, it returns cells with their addresses, as values or as formulas, and on request the formats. 'find' searches cells. Reports protection, macros and conversion notes.", form)
 }
 
 fn sheet_render_tool() -> inference.ToolDefinition {

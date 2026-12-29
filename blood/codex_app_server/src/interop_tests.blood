@@ -55,7 +55,7 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
         let said = (text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly.")
         said = said.replace("sandboxing, and approvals for this turn.", "sandboxing, approvals, and native web search/fetch for this turn.")
         said = said.replace("for local files and commands.", "for local files, commands, and web access.")
-        for line in [SEARCH_IS_OURS, SEARCH_IS_OFF] { said = said.replace("${line}\n", "") }
+        for line in [SEARCH_IS_OURS, SEARCH_IS_OFF, ABOUT_PICTURES] { said = said.replace("${line}\n", "") }
         all.insert("developerInstructions", loose.text(said))
     }
     config.insert("features", config_core.object_value(features))

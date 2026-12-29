@@ -193,22 +193,31 @@ fn ocr_text(words: [Word]) -> str {
     s
 }
 
+/// Most pages of one [[Book.extract]], and the bytes of text after which it stops.
+const TEXT_PAGES: u64 = 25
+const TEXT_ROOM: u64 = 40_000
+/// Most pages it recognizes when nobody says which pages to read. Each takes a while.
+const USUAL_SCANS: u64 = 10
+
+/// Reads the pages that fit into one answer, at least one, and says which are left.
 fn Book.extract(mut d: Book, file: str, args: std.json.Value) -> std.json.Value needs { Ocr, tool_core.Host } fails { tool_core.Error } {
     let mode = option(args, "ocr", "auto")
     if mode != "auto" && mode != "always" && mode != "never" { fail tool_core.error("ocr must be 'auto', 'always', or 'never'.") }
     let spec = string(args, "pages").trim()
-    let indices = if spec.is_empty() { [i for i in 0..std.num.min(10, d.pages.len())] } else { selected(spec, d.pages.len())? }
-    if indices.len() > 25 { fail tool_core.error("pdf_text reads at most 25 pages per call; pass a narrower 'pages' range.") }
+    let indices = selected(spec, d.pages.len())?
     let pages: Vec<std.json.Value> = []
     let note = ""
     let total: u64 = 0
+    let scans: u64 = 0
     for i in indices {
+        if pages.len() == TEXT_PAGES || (spec.is_empty() && scans == USUAL_SCANS) { break }
         tool_core.check_cancelled()?
         let page = d.pages[i]
         let scene = d.scene(page)?
         let text = scene.text.trim_end()
         let used = false
         if mode == "always" || (mode == "auto" && text.trim().is_empty() && !scene.images.is_empty()) {
+            scans += 1
             let words = d.ocr_page(scene, []) catch {
                 e => {
                     tool_core.check_cancelled()?
@@ -224,9 +233,16 @@ fn Book.extract(mut d: Book, file: str, args: std.json.Value) -> std.json.Value 
             }
         }
         total += text.len()
+        if total > TEXT_ROOM && !pages.is_empty() { break }
         if total > MAX_TEXT { fail tool_core.error(TOO_BIG) }
         pages.push(loose.object([("page", jn(i + 1)), ("text", jt(text)), ("ocr", loose.flag(used))]))
     }
+    let read = pages.len()
     let result = loose.object([("file", jt(file)), ("page_count", jn(d.pages.len())), ("pages", loose.list(pages))])
+    if read < indices.len() {
+        let rest = page_ranges(indices[read..])
+        result = changed(result, "next_pages", jt(rest))
+        result = changed(result, "note", jt("This answer stops before pages $rest. Pass next_pages as 'pages' to read on."))
+    }
     if note.is_empty() { result } else { changed(result, "ocr_unavailable", jt(note)) }
 }

@@ -100,6 +100,21 @@ fn selected(spec: str, total: u64) -> Vec<u64> fails { tool_core.Error } {
     indices
 }
 
+/// The numbers of the pages at `indices`, as [[selected]] takes them: `4-9,12`.
+fn page_ranges(indices: [u64]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < indices.len {
+        let last = i
+        while last + 1 < indices.len && indices[last + 1] == indices[last] + 1 { last += 1 }
+        if !out.is_empty() { out.push(",") }
+        out.push("${indices[i] + 1}")
+        if last > i { out.push("-${indices[last] + 1}") }
+        i = last + 1
+    }
+    out
+}
+
 fn Book.selection(d: Book, args: std.json.Value, key: str, all: bool) -> Vec<u64> fails { tool_core.Error } {
     let .Some(value) = args.get_view(key) else {
         if all { return selected("all", d.pages.len())? }

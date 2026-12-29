@@ -309,7 +309,7 @@ priv fn noted(key: str, value: std.json.Value) -> inference.ProviderMeta {
 priv fn whole_arguments(b: Block) -> Option<Map<str, std.json.Value>> {
     if b.text.trim() == "" { return .Some(arguments_in(b.raw)) }
     let v = std.json.Value.parse(b.text) catch { std.json.Bad { .. } => return .None }
-    config_core.object_of(v)
+    config_core.object_from(move v)
 }
 
 priv fn finished_call(b: Block, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {

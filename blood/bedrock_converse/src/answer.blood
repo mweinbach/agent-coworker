@@ -217,7 +217,7 @@ priv fn AnswerReader.end_block(mut r: AnswerReader, index: u64, mut out: Vec<inf
 priv fn whole_arguments(text: str) -> Option<Map<str, std.json.Value>> {
     if text.trim() == "" { return .Some(Map.new()) }
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
-    config_core.object_of(v)
+    config_core.object_from(move v)
 }
 
 priv fn finished_call(b: Block, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {

@@ -301,7 +301,7 @@ priv fn first_waiting(mut all: Vec<str>) -> Option<str> { try { .Some(all.remove
 priv fn whole_arguments(raw: str) -> Option<Map<str, std.json.Value>> {
     if raw.trim() == "" { return .Some(Map.new()) }
     let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
-    config_core.object_of(v)
+    config_core.object_from(move v)
 }
 
 priv fn finished_reasoning(item: std.json.Value, id: str, usual: inference.ProviderMeta, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {

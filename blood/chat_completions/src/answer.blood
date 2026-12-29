@@ -83,7 +83,7 @@ pub impl inference.AnswerReader for AnswerReader {
         let arguments: Vec<Map<str, std.json.Value>> = []
         for call in r.calls {
             let parsed = try std.json.Value.parse(call.arguments)
-            let whole: Option<Map<str, std.json.Value>> = match parsed { .Ok(v) => config_core.object_of(v), .Err(_) => .None }
+            let whole: Option<Map<str, std.json.Value>> = match parsed { .Ok(v) => config_core.object_from(move v), .Err(_) => .None }
             // Some models write JSON that is almost right. But at the token limit, it was cut off.
             if whole is .None && call.arguments.trim() != "" && stop_reason is .Length {
                 fail inference.CallError.network("Chat Completions stream ended with incomplete tool call arguments.")

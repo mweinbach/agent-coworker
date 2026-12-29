@@ -93,3 +93,6 @@ pub fn start(root: str, target: str, args: [str]) -> bool needs { std.sys.Proces
         .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort(); false }
     }
 }
+
+/// Forgets an update that isn't wanted anymore.
+pub fn Ready.drop(r: Ready) needs { std.sys.Fs } { std.sys.Fs.remove_tree(r.work) ?? () }

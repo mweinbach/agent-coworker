@@ -36,7 +36,7 @@
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui_desktop.DesktopSys, ui_desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui_desktop.DesktopSys, ui_desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live, std.os.Libc, model_http.AppleTlsSys } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -53,17 +53,35 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     if !args.is_empty() && args[0] is "--scene" | "--list-scenes" | "--bench" | "--scene-test" {
         return scenes(args)
     }
-    run(args)
+    provide { model_http.SystemTls, model_http.KeptConnections } {
+        if args.len() > 0 && args[0] == "--update" { return update_now(args[1..args.len()]) }
+        let own = self_update.Own.find(std.sys.Env.snapshot())
+        let lane = UpdateLane { asks: std.sync.Channel.unbounded<UpdateAsk>(), news: std.sync.Channel.unbounded<UpdateNews>() }
+        let leave = Leaving {}
+        let code = scope {
+            let updates = fork { update_worker(own,lane.asks,lane.news) }
+            let code = run(args,own,lane,mut leave)
+            lane.asks.close()
+            leave.finish(args)
+            // A download can wait half a minute for a server that went quiet. What it left goes away at a later launch.
+            if leave.busy { std.os.exit(code) }
+            updates.join_ok()
+            code
+        }
+        lane.asks.release()
+        lane.news.release()
+        code
+    }
 }
 
-bundle MainThread = { ui.WindowHost, ui_desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.TlsRoots, ui.WindowHost, ui_desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns
 /// bytes. Reconnect drops the old task and its questions before creating a new one.
-priv fn run(args: [str]) -> u8 needs { MainThread } {
+priv fn run(args: [str], own: Option<self_update.Own>, lane: UpdateLane, mut leave: Leaving) -> u8 needs { MainThread } {
     let s = State {}
-    s.release = installed_build()
+    s.meet_updates(own)
     let startup = client.Startup {}
     let i: u64 = 0
     while i < args.len {
@@ -136,6 +154,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.recall_update()
     s.restore_known()
     s.allow_from_options()
     s.recall_allowed()
@@ -163,7 +182,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {
         r.set_idle_wait_ms(LONGEST_PAUSE)
-        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { let _ = d.keep_drafts(0,true); return 0 }
+        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { let _ = d.keep_drafts(0,true); leave = d.main.leaving(); return 0 }
         let actions = std.mem.take(mut d.main.effects)
         for e in move actions {
             if d.main.quit && !(e is .Remember) { continue }
@@ -174,7 +193,6 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .BringOver => d.main.bring_earlier()
                 .Remember => { d.main.store_preferences(); d.main.store_known() }
                 .SaveDiagnostics => d.main.export_diagnostics()
-                .CheckRelease => d.main.review_release()
                 .OpenUrl(url) => d.main.launch_link(url)
                 .Reveal(path) => d.main.reveal(path)
                 .ReadLook => d.main.act(.Set(.SystemLook(system_is_dark())))
@@ -186,8 +204,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             }
             r.invalidate(0)
         }
+        if d.main.update_turn(std.sys.Clock.now()/1_000_000,lane) { r.invalidate_all() }
         if provide { drawing_fonts.FontFiles.Nothing } { d.look_after(mut r) } { r.invalidate_all() }
     }
+    leave = d.main.leaving()
     if d.main.quit { let _ = d.keep_drafts(0,true) }
     if d.main.root.is_empty() { return 0 }
     d.main.reconnect = true
@@ -298,6 +318,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
                     if d.main.rescue_turn(std.sys.Clock.now()/1_000_000,copies,copy_news) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
+                    if d.main.update_turn(std.sys.Clock.now()/1_000_000,lane) { dirty = true }
                     if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
                 }
@@ -327,6 +348,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         desk.join_ok()
         projector.join_ok()
     }
+    leave = d.main.leaving()
     if r.open_error_count() == 0 { 0 } else { 2 }
 }
 
@@ -553,7 +575,6 @@ fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool ne
             .Page(id) => ok = !live || worker.page(id)
             // The address comes from the worker. It is on this computer, so [[safe_link]] would refuse it.
             .ShowPage(url) => { if !open_address(url) { s.error = "Could not open the page." }; dirty = true }
-            .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
             .ReadEase => { let ease = system_ease(); if ease != s.pages.ease { s.act(.Set(.SystemEase(ease))); dirty = true } }
             .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }

@@ -1,42 +1,90 @@
-/// Settings, Updates. A release file that was chosen by hand is checked against the keys in this build.
+/// Settings, Updates: the version that runs, the channel that newer ones come from, and how far the next one is.
 namespace desktop
 
-priv fn State.release_state(s: State) -> updater.State { s.release_result.clone() ?? updater.initial(s.release) }
-
 fn updates_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let off = s.release_state().status is "disabled" | "unavailable"
-    press(mut v,p,"check","","Check for updates",.Soft,!off,.CheckRelease)
+    if s.update.ready.is_some() { press(mut v,p,"restart","rotate-cw","Restart to update",.Primary,true,.Set(.Update(.Restart))) }
+    else { press(mut v,p,"check","","Check for updates",.Soft,s.update.can && !s.update.busy,.Set(.Update(.Look))) }
 }
 
-priv fn release_word(state: updater.State) -> (str,Hue) {
-    match state.status {
-        "checking" => ("Checking",.Plain)
-        "available" => ("Update available",.Warning)
-        "downloading" => ("Downloading",.Plain)
-        "downloaded" => ("Ready to install",.Good)
-        "installing" => ("Installing",.Plain)
-        "up-to-date" | "not-available" => ("Up to date",.Good)
-        "disabled" => (if state.packaged { "Unavailable" } else { "Updates off" },.Plain)
-        "unavailable" => ("Unavailable",.Plain)
-        "error" => ("Error",.Bad)
-        _ => ("Idle",.Plain)
+priv fn channel_about(c: updater.Channel) -> str {
+    match c {
+        .Stable => "Finished versions that were tested for a while."
+        .Dev => "New builds as soon as they are made, sometimes several in a day. They get new things first, and new faults too."
     }
 }
 
+/// What the page says about the newest version: a title, an explanation, a word for the badge and its color.
+fn State.update_words(s: State) -> (str,str,str,Hue) {
+    let u = s.update.state
+    let channel = s.update_channel()
+    let version = u.available_version ?? ""
+    match u.status {
+        "disabled" => if s.release.packaged { ("No updates","This copy can’t update itself. To get a newer version, quit Cowork and put the new one in its place. Your chats, settings and keys stay.","Unavailable",.Plain) }
+            else { ("No updates","This is a development build, so it doesn’t look for updates.","Off",.Plain) }
+        "checking" => ("Looking for a newer version","","Checking",.Plain)
+        "available" => ("Version $version is available",if s.pages.options.auto_update { "It downloads by itself." } else { "Download it now, or turn on automatic updates." },"Available",.Warning)
+        "downloading" => ("Downloading version $version",download_words(u),"Downloading",.Plain)
+        "downloaded" => ("Version $version is ready","It takes the place of this one when you close Cowork. Restart to have it now.","Ready",.Good)
+        "error" => ("Couldn’t update",u.error.clone() ?? "","Problem",.Bad)
+        "unpublished" => ("Nothing on ${channel.name()} yet",if channel == s.update.came_from { "Nothing has been released on this channel yet." } else { "You keep this version until the first one is released there." },"Waiting",.Plain)
+        "up-to-date" => if channel == s.update.came_from { ("You have the newest version","","Up to date",.Good) }
+            else { ("Nothing newer on ${channel.name()} yet","You keep this version, which is newer, until the next ${channel.name()} version is released.","Waiting",.Plain) }
+        _ => ("Not checked yet",if s.pages.options.auto_update { "Cowork looks for a newer version shortly after it opens." } else { "" },"",.Plain)
+    }
+}
+
+priv fn download_words(u: updater.State) -> str {
+    let (got,all) = (u.downloaded_bytes ?? 0,u.total_bytes ?? 0)
+    if all == 0 { return "" }
+    let base = "${megabytes(got)} of ${megabytes(all)} MB"
+    let speed = u.bytes_per_second ?? 0
+    if speed == 0 { return base }
+    let left = (all-std.num.min(got,all))/speed
+    if left < 60 { "$base, less than a minute left" } else { "$base, about ${counted((left+59)/60,"minute")} left" }
+}
+
+priv fn megabytes(n: u64) -> u64 { (n+500_000)/1_000_000 }
+
 fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let state = s.release_state()
-    let off = state.status is "disabled" | "unavailable"
-    let above: f32 = 0.0
-    if state.error is .Some(problem) { notice(mut v,p,"problem",.Bad,shorten(problem,260)) { mut v => nothing(mut v) }; above = 28.0 }
-    section_header(mut v,p,"updates","Application updates","The version you have, and whether a newer one is out.",above) { mut v => nothing(mut v) }
-    let (word,h) = release_word(state)
-    let version = if state.current_version.starts_with("development") { "Cowork Desktop" } else { "Cowork Desktop v${state.current_version}" }
-    setting(mut v,p,"version",Setting { title: version, about: if state.packaged { "Packaged desktop build" } else { "Development build" }, first: true }) { mut v => badge(mut v,p,"state",word,h) }
-    let detail = if (state.available_version ?? state.version ?? "") != "" { "Latest detected version: v${state.available_version ?? state.version ?? ""}" }
-        else if off && !state.packaged { "This is a development build, so in-app update checks are disabled." }
-        else if off { "This copy can’t update itself. To get a newer version, quit Cowork and put the new one in its place. Your chats, settings and keys stay." }
-        else { "Choose a signed release file to see what it holds. Checking never downloads or installs an app." }
-    setting(mut v,p,"status",Setting { title: "Release status", about: detail }) { mut v => caption(mut v,"pending",if off { "Unavailable" } else { "No pending restart" },p.dim,14.0,0,false) }
-    section_header(mut v,p,"notes","Release notes","",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(updater.RELEASE_NOTES_URL)) }
-    if state.notes is .Some(notes) { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => page_text(mut v,"notes",shorten(notes,8192),p.dim) } }
+    let off = !s.update.can
+    let version = if s.release.packaged { "Cowork ${s.release.current_version}" } else { "Cowork" }
+    let made = if !s.release.packaged { "Development build" } else if off { "Packaged build" } else { "From the ${s.update.came_from.name()} channel" }
+    section_header(mut v,p,"updates","This version","",0.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"version",Setting { title: version, about: made, first: true }) { mut v => nothing(mut v) }
+    let (title,about,word,h) = s.update_words()
+    let u = s.update.state
+    setting(mut v,p,"status",Setting { title, about: shorten(about,300) }) { mut v =>
+        if u.status == "available" && !s.pages.options.auto_update { press(mut v,p,"get","download","Download",.Primary,!s.update.busy,.Set(.Update(.Get))) }
+        else if word != "" { badge(mut v,p,"state",word,h) }
+    }
+    if u.status == "downloading" { update_bar(mut v,p,(u.download_progress ?? 0.0)/100.0) }
+    if !off {
+        section_header(mut v,p,"how","Where updates come from","",28.0) { mut v => nothing(mut v) }
+        let channel = s.update_channel()
+        setting(mut v,p,"channel",Setting { title: "Channel", about: channel_about(channel), first: true, wide: 170.0 }) { mut v =>
+            segments(mut v,p,"channel",["Stable","Dev"],if channel is .Stable { 0 } else { 1 }) { i => .Set(.Update(.Pick(updater.CHANNELS[i]))) }
+        }
+        setting(mut v,p,"auto",Setting { title: "Update automatically", about: "Downloads new versions in the background, and installs them when you close Cowork. Your work is never interrupted." }) { mut v =>
+            switch(mut v,p,"auto","Update automatically",s.pages.options.auto_update,.Set(.Update(.Automatic)))
+        }
+    }
+    let notes = u.notes ?? ""
+    let page = if u.available_version is .Some(next) && s.update_channel() is .Dev { "${PROJECT_PAGE}/releases/tag/blood-dev-$next" } else { "${PROJECT_PAGE}/releases" }
+    let shown = notes != "" && u.available_version.is_some()
+    section_header(mut v,p,"notes",if shown { "What’s new" } else { "Release notes" },"",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(page)) }
+    if shown { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => page_text(mut v,"notes",shorten(notes,8192),p.dim) } }
+}
+
+priv fn update_bar(mut v: ui.View<Msg>, p: Paint, share: f32) {
+    let track = v.style(ui.Style { bg: .Some(p.soft), corners: .Capsule })
+    let done = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let wide = page_width(v)
+    v.row("bar",ui.Box { h: .Fixed { pt: 4.0 }, style: track }) { mut v =>
+        v.rect("done",ui.Box { w: .Fixed { pt: std.num.max(4.0,wide*std.num.clamp(share,0.0,1.0)) }, h: .Fill, style: done })
+    }
+}
+
+/// The line at the bottom of the sidebar, once a new version only waits for the app to close.
+fn update_offer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.update.ready.is_some() { side_link(mut v,p,"update","rotate-cw","Restart to update",false,.Set(.Update(.Restart))) }
 }

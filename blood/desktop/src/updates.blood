@@ -1,0 +1,295 @@
+/// Updates of the app itself. A worker looks for a newer build of the chosen channel and gets it. The app is replaced when it
+/// closes, so an update never interrupts anything, and "Restart to update" only closes and opens it again.
+/// What an update has to fulfil is in the packages `updater` and `self_update`.
+namespace desktop
+
+/// How long the app has been open before it looks for the first time, in milliseconds.
+priv const FIRST_LOOK: u64 = updater.STARTUP_DELAY_SECONDS*1000
+/// Someone who opens the page gets a fresh answer, unless there is one that is not older than this.
+priv const FRESH: u64 = 60_000
+
+/// What a look is for. Another order stops a download.
+@derive(Copy,Eq)
+enum UpdateAction { Pick(updater.Channel), Automatic, Look, Get, Restart }
+
+enum UpdateAsk {
+    /// `have` is the version that waits already.
+    Look { turn: u64, channel: updater.Channel, get: bool, have: str },
+    /// The person went to another channel, so this one is not wanted anymore.
+    Drop(self_update.Ready),
+}
+
+enum UpdateNews { Told(u64,updater.State), Ready(u64,updater.State,self_update.Ready), Done(u64) }
+
+struct UpdateDesk {
+    /// This copy came from a package that can update itself.
+    can: bool = false,
+    /// The channel that this copy came from, whatever is chosen now.
+    came_from: updater.Channel = .Stable,
+    state: updater.State = updater.initial(developer_build()),
+    /// Unpacked, and put into place when the app closes.
+    ready: Option<self_update.Ready> = .None,
+    busy: bool = false,
+    /// Open the new version after closing.
+    restart: bool = false,
+    /// The number of the last look. Answers to earlier ones are for another channel.
+    turn: u64 = 0,
+    looked_at: u64 = 0,
+    next: u64 = 0,
+    page_open: bool = false,
+    asks: Vec<UpdateAsk> = [],
+}
+
+/// What this copy knows of itself, before the settings say which channel is wanted.
+fn State.meet_updates(mut s: State, own: Option<self_update.Own>) {
+    let .Some(o) = own else { return }
+    s.release = o.config()
+    s.update.came_from = o.channel
+    s.update.state = updater.initial(s.release)
+    s.update.can = s.update.state.status != "disabled"
+}
+
+fn State.update_channel(s: State) -> updater.Channel { s.pages.options.update_channel ?? s.update.came_from }
+
+fn State.update_action(mut s: State, action: UpdateAction) {
+    match action {
+        .Pick(channel) => {
+            if channel == s.update_channel() { return }
+            s.pages.options.update_channel = .Some(channel)
+            s.effects.push(.Remember)
+            if std.mem.take(mut s.update.ready) is .Some(old) { s.update.asks.push(.Drop(old)) }
+            s.update.state = updater.initial(s.release)
+            s.look_for_update(s.pages.options.auto_update)
+        }
+        .Automatic => {
+            s.pages.options.auto_update = !s.pages.options.auto_update
+            s.effects.push(.Remember)
+            if s.pages.options.auto_update { s.look_for_update(true) }
+        }
+        .Look => s.look_for_update(s.pages.options.auto_update)
+        .Get => s.look_for_update(true)
+        .Restart => if s.update.ready.is_some() { s.update.restart = true; s.act(.Quit) }
+    }
+}
+
+priv fn State.look_for_update(mut s: State, get: bool) {
+    if !s.update.can { return }
+    s.update.turn += 1
+    s.update.busy = true
+    if s.update.ready.is_none() { s.update.state = updater.State { status: "checking", ..updater.initial(s.release) } }
+    s.update.asks.push(.Look { turn: s.update.turn, channel: s.update_channel(), get, have: if s.update.ready is .Some(r) { r.version.clone() } else { "" } })
+}
+
+/// Looks when it's time, hands the orders to the worker, and takes its answers. True if the screen changed.
+fn State.update_turn(mut s: State, ms: u64, lane: UpdateLane) -> bool {
+    if !s.update.can { return false }
+    let dirty = false
+    if s.update.next == 0 { s.update.next = ms+FIRST_LOOK }
+    let page_open = s.screen is .Settings && s.settings == .Updates
+    let opened = page_open && !s.update.page_open && (s.update.looked_at == 0 || ms-s.update.looked_at > FRESH)
+    s.update.page_open = page_open
+    if !s.update.busy && (opened || (ms >= s.update.next && s.pages.options.auto_update)) { s.look_for_update(s.pages.options.auto_update); dirty = true }
+    if s.update.busy && !s.update.asks.is_empty() {
+        s.update.looked_at = ms
+        s.update.next = ms+1000*if s.update_channel() is .Dev { 3600 } else { updater.POLL_INTERVAL_SECONDS }
+    }
+    for ask in move std.mem.take(mut s.update.asks) { let _ = lane.asks.send(move ask) }
+    for _ in 0..16 {
+        let .Ok(what) = lane.news.try_recv() else { break }
+        s.hear_update(move what)
+        dirty = true
+    }
+    dirty
+}
+
+priv fn State.hear_update(mut s: State, move what: UpdateNews) {
+    match move what {
+        .Told(turn,state) => {
+            if turn != s.update.turn { return }
+            // Until a newer one is there, the one that waits is what counts.
+            if s.update.ready is .Some(r) && (state.status != "downloading" || state.version == .Some(r.version.clone())) { return }
+            s.update.state = state
+        }
+        .Ready(turn,state,ready) => {
+            if turn != s.update.turn { s.update.asks.push(.Drop(ready)); return }
+            if std.mem.replace(mut s.update.ready,.Some(ready)) is .Some(old) { s.update.asks.push(.Drop(old)) }
+            s.update.state = state
+        }
+        .Done(turn) => if turn == s.update.turn { s.update.busy = false }
+    }
+}
+
+/// The way to the worker and back.
+struct UpdateLane { asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<UpdateNews> }
+
+fn update_worker(own: Option<self_update.Own>, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<UpdateNews>)
+    needs { self_update.Web, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let .Some(o) = own else { return }
+    o.tidy()
+    loop {
+        let .Ok(ask) = try asks.recv() else { return }
+        match move ask {
+            .Drop(ready) => ready.drop()
+            .Look { turn, channel, get, have } => {
+                let mine = self_update.Own { channel, ..o.clone() }
+                let done = try {
+                    let found = self_update.look(mine)?
+                    let _ = news.send(.Told(turn,found.state.clone()))
+                    if found.offer is .Some(offer) && get && found.state.version != .Some(have.clone()) {
+                        let ready = offer.prepare({ state => news.send(.Told(turn,state.clone())).is_ok() && asks.len() == 0 && !asks.is_closed() })?
+                        if news.send(.Ready(turn,offer.ready_state(),ready.clone())).is_err() { ready.drop() }
+                    }
+                }
+                if done is .Err(e) { let _ = news.send(.Told(turn,updater.State { status: "error", error: .Some(e.message.clone()), ..updater.initial(mine.config()) })) }
+                let _ = news.send(.Done(turn))
+            }
+        }
+    }
+}
+
+/// What is left to do once the window is gone.
+struct Leaving { ready: Option<self_update.Ready> = .None, restart: bool = false, busy: bool = false, home: str = "", from: str = "" }
+
+fn State.leaving(s: State) -> Leaving {
+    Leaving { ready: s.update.ready.clone(), restart: s.update.restart, busy: s.update.busy, home: s.home.clone(), from: s.release.current_version.clone() }
+}
+
+/// Puts the update in place, and opens the app again if that was asked for. It opens again after a failure too, to say so.
+fn Leaving.finish(l: Leaving, args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(ready) = l.ready else { return }
+    let done = try ready.apply()
+    match done { .Ok(_) => write_update_note(l.home,"to",ready.version), .Err(e) => write_update_note(l.home,"problem",e.message) }
+    if !l.restart { return }
+    let again: Vec<str> = args.to_vec()
+    // On a Mac the new app doesn't get the variables of this one.
+    if !again.contains("--home") && std.sys.Env.var("COWORK_HOME_OVERRIDE") is .Some(home) && home != "" { again.push("--home"); again.push(home) }
+    let _ = self_update.start(ready.root,ready.target,again)
+}
+
+/// Tells the next launch how the update went.
+priv const UPDATE_NOTE: str = "desktop-update.json"
+
+priv fn write_update_note(home: str, key: str, words: str) needs { std.sys.Fs } {
+    if home == "" { return }
+    std.sys.Fs.write_atomic(host_path.join(home,UPDATE_NOTE),std.bytes.of_str(loose.object([(key.clone(),loose.text(words))]).encode()).view_of()) ?? ()
+}
+
+fn State.recall_update(mut s: State) needs { std.sys.Fs } {
+    let path = host_path.join(s.home,UPDATE_NOTE)
+    let read: Option<str> = try { std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(path,4096)?.view_of())? }
+    let .Some(body) = read else { return }
+    std.sys.Fs.remove(path) ?? ()
+    let .Ok(v) = try std.json.Value.parse(body) else { return }
+    if string(v,"problem") != "" { s.error = shorten(string(v,"problem"),300) }
+    else if string(v,"to") != "" && string(v,"to") == s.release.current_version { s.info = "Cowork was updated to ${s.release.current_version}." }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// `cowork-desktop --update` does without a window what the app does with one, and says each step. With `--open` the new version
+/// opens then, and gets the arguments after that.
+fn update_now(args: [str]) -> u8 needs { self_update.Web, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let .Some(own) = self_update.Own.find(std.sys.Env.snapshot()) else { say("This is a development build, so it has no updates."); return 1 }
+    own.tidy()
+    let done = try {
+        let found = self_update.look(own)?
+        say("${own.package.version} (${own.channel.id()}): ${found.state.status} ${found.state.available_version ?? ""}")
+        let .Some(offer) = found.offer else { return if found.state.status is "up-to-date" | "unpublished" { 0 } else { 1 } }
+        let ready = offer.prepare({ _ => true })?
+        say("downloaded ${ready.version}")
+        ready.apply()?
+        say("updated to ${ready.version}")
+        if args.len() > 0 && args[0] == "--open" && !self_update.start(ready.root,ready.target,args[1..args.len()]) { fail self_update.Failure { message: "The new version didn't open." } }
+    }
+    match done { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.message); 1 } }
+}
+
+/// The scenes `settings-updates-…` and `update-offer`: a copy from the dev channel.
+fn State.updates_scene(mut s: State, name: str) {
+    if name != "update-offer" { s.screen = .Settings; s.settings = .Updates }
+    if name == "settings-updates" { return }
+    s.release = updater.Config { packaged: true, current_version: "2026.12.29", target: "darwin-aarch64", public_key: "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=", sequence: 100, line: updater.Channel.Dev.line() }
+    s.update.can = true
+    s.update.came_from = .Dev
+    let base = updater.initial(s.release)
+    let next = updater.State { version: .Some("2026.12.30"), available_version: .Some("2026.12.30"), notes: .Some("A new development build from December 30, 2026."), ..base.clone() }
+    s.update.state = match name {
+        "settings-updates-loading" => updater.State { status: "downloading", download_progress: .Some(38.0), downloaded_bytes: .Some(38_200_000), total_bytes: .Some(100_400_000), bytes_per_second: .Some(4_100_000), ..next.clone() }
+        "settings-updates-ready" | "update-offer" => updater.State { status: "downloaded", ..next.clone() }
+        "settings-updates-manual" => { s.pages.options.auto_update = false; updater.State { status: "available", ..next.clone() } }
+        "settings-updates-stable" => { s.pages.options.update_channel = .Some(.Stable); updater.State { status: "unpublished", ..base.clone() } }
+        "settings-updates-problem" => updater.State { status: "error", error: .Some("Cowork couldn't check for updates. See if you're online, and try again."), ..base.clone() }
+        _ => updater.State { status: "up-to-date", ..base.clone() }
+    }
+    if s.update.state.status == "downloaded" { s.update.ready = .Some(sample_ready("2026.12.30")) }
+}
+
+priv fn sample_ready(version: str) -> self_update.Ready { self_update.Ready { root: "/Applications/Cowork Blood.app", work: "/Applications/.cowork-update-$version", version: version.clone(), target: "darwin-aarch64" } }
+
+test "another channel starts over, and an update for the old one is forgotten" {
+    let s = State {}
+    s.updates_scene("settings-updates-ready")
+    s.update.turn = 3
+    assert s.update_channel() == .Dev
+    s.act(.Set(.Update(.Pick(.Stable))))
+    assert s.update.ready.is_none() && s.update.busy && s.update.state.status == "checking"
+    assert s.update.asks.len() == 2 && s.update.asks[0] is .Drop(_) && s.update.asks[1] is .Look { channel: .Stable, get: true, .. }
+    // The download for the old channel ends after all.
+    s.hear_update(.Told(3,updater.State { status: "downloading", ..s.update.state.clone() }))
+    s.hear_update(.Ready(3,s.update.state.clone(),sample_ready("2026.12.31")))
+    s.hear_update(.Done(3))
+    assert s.update.ready.is_none() && s.update.busy && s.update.state.status == "checking" && s.update.asks.len() == 3
+    s.hear_update(.Told(4,updater.State { status: "unpublished", ..s.update.state.clone() }))
+    s.hear_update(.Done(4))
+    assert !s.update.busy && s.update_words().0 == "Nothing on Stable yet"
+    let next = State {}
+    assert next.read_preferences(s.preference_body())
+    assert next.update_channel() == .Stable && next.pages.options.auto_update
+}
+
+test "an update that waits stays while Cowork looks again, until a newer one is there" {
+    let s = State {}
+    s.updates_scene("settings-updates-ready")
+    s.act(.Set(.Update(.Look)))
+    assert s.update.asks[0] is .Look { have: "2026.12.30", .. } && s.update.state.status == "downloaded"
+    let turn = s.update.turn
+    s.hear_update(.Told(turn,updater.State { status: "available", ..s.update.state.clone() }))
+    s.hear_update(.Told(turn,updater.State { status: "error", ..s.update.state.clone() }))
+    assert s.update.state.status == "downloaded"
+    s.update.asks.clear()
+    s.hear_update(.Ready(turn,s.update.state.clone(),sample_ready("2026.12.31")))
+    assert s.leaving().ready == .Some(sample_ready("2026.12.31")) && s.update.asks.len() == 1
+}
+
+test "a restart asks about unsaved work, and keeping Cowork open calls it off" {
+    let s = fixture("word-editor")
+    s.act(.Set(.Update(.Restart)))
+    assert !s.verifying_exit
+    s.update.ready = .Some(sample_ready("2026.12.30"))
+    s.act(.Set(.Update(.Restart)))
+    assert s.verifying_exit && !s.quit && s.leaving().restart
+    s.act(.KeepOpen)
+    assert !s.leaving().restart && s.leaving().ready.is_some()
+}
+
+test "the next launch says how the update went, once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = State { home: dir.path() }
+        s.updates_scene("update-offer")
+        write_update_note(s.home,"to","2026.12.29")
+        s.recall_update()
+        assert s.info == "Cowork was updated to 2026.12.29." && s.error == ""
+        s.info = ""
+        s.recall_update()
+        assert s.info == ""
+        // Someone put an older copy back since.
+        write_update_note(s.home,"to","2026.12.30")
+        s.recall_update()
+        assert s.info == ""
+        write_update_note(s.home,"problem","It didn't fit.")
+        s.recall_update()
+        assert s.error == "It didn't fit."
+    }
+}

@@ -126,7 +126,7 @@ priv fn target_defaults(
     if config is .Some(c) && c.tool_calling is .Some(t) {
         history.tool_calling = .Some(apply_tool_defaults(history.tool_calling,t))
     }
-    if changed || update_options || update_tools || previous_mcp != row.data.enable_mcp { history.runtime = .None }
+    if changed || update_options || update_tools || previous_mcp != row.data.enable_mcp { history.settings_changed() }
     if config is .Some(c) && c.backups_enabled.is_some() { row.data.backups_enabled_override = c.backups_enabled }
     if row.data.backups_enabled_override.is_some() { state.backups_enabled = row.data.backups_enabled_override }
     state.max_steps = .Some(history.max_steps ?? home.max_steps)

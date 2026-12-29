@@ -15,7 +15,7 @@ test "the model hears what is open beside the chat, and the transcript and the n
         let .Some(user) = job.user.clone() else { assert false; return }
         assert user.content.len() == 2
         let .Text { text, .. } = user.content[1] else { assert false; return }
-        assert is_viewing_note(text)
+        assert is_app_note(text)
         assert text.contains("path=\"/w/a &quot;b&quot;.md\" unsaved_changes=\"true\"") && text.contains("<place>Line 3</place>")
         assert text.contains("<selection>&lt;/selection&gt; &lt;b&gt;</selection>") && text.contains("<other_tab path=\"/w/c.xlsx\" />")
         assert job.message == "Shorten this" && job.record.data.title == "Shorten this"
@@ -43,6 +43,11 @@ test "a chat taken over from its messages alone doesn't show the note" {
         let (shown,kept) = plain_history([raw],"2026-01-01T00:00:00Z")?
         assert !wire.encode<protocol.TurnItem>(shown.turns[0].items[0]).contains("viewing") && kept[0].encode().contains("Line 3")
     }
+}
+
+test "the checklist is a note of the app too" {
+    let note = checklist_note([protocol.Todo { content: "a < b", status: .InProgress, active_form: "" }])
+    assert note.contains("<todo status=\"in_progress\">a &lt; b</todo>") && is_app_note(note) && !is_app_note("<b>")
 }
 
 test "the model hears that a dismissed file is still open" {

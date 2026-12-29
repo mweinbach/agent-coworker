@@ -29,6 +29,7 @@ test "usage snapshot, last turn and wire events stay separate and scoped to this
     let s = usage_state()
     let .Some(c) = s.usage.current else { assert false; return }
     assert c.tokens == .Some(22900) && c.input == .Some(19600) && c.output == .Some(3300)
+    assert cached_tokens(c).ends_with("%)") && !cached_tokens(UsageCount { input: .Some(0), cache: .Some(0) }).contains("%")
     assert c.cache == .Some(1400) && c.cost == .Some(1.75)
     assert s.usage.last is .Some(n) && n.tokens == .Some(854)
     assert s.usage.status is .Some(b) && b.warning_triggered && !b.stop_triggered

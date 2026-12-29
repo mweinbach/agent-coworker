@@ -65,6 +65,10 @@ pub fn StepRequest.word(r: StepRequest, provider: protocol.ProviderId, names: [s
 pub struct StepResult {
     pub message: Message,
     pub usage: protocol.TurnUsage,
+    /// What each request to the model used, if a program made more than this one. Not those of its subagents.
+    pub requests: Vec<protocol.TurnUsage> = [],
+    /// Whether a program went on with the conversation it had, and so knows what it did before. None for everything else.
+    pub went_on: Option<bool> = .None,
     /// Who used how much, when more than one model ran. Empty if it was all the requested one.
     pub shares: Vec<ModelShare> = [],
     pub continuation: Option<Continuation> = .None,

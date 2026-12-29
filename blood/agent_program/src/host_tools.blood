@@ -28,6 +28,17 @@ pub shareable service RunningTurn {
     fn took(message_id: str, is_taken: bool);
     /// The program's plan has changed. This is all of it.
     fn show_todos(todos: Vec<protocol.Todo>);
+    /// The program had begun, but the turn fails or was stopped. This comes before the error.
+    fn broke_off(left: Leftover);
+}
+
+/// What there is of a turn without an end.
+pub struct Leftover {
+    /// How the next turn can go on, with all that the program did until then.
+    pub continuation: Option<inference.Continuation>,
+    /// As in `inference.StepResult`.
+    pub requests: Vec<protocol.TurnUsage>,
+    pub went_on: bool,
 }
 
 /// For a turn that nobody watches.
@@ -35,6 +46,7 @@ pub layer NoRunningTurn: RunningTurn {
     fn next_message() -> Option<inference.Message> { .None }
     fn took(_message_id: str, _is_taken: bool) {}
     fn show_todos(_todos: Vec<protocol.Todo>) {}
+    fn broke_off(_left: Leftover) {}
 }
 
 pub struct ToolOutput {

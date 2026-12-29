@@ -25,8 +25,10 @@ priv fn control_line(id: str, subtype: str) -> str {
 
 /// The line with what the user says. It fails if there is nothing.
 pub fn user_line(request: inference.StepRequest, resume: Option<Resume>) -> str fails { inference.CallError } {
-    let content = if resume is .Some(r) { new_content(request.messages[r.known..]) } else { whole_content(request.messages) }
-    if content.is_empty() { fail inference.CallError { message: "Claude SDK runtime requires a user message." } }
+    let said = if resume is .Some(r) { what_is_new(request.messages[r.known..]) } else { whole_content(request.messages) }
+    if said.is_empty() { fail inference.CallError { message: "Claude SDK runtime requires a user message." } }
+    let content: Vec<std.json.Value> = if resume is .Some(r) && r.news is .Some(news) { [text_block(news)] } else { [] }
+    content.append_cloned(said)
     let message = loose.object([("role", loose.text("user")), ("content", loose.list(content))])
     loose.object([("type", loose.text("user")), ("message", message)]).encode()
 }
@@ -46,6 +48,9 @@ priv fn result_text(b: inference.ContentBlock) -> Option<str> {
     let .ToolResult { tool_name, content, is_error, .. } = b else { return .None }
     .Some("[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${wire.encode<Vec<inference.ToolResultPart>>(inference.result_words(content))}")
 }
+
+/// Claude knows what it said before a turn broke off.
+priv fn what_is_new(messages: [inference.Message]) -> Vec<std.json.Value> { new_content([m.clone() for m in messages if !(m.role is .Assistant)]) }
 
 /// Messages that Claude hasn't seen yet.
 priv fn new_content(messages: [inference.Message]) -> Vec<std.json.Value> {

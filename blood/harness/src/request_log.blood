@@ -1,0 +1,74 @@
+/// A file with one line for each request to a model, to see how much of it came from the provider's cache. It has
+/// counts and names, and nothing of what was said. It stays on this computer.
+///
+/// Rust can only send such numbers to a server for traces, if there is one.
+namespace harness
+
+priv const LOG_NAME: str = "model-requests.jsonl"
+
+/// Then the file becomes the old one, and the old one goes.
+priv const MOST_LOG_BYTES: u64 = 8_388_608
+
+pub fn request_log_path(home: Home) -> str { config.join(config.join(home.root,"logs"),LOG_NAME) }
+
+struct LoggedStep {
+    chat: str,
+    turn: str,
+    provider: protocol.ProviderId,
+    model: str,
+    /// How many requests the turn made before.
+    before: u64,
+    /// Whether there was a conversation to go on with. If a program lost it, this is false.
+    went_on: bool,
+    /// Whether these are a turn's counts together, because the program doesn't tell more.
+    is_whole_turn: bool = false,
+}
+
+/// Providers that always say how much came from the cache, so if there is no count, nothing did.
+priv fn always_says(p: protocol.ProviderId) -> bool { p is .Openai | .Google | .Anthropic | .CodexCli | .ClaudeSdk }
+
+fn LoggedStep.lines(s: LoggedStep, requests: Vec<protocol.TurnUsage>, now: str) -> str {
+    let out = ""
+    for i in 0..requests.len() {
+        let u = requests[i]
+        let cached: Option<u64> = if always_says(s.provider) { .Some(u.cached_prompt_tokens ?? 0) } else { u.cached_prompt_tokens }
+        let rate: std.json.Value = if cached is .Some(c) && u.prompt_tokens > 0 { std.json.Value.from_u64(c * 100 / u.prompt_tokens) } else { .Null }
+        let written: std.json.Value = if u.cache_write_prompt_tokens is .Some(w) { std.json.Value.from_u64(w) } else { .Null }
+        let fields: Vec<(str,std.json.Value)> = [
+            ("at",loose.text(now)), ("chat",loose.text(s.chat)), ("turn",loose.text(s.turn)), ("request",std.json.Value.from_u64(s.before+i+1)),
+            ("provider",loose.text(s.provider.text())), ("model",loose.text(s.model)),
+            ("conversation",loose.text(if s.went_on || s.before + i > 0 { "continued" } else { "new" })),
+            ("input",std.json.Value.from_u64(u.prompt_tokens)),
+            ("cached",if cached is .Some(c) { std.json.Value.from_u64(c) } else { .Null }), ("hitPercent",rate), ("cacheWritten",written),
+            ("output",std.json.Value.from_u64(u.completion_tokens)),
+        ]
+        if s.is_whole_turn { fields.push(("wholeTurn",loose.flag(true))) }
+        out.push(loose.object(fields).encode())
+        out.push("\n")
+    }
+    out
+}
+
+/// A log that can't be written never stops a turn.
+fn log_requests(home: Home, step: LoggedStep, requests: Vec<protocol.TurnUsage>) needs { std.sys.Clock, std.sys.Fs } {
+    if requests.is_empty() { return }
+    let _ = try append_log(home,step.lines(requests,config.now_iso()))
+}
+
+priv fn append_log(home: Home, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = request_log_path(home)
+    let dir = config.join(home.root,"logs")
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir,448)? }
+    config.create_private_file(path)?
+    // Nobody may lead it somewhere else.
+    let state = std.sys.Fs.lstat(path)?
+    if !(state.kind is .File) { return }
+    if state.len > MOST_LOG_BYTES {
+        std.sys.Fs.rename(path,"${path}.old")?
+        config.create_private_file(path)?
+    }
+    // One write for each step, so that two chats don't mix within a line.
+    let fd = std.sys.Fs.open(path,.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+}

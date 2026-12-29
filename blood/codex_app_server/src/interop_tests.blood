@@ -119,9 +119,17 @@ priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
     }
     check_same(what, loose.list([interop.event_json(e) for e in events]), interop.get(c, "events"))
     check_same(what, loose.list(todos), interop.get(c, "todos"))
-    let stored: std.json.Value = if read is .Ok(result) { interop.json_of<inference.Continuation>(plan.continuation(thread, [], result.message, NOW)) } else { .Null }
+    let stored: std.json.Value = if read is .Ok(result) { stored_as_rust(plan, plan.continuation(plan.begun(thread), [], .Some(result.message.clone()), NOW), result.message) } else { .Null }
     check_same(what, interop.end_json(read, "\0"), interop.get(c, "end"))
     check_same(what, stored, interop.get(c, "stored"))
+}
+
+/// Rust's fingerprint has more in it, and Rust doesn't store what Codex was told.
+priv fn stored_as_rust(plan: Plan, c: inference.Continuation, answer: inference.Message) -> std.json.Value {
+    let .CodexCli { model, thread_id, updated_at, .. } = c else { return .Null }
+    let known = [plain(m) for m in plan.request.messages]
+    known.push(plain(answer.for_replay() ?? answer.clone()))
+    interop.json_of<inference.Continuation>(.CodexCli { model: model.clone(), thread_id: thread_id.clone(), updated_at: updated_at.clone(), request_fingerprint: .Some(plan.old_fingerprint(known)) })
 }
 
 test "requests are the same" { provide { std.sys.Host } { for c in cases("steps")? { check_step(c)? } } }

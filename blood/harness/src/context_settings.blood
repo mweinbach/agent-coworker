@@ -15,7 +15,7 @@ fn set_model(home: Home, mut db: storage.SessionDb, p: protocol.SessionModelSetP
     let (row,history) = editable(home,mut db,p.thread_id)?
     let (provider,model) = selection(home,row.data.provider,p.provider,.Some(p.model.clone()))?
     if provider != row.data.provider || model != row.data.model {
-        history.runtime = .None
+        history.settings_changed()
         row.data.provider = provider
         row.data.model = model
         row.data.provider_options = safe_patch(row.data.provider_options,provider)?
@@ -116,7 +116,7 @@ fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSe
         }
         patch.tool_calling = .Some(apply_tool_defaults(history.tool_calling,changes))
         history.tool_calling = patch.tool_calling
-        history.runtime = .None
+        history.settings_changed()
     }
     if p.config.contains("maxSteps") {
         let steps = patch.max_steps ?? 0
@@ -131,7 +131,7 @@ fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSe
             let .Some(more) = config_core.object_of(raw) else { fail invalid("Invalid provider options.") }
             .Some(config_core.object_value(config.merge_objects(prior,more)))
         } else { .None }
-        history.runtime = .None
+        history.settings_changed()
     }
     history.store(mut row.data)?
     commit_settings(mut db,move row,"session_config")?

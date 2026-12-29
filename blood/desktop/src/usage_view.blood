@@ -22,7 +22,7 @@ fn usage_tokens(n: Option<u64>) -> str {
 }
 
 priv fn token_detail(c: UsageCount) -> str {
-    let cache = if c.cache.is_some() { " · ${usage_tokens(c.cache)} cached" } else { "" }
+    let cache = if c.cache.is_some() { " · ${cached_tokens(c)} cached" } else { "" }
     "${usage_tokens(c.input)} in · ${usage_tokens(c.output)} out$cache"
 }
 

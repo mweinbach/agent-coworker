@@ -1,0 +1,40 @@
+namespace inference
+
+test "a program hears only what has changed in its instructions" {
+    let first = "Be kind.\n\n## Memory\n- likes tea\n\n## Date\nMonday\n\n## Old\ngone soon"
+    let told = Told.of(first)
+    assert told.news(first).is_none()
+    let next = "Be kind.\n\n## Memory\n- likes tea\n- lives in Bonn\n\n## Date\nMonday\n\n## New\nhello"
+    let .Some(note) = told.news(next) else { assert false; return }
+    assert note.contains("- lives in Bonn") && note.contains("## New\nhello")
+    assert note.contains("no longer apply:\n## Old") && !note.contains("Monday") && !note.contains("Be kind")
+    assert Told.of(next).news(next).is_none() && Told.of(next).news(first) is .Some(back) && back.contains("gone soon")
+}
+
+test "two sections with one heading are told apart" {
+    let told = Told.of("## A\none\n## A\ntwo")
+    let .Some(note) = told.news("## A\none\n## A\nthree") else { assert false; return }
+    assert note.contains("three") && !note.contains("one\n")
+}
+
+test "a tag begins a section too" {
+    let told = Told.of("<role>\nHelp.\n</role>\n\n<environment>\nMonday\n</environment>")
+    let .Some(note) = told.news("<role>\nHelp.\n</role>\n\n<environment>\nTuesday\n</environment>") else { assert false; return }
+    assert note.contains("<environment>\nTuesday") && !note.contains("Help.")
+}
+
+test "a tool that the conversation doesn't have needs a new one" {
+    let told = Told.of("")
+    let (a, b): (Map<str, str>, Map<str, str>) = (Map.new(), Map.new())
+    a.insert("read", "1")
+    b.insert("read", "2")
+    assert told.has_tools(a)
+    told.tools = .Some(a.clone())
+    assert told.has_tools(a) && told.has_tools(Map.new()) && !told.has_tools(b)
+}
+
+test "a turn that broke off ends after something the user said" {
+    let all = [Message { id: "", role: r, content: [], created_at: "" } for r in [Role.User, .Assistant, .User, .User, .Assistant, .User]]
+    assert after_what_user_said(all) == [4, 3, 1]
+    assert after_what_user_said(all[0..1]).is_empty()
+}

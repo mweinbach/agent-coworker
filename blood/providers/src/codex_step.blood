@@ -7,13 +7,7 @@ priv struct CodexProgress {
     has_begun: bool = false,
     /// What the user said during the turn and Codex took.
     said: Vec<inference.Message> = [],
-}
-
-/// The thread that a turn runs in.
-priv struct CodexThread {
-    id: str,
-    /// How many messages of the request it has.
-    known: u64,
+    left: Option<agent_program.Leftover> = .None,
 }
 
 fn codex_step(how: Codex, request: inference.StepRequest) -> inference.StepResult
@@ -26,7 +20,8 @@ fn codex_step(how: Codex, request: inference.StepRequest) -> inference.StepResul
     codex.setup.cwd = working_dir(request, how.setup.cwd)?
     let progress = std.sync.Mutex.new(CodexProgress {})
     let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_codex(codex, request, progress, mut gate) }
-    let _ = std.sync.Mutex.into_inner(move progress)
+    let now = std.sync.Mutex.into_inner(move progress)
+    if answer is .Err(_) && now.left is .Some(left) { agent_program.RunningTurn.broke_off(left) }
     answer?
 }
 
@@ -48,8 +43,8 @@ priv fn ask_codex(codex: Codex, request: inference.StepRequest, progress: std.sy
     match turn {
         .Ok(result) => {
             // What Codex left running in the background would go on after the turn.
-            let cleaned = try server.peer.call("thread/backgroundTerminals/clean", loose.object([("threadId", loose.text(thread.id))]), CLEAN_MS)
-            if cleaned.is_ok() && (try codex.key(plan.old_thread(thread.id))) is .Ok(key) {
+            let cleaned = try server.peer.call("thread/backgroundTerminals/clean", loose.object([("threadId", loose.text(thread.thread_id))]), CLEAN_MS)
+            if cleaned.is_ok() && (try codex.key(plan.old_thread(thread.thread_id))) is .Ok(key) {
                 server.key = key
                 CodexServers.give(server)
             } else {
@@ -67,10 +62,10 @@ priv fn ask_codex(codex: Codex, request: inference.StepRequest, progress: std.sy
 priv const CLEAN_MS: u64 = 2_000
 
 /// An app server with the thread for this turn: the one that has it loaded already, or else a new one.
-priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> (CodexServer, CodexThread)
+priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> (CodexServer, codex_app_server.Kept)
     needs { CodexServers, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
     if kept is .Some(k) {
-        if CodexServers.take(codex.key(plan.old_thread(k.thread_id))?) is .Some(server) { return (server, CodexThread { id: k.thread_id.clone(), known: k.messages }) }
+        if CodexServers.take(codex.key(plan.old_thread(k.thread_id))?) is .Some(server) { return (server, k.clone()) }
     } else {
         CodexServers.end_idle()
     }
@@ -92,41 +87,53 @@ priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<code
     }
 }
 
-priv fn find_thread(mut peer: agent_program.Peer, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> CodexThread
+priv fn find_thread(mut peer: agent_program.Peer, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> codex_app_server.Kept
     needs { std.sys.Clock } fails { inference.CallError } {
     if kept is .Some(k) {
-        let resumed = try peer.call("thread/resume", plan.old_thread(k.thread_id), agent_program.CALL_MS)
-        match resumed {
-            .Ok(_) => return CodexThread { id: k.thread_id.clone(), known: k.messages }
+        match (try peer.call("thread/resume", plan.old_thread(k.thread_id), agent_program.CALL_MS)) {
+            .Ok(_) => {
+                let .Some(news) = k.news else { return k.clone() }
+                match (try peer.call("thread/inject_items", codex_app_server.tell(k.thread_id, news), agent_program.CALL_MS)) {
+                    .Ok(_) => return k.clone()
+                    // An older Codex can't do that. Then only a new thread can have the new instructions.
+                    .Err(e) => if e.kind is .Aborted { fail e }
+                }
+            }
             .Err(e) => if !codex_app_server.is_forgotten(e) { fail e }
         }
     }
     let answer = peer.call("thread/start", plan.new_thread(), agent_program.CALL_MS)?
-    CodexThread { id: codex_app_server.id_in(answer, "thread")?, known: 0 }
+    plan.begun(codex_app_server.id_in(answer, "thread")?)
 }
 
 priv fn take_turn(
-    mut peer: agent_program.Peer, plan: codex_app_server.Plan, thread: CodexThread, asked: inference.StepRequest, progress: std.sync.Mutex<CodexProgress>,
+    mut peer: agent_program.Peer, plan: codex_app_server.Plan, thread: codex_app_server.Kept, asked: inference.StepRequest, progress: std.sync.Mutex<CodexProgress>,
     mut gate: inference.Gate,
 ) -> inference.StepResult
     needs { inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
-    let params = plan.turn(thread.id, thread.known)?
+    let params = plan.turn(thread.thread_id, thread.messages)?
     progress.with { mut p => p.has_begun = true }
     let turn_id = codex_app_server.id_in(peer.call("turn/start", params, agent_program.CALL_MS)?, "turn")?
-    let reader = codex_app_server.TurnReader.new(thread.id, turn_id, asked)
+    let reader = codex_app_server.TurnReader.new(thread.thread_id, turn_id, asked)
     let steers = Steers {}
-    let followed = try follow_turn(mut peer, plan, thread.id, turn_id, mut reader, mut steers, mut gate)
+    let followed = try follow_turn(mut peer, plan, thread.thread_id, turn_id, mut reader, mut steers, mut gate)
     for s in steers.open { agent_program.RunningTurn.took(s.message.id, false) }
-    // Another try has to begin with them.
-    progress.with { mut p => p.said.append_cloned(steers.taken) }
+    let now = config_core.iso_millis(std.sys.Clock.wall())
+    let went_on = thread.messages > 0
+    if followed is .Err(_) {
+        let goes_on: Option<inference.Continuation> = if reader.has_words() { .Some(plan.continuation(thread, steers.inputs, .None, now)) } else { .None }
+        let left = agent_program.Leftover { continuation: goes_on, requests: reader.requests(), went_on }
+        // Another try has to begin with what the user said meanwhile.
+        progress.with { mut p => { p.said.append_cloned(steers.taken); p.left = .Some(left) } }
+    }
     followed?
 
     let found: Vec<inference.StreamEvent> = []
-    let now = config_core.iso_millis(std.sys.Clock.wall())
     let result = reader.finish(message_id()?, now, mut found)
     for e in found { gate.send(e) }
-    result.continuation = .Some(plan.continuation(thread.id, steers.inputs, result.message, now))
+    result.continuation = .Some(plan.continuation(thread, steers.inputs, .Some(result.message.clone()), now))
+    result.went_on = .Some(went_on)
     result
 }
 

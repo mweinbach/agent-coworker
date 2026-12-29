@@ -15,6 +15,8 @@ struct Heard {
     /// Those that the program didn't take.
     waiting: Vec<Said> = [],
     problem: Option<protocol.Fault> = .None,
+    /// What the program left of a turn that it couldn't end.
+    left: Option<agent_program.Leftover> = .None,
 }
 
 fn drop_heard(move heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { std.sys.Fs, tool_files.FileSys } {
@@ -81,6 +83,8 @@ layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collect
         let rows = [std.json.Value.parse(wire.encode<protocol.Todo>(t)) catch { std.json.Bad { .. } => std.json.Value.Null } for t in todos]
         tool_core.Host.emit("todos",loose.object([("todos",loose.list(rows))]))
     }
+
+    fn broke_off(left: agent_program.Leftover) { heard.with_mutex { mut h => h.left = .Some(left.clone()) } }
 }
 
 /// False if nobody can receive it any more.

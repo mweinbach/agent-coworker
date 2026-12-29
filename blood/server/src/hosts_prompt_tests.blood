@@ -11,17 +11,18 @@ test "only the main agent sees the checklist, and only if it can change it" {
         ctx.allowed_tools = .Some(["skill","todoWrite"])
         std.sys.Fs.make_dir_all(cwd)?
         let todos = [host_value(r#"{"content":"one thing","activeForm":"doing one","status":"in_progress"}"#)]
-        let prompt = session_prompt(ctx,todos)
-        assert prompt.contains("one thing")
+        let prompt = checklist_note(ctx,todos)
+        assert prompt.starts_with("<checklist>") && prompt.contains("one thing")
+        assert checklist_note(ctx,[host_value(r#"{"content":"one thing","activeForm":"doing one","status":"completed"}"#)]) == ""
         ctx.targets = ["subfolder"]
-        assert session_prompt(ctx,todos) == ""
+        assert checklist_note(ctx,todos) == ""
         ctx.targets = []
         ctx.allowed_tools = .Some([])
-        assert session_prompt(ctx,todos) == ""
+        assert checklist_note(ctx,todos) == ""
         ctx.allowed_tools = .Some(["skill"])
-        assert session_prompt(ctx,todos) == ""
+        assert checklist_note(ctx,todos) == ""
         ctx.allowed_tools = .Some(["todoWrite"])
         ctx.is_root = false
-        assert session_prompt(ctx,todos) == ""
+        assert checklist_note(ctx,todos) == ""
     }
 }

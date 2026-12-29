@@ -1,4 +1,7 @@
-/// Going on with a session that Claude Code has kept, so that only what is new has to be sent.
+/// Going on with a session that Claude Code has kept, so that it still knows everything it has read.
+///
+/// Only the messages have to be the same. Claude Code takes another model, effort and other tools when a session goes on,
+/// but it keeps the first system prompt. What has changed in that goes in front of what the user says.
 namespace claude_sdk
 
 pub struct Resume {
@@ -7,34 +10,48 @@ pub struct Resume {
     pub known: u64,
     /// What each model had used in this session before.
     pub used: Option<Map<str, inference.ClaudeUsageTotals>>,
+    /// What has changed in the system prompt since then.
+    pub news: Option<str> = .None,
 }
 
-/// The session that `request` can go on with.
-pub fn resume_from(request: inference.StepRequest) -> Option<Resume> {
+/// The session that `request` can go on with. `prompt` is all that Claude Code gets as the system prompt.
+pub fn resume_from(request: inference.StepRequest, prompt: str) -> Option<Resume> {
     let .Some(stored) = request.continuation else { return .None }
-    let .ClaudeSdk { session_id, model_usage_totals, .. } = stored else { return .None }
-    for from in inference.unknown_from(request.messages) {
-        if from < request.messages.len() && stored.usable(.ClaudeSdk, request.model, fingerprint(request, request.messages[0..from])) {
-            return .Some(Resume { session: session_id.clone(), known: from, used: model_usage_totals.clone() })
+    let .ClaudeSdk { session_id, model_usage_totals, told, .. } = stored else { return .None }
+    let broke_off = told is .Some(t) && t.broke_off
+    for from in if broke_off { inference.after_what_user_said(request.messages) } else { inference.unknown_from(request.messages) } {
+        if from >= request.messages.len() { continue }
+        let known = request.messages[0..from]
+        let same = if told is .Some(_) { stored.fingerprint() == .Some(fingerprint(request, known)) } else {
+            stored.usable(.ClaudeSdk, request.model, old_fingerprint(request, known))
         }
+        if !same { continue }
+        let news: Option<str> = if told is .Some(t) { t.news(prompt) } else { .None }
+        return .Some(Resume { session: session_id.clone(), known: from, used: model_usage_totals.clone(), news })
     }
     .None
 }
 
-/// What to store with the thread, for the next turn.
+/// What to store with the thread, for the next turn. Without an answer the turn broke off.
 fn continuation_after(
-    request: inference.StepRequest, answer: inference.Message, session: str, used: Option<Map<str, inference.ClaudeUsageTotals>>,
+    request: inference.StepRequest, prompt: str, answer: Option<inference.Message>, session: str, used: Option<Map<str, inference.ClaudeUsageTotals>>, now: str,
 ) -> inference.Continuation {
     let known = request.messages.clone()
-    known.push(answer.for_replay() ?? answer.clone())
+    if answer is .Some(m) { known.push(m.for_replay() ?? m.clone()) }
+    let told = inference.Told.of(prompt)
+    told.broke_off = answer.is_none()
     .ClaudeSdk {
-        model: request.model.clone(), session_id: session.clone(), updated_at: answer.created_at.clone(),
-        request_fingerprint: .Some(fingerprint(request, known)), model_usage_totals: used.clone(),
+        model: request.model.clone(), session_id: session.clone(), updated_at: now.clone(), request_fingerprint: .Some(fingerprint(request, known)),
+        model_usage_totals: used.clone(), told: .Some(told),
     }
 }
 
-/// Of everything that Claude Code can't change once a session has begun.
-fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
+priv fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
+    inference.messages_fingerprint("claude-sdk", [m.clone() for m in known], request.tools_are_off())
+}
+
+/// Rust's fingerprint, which older versions of the app stored too. It has everything in it.
+fn old_fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
     let options: Map<str, std.json.Value> = Map.new()
     if effort(request) is .Some(e) { options.insert("reasoningEffort", loose.text(e)) }
     if thinks_never(request) { options.insert("thinkingDisabled", loose.flag(true)) }

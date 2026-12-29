@@ -5,6 +5,8 @@ namespace harness
 pub struct ToolAccess {
     pub ctx: tool_core.Context,
     pub prompt: str = "",
+    /// What goes to the model with the user's message, from the app.
+    pub note: str = "",
     pub features: tool_catalog.Features = tool_catalog.Features {},
     pub runtime: Option<runtime_core.Runtime> = .None,
     pub servers: Option<mcp.Setup> = .None,

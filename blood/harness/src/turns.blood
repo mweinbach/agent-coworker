@@ -263,7 +263,9 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
         saved.push(item.clone())
     }
     history.turns[last].items = move saved
-    history.runtime = if result.success && !result.interrupted { result.runtime.clone() } else { .None }
+    // A turn without an end only leaves the conversation of a program, see [[converse]].
+    let broke_off = result.runtime is .Some(r) && r.continuation is .Some(c) && c.told() is .Some(t) && t.broke_off
+    history.runtime = if broke_off || (result.success && !result.interrupted) { result.runtime.clone() } else { .None }
     if result.usage is .Some(snapshot) { store_usage(mut s,snapshot)? }
     if result.memory_cursor is .Some(at) { s.last_memory_generated_index = .Some(at) }
     if result.todos is .Some(items) { s.todos = items.clone() }
@@ -324,7 +326,6 @@ fn add_messages(mut data: storage.SessionData, messages: [inference.Message]) fa
 fn finish(
     mut db: storage.SessionDb, row: storage.SessionRecord, move data: storage.SessionData, move history: TurnHistory, status: str,
 ) needs { Disk } fails { protocol.Fault } {
-    if status != "completed" { history.runtime = .None }
     let at = history.turns.len()-1
     history.turns[at].status = status.clone()
     if history.turns[at].items.len() == 1 && !unsettled_targets(history.turns[at]).is_empty() {

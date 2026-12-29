@@ -34,7 +34,7 @@ fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHistory,V
         if !(message.role is .User || message.role is .Assistant) { continue }
         let parts: Vec<str> = []
         for block in message.content {
-            if block is .Text { text: segment, .. } && !is_viewing_note(segment) { parts.push(segment.clone()) }
+            if block is .Text { text: segment, .. } && !is_app_note(segment) { parts.push(segment.clone()) }
         }
         let text = std.text.join(parts,"\n")
         if text.is_empty() { continue }

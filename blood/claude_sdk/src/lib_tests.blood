@@ -5,7 +5,7 @@ namespace claude_sdk
 priv struct Reading { words: Vec<str>, end: Result<inference.StepResult, inference.CallError> }
 
 priv fn read_all(lines: Vec<str>) -> Reading {
-    let r = AnswerReader.new(inference.StepRequest { model: "claude-opus-4-8", turn_id: "t1" }, .None)
+    let r = AnswerReader.new(inference.StepRequest { model: "claude-opus-4-8", turn_id: "t1" }, "", .None)
     let out: Vec<inference.StreamEvent> = []
     let end = try {
         for line in lines { if r.add(line, mut out)? { break } }

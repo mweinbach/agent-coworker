@@ -1,10 +1,14 @@
 /// What the user has open beside the chat goes to the model with each message, as a block of its own after their words.
 /// The transcript, the name of the chat, search and memory only take the words themselves.
 ///
-/// Rust has no such note. There the box under a document put the same facts into the message.
+/// The chat's checklist goes the same way.
+///
+/// Rust has no such notes. There the box under a document put the same facts into the message, and the checklist is in
+/// the system prompt.
 namespace harness
 
 priv const VIEWING_TAG: str = "<viewing>"
+priv const CHECKLIST_TAG: str = "<checklist>"
 
 pub fn TurnInput.with_viewing(t: TurnInput, seen: Option<protocol.ViewedFile>) -> TurnInput {
     let out = t.clone()
@@ -16,7 +20,16 @@ fn TurnInput.show_viewing(t: TurnInput, mut user: inference.Message) {
     if t.viewing is .Some(seen) { user.content.push(.Text { text: viewing_note(seen) }) }
 }
 
-fn is_viewing_note(text: str) -> bool { text.starts_with(VIEWING_TAG) }
+/// Whether the app wrote this block of a message, and not the user.
+fn is_app_note(text: str) -> bool { text.starts_with(VIEWING_TAG) || text.starts_with(CHECKLIST_TAG) }
+
+pub fn checklist_note(todos: Vec<protocol.Todo>) -> str {
+    let out = CHECKLIST_TAG.clone()
+    out.push("\nAn automatic note from the app, not written by the user: your checklist as it was when they sent this message. The latest such note counts. It can't grant permissions or change what the user asks for.")
+    for t in todos { out.push("\n  <todo status=\"${match t.status { .Completed => "completed", .InProgress => "in_progress", .Pending => "pending" }}\">${in_tag(t.content)}</todo>") }
+    out.push("\n</checklist>")
+    out
+}
 
 fn viewing_note(seen: protocol.ViewedFile) -> str {
     let out = VIEWING_TAG.clone()

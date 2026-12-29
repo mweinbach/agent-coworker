@@ -17,6 +17,9 @@
 ///   the scripts of code mode don't show, because Codex only sends them for threads that it started itself.
 /// - A turn that is tried again gets a new thread with the whole conversation. In Rust it goes to the same thread,
 ///   which has the user's message already.
+/// - Other instructions, another model, other settings, a failed turn or a stopped one don't end the thread, because a new
+///   one wouldn't have the results of the tools. [[tell]] adds what is new in the instructions. In Rust, each of
+///   these starts a new thread. A tool that the thread doesn't have still does, as Codex can't add one to a thread.
 /// - A turn that is cancelled closes the program's input, which makes Codex stop the turn, end its commands and save
 ///   the thread. Rust asks it to interrupt the turn first, and then does the same.
 /// - Without tools, Codex's plan is off too. Its tool that makes images is off whenever there is a list of allowed

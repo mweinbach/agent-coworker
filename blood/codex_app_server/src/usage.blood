@@ -5,13 +5,18 @@ struct Usage {
     /// What the thread had used before this turn.
     priv before: Option<protocol.TurnUsage> = .None,
     priv total: Option<protocol.TurnUsage> = .None,
+    /// What each request to the model used.
+    requests: Vec<protocol.TurnUsage> = [],
 }
 
 /// `report` has the thread's total and what the last request to the model used. There is one after every request.
 fn Usage.add(mut u: Usage, report: std.json.Value) {
     let .Some(total) = loose.value_at(report, "total") else { return }
-    if u.before is .None { u.before = .Some(minus(counts_in(total), counts_in(at(report, "last")))) }
-    u.total = .Some(counts_in(total))
+    let (now, last) = (counts_in(total), counts_in(at(report, "last")))
+    if u.before is .None { u.before = .Some(minus(now, last)) }
+    // Codex may say the same twice.
+    if u.total != .Some(now.clone()) { u.requests.push(last) }
+    u.total = .Some(now)
 }
 
 fn Usage.of_turn(u: Usage) -> protocol.TurnUsage {

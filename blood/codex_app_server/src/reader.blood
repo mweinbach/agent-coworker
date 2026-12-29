@@ -23,6 +23,8 @@ pub struct TurnReader {
     priv usage: Usage = Usage {},
     /// The turn as Codex says it at the end.
     priv end: Option<std.json.Value> = .None,
+    /// Codex has put what the user said into the thread.
+    priv has_words: bool = false,
 }
 
 pub fn TurnReader.new(thread_id: str, turn_id: str, request: inference.StepRequest) -> TurnReader {
@@ -99,6 +101,7 @@ priv fn todos_in(plan: std.json.Value) -> Vec<protocol.Todo> {
 
 priv fn TurnReader.take_item(mut r: TurnReader, item: std.json.Value, is_done: bool, mut out: Vec<inference.StreamEvent>) {
     let kind = loose.string_at(item, "type") ?? ""
+    if kind == "userMessage" { r.has_words = true }
     if kind == "agentMessage" { r.take_message(item, is_done, mut out) }
     if !is_tool(item) || (kind == "dynamicToolCall" && r.scripts.takes_tool(item, is_done)) { return }
     r.thoughts.close(mut out)
@@ -160,9 +163,15 @@ pub fn TurnReader.finish(mut r: TurnReader, id: str, created_at: str, mut out: V
             id: id.clone(), role: .Assistant, content, provider: .Some(ID.clone()), api: .Some(API.clone()), model: .Some(r.model.clone()), stop_reason: .Some(.Stop),
             created_at: created_at.clone(),
         },
-        usage: r.usage.of_turn(),
+        usage: r.usage.of_turn(), requests: r.usage.requests.clone(),
     }
 }
+
+/// Whether the thread has the user's message, so that it can go on even if the turn breaks off.
+pub fn TurnReader.has_words(r: TurnReader) -> bool { r.has_words }
+
+/// What each request to the model has used so far.
+pub fn TurnReader.requests(r: TurnReader) -> Vec<protocol.TurnUsage> { r.usage.requests.clone() }
 
 /// What the model said along the way only shows. The rest is the answer.
 priv fn TurnReader.final_text(r: TurnReader) -> str {

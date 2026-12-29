@@ -5,7 +5,7 @@ description: Use when a PDF is the input or the result. Read, search, summarize,
 
 # PDFs
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, Poppler, or Python libraries. If the `pdf_*` or `office_to_pdf` tools are not in your tool list, find them with `toolSearch`.
+Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, Poppler, or Python libraries. If the `pdf_*` or `office_to_pdf` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 

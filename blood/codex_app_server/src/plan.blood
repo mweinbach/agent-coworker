@@ -83,6 +83,17 @@ pub fn Plan.without_servers(p: Plan, answer: std.json.Value) -> Plan {
     out
 }
 
+/// The plan for the Codex that answered [[hello]] with `greeting`. For most models, the switches in `features` don't turn its
+/// child agents off, but this setting does.
+pub fn Plan.without_agents(p: Plan, greeting: std.json.Value) -> Plan {
+    if !can_turn_agents_off(greeting) { return p.clone() }
+    let all = config_core.object_of(p.config) ?? Map.new()
+    all.insert("agents", loose.object([("enabled", loose.flag(false))]))
+    let out = p.clone()
+    out.config = config_core.object_value(all)
+    out
+}
+
 /// `thread/start`. Scripts of code mode only show in raw events.
 pub fn Plan.new_thread(p: Plan) -> std.json.Value {
     let all = p.thread()

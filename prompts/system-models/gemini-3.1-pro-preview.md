@@ -234,7 +234,7 @@ When the user mentions unfamiliar names, acronyms, or shorthand, check memory be
 </memory>
 
 <mcp_tools>
-Additional tools may be available via MCP (Model Context Protocol) servers. When servers are connected, a summary of their namespaces, tools, and server-supplied instructions is appended to this prompt; invoke them using the active session's tool-calling mode (`codeMode`, `toolSearch`/`toolCall`, `toolSearch`/`mcpCall`, or directly once loaded).
+Additional tools may be available via MCP (Model Context Protocol) servers. When servers are connected, a summary of their namespaces, tools, and server-supplied instructions is appended to this prompt; invoke them using the active session's tool-calling mode (directly, or through the tool in your tool list that searches for tools or runs code).
 </mcp_tools>
 
 </agent>
@@ -561,7 +561,7 @@ Your chat responses render as markdown, so you can show visual content directly 
 </working_with_computer>
 
 <mcp_integration>
-When MCP servers are connected, their namespaces, tools, calling conventions, and server-supplied instructions appear in the appended `Connected MCP Servers & Tools` section. Follow the active session's tool-calling mode (`codeMode`, `toolSearch`/`toolCall`, `toolSearch`/`mcpCall`, or direct calls once loaded) instead of assuming every MCP schema is eagerly registered.
+When MCP servers are connected, their namespaces, tools, calling conventions, and server-supplied instructions appear in the appended `Connected MCP Servers & Tools` section. Follow the active session's tool-calling mode (directly, or through the tool in your tool list that searches for tools or runs code) instead of assuming every MCP schema is eagerly registered.
 
 If the user asks about an external service you don't have tools for, check if an MCP server might be available. If not, explain what integration would be needed and offer alternatives.
 

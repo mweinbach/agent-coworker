@@ -117,6 +117,27 @@ test "the instructions promise a web search only if the turn has it" {
     assert ours.contains(SEARCH_IS_OURS) && !ours.contains(SEARCH_IS_OFF)
 }
 
+test "a turn has nothing that the user set up for Codex itself" {
+    let config = at(Plan.of(asking(.None), SETUP).new_thread(), "config")
+    assert at(at(config, "features"), "memories") == loose.flag(false) && at(config, "project_doc_max_bytes").as_u64() == .Some(0)
+    assert at(config, "memories").encode() == r#"{"use_memories":false,"generate_memories":false}"#
+    assert at(config, "skills").encode() == r#"{"include_instructions":false}"#
+}
+
+test "child agents are off in each Codex that knows the setting" {
+    let plan = Plan.of(asking(.None), SETUP)
+    for (said, is_known) in [
+        ("agent-coworker/0.180.0 (Mac OS 26.1.0; arm64) unknown (agent-coworker; 1.2.3)", true), ("agent-coworker/0.145.0 (x)", true), ("agent-coworker/1.0.0", true),
+        ("agent-coworker/0.146.0-alpha.2 (x)", true), ("agent-coworker/0.145.0-alpha.2 (x)", false), ("agent-coworker/0.144.9 (x)", false), ("agent-coworker", false), ("a/b.c.d", false),
+        ("", false),
+    ] {
+        let config = plan.without_agents(loose.object([("userAgent", loose.text(said))])).config
+        assert at(config, "agents").encode() == (if is_known { r#"{"enabled":false}"# } else { "null" })
+        assert at(config, "features") == at(plan.config, "features")
+    }
+    assert plan.without_agents(.Null).config == plan.config
+}
+
 /// The names that show after scripts began, one tool ran and the scripts ended.
 priv fn shown_by(codes: [str], ran: str) -> Vec<str> {
     let scripts = Scripts {}

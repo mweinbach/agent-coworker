@@ -1,9 +1,10 @@
 /// Which tools Claude Code may use, and who decides about each call.
 namespace claude_sdk
 
-/// Claude Code's own tools that Cowork has a name for. `WebFetch` isn't here, because it's never allowed.
-priv const NATIVE_TOOLS: [str; 16] = [
-    "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS", "WebSearch", "TodoWrite", "Task", "Agent", "Skill",
+/// Claude Code's own tools that Cowork has a name for. `WebFetch`, `Agent` and `Task` aren't here,
+/// because they are never offered, see [[arguments]].
+priv const NATIVE_TOOLS: [str; 14] = [
+    "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS", "WebSearch", "TodoWrite", "Skill",
     "AskUserQuestion",
 ]
 

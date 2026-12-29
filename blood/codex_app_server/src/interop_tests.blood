@@ -49,6 +49,8 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
     let .Some(config) = config_core.section(all, "config") else { return sent.clone() }
     let features = config_core.section(config, "features") ?? Map.new()
     let _ = features.remove("image_generation")
+    let _ = features.remove("memories")
+    for key in ["memories", "skills", "project_doc_max_bytes"] { let _ = config.remove(key) }
     if all.get_view("developerInstructions") is .Some(text) {
         let said = (text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly.")
         said = said.replace("sandboxing, and approvals for this turn.", "sandboxing, approvals, and native web search/fetch for this turn.")

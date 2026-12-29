@@ -1,11 +1,11 @@
 /// The settings of Codex that a thread overrides, and the options of a turn.
 namespace codex_app_server
 
-/// Which of Codex's own abilities to turn off. Child agents and goals are always off: Cowork has its own child
-/// agents, and a goal makes Codex begin turns by itself, which nobody would see.
+/// Which of Codex's own abilities to turn off. Child agents, goals and memories are always off: Cowork has its own child
+/// agents and memory, and a goal makes Codex begin turns by itself, which nobody would see.
 fn features_of(request: inference.StepRequest) -> std.json.Value {
     let tools_off = has_no_tools(request)
-    let off: Vec<str> = ["multi_agent", "multi_agent_v2", "goals"]
+    let off: Vec<str> = ["multi_agent", "multi_agent_v2", "goals", "memories"]
     let list = request.allowed_tools
     if tools_off || !allows(list, SHELL_TOOLS) { off.append_cloned(["shell_tool", "unified_exec"]) }
     if tools_off || !allows(list, FILE_TOOLS) { off.push("apply_patch_freeform") }
@@ -41,6 +41,29 @@ fn searches_web(request: inference.StepRequest, permitted: bool) -> bool {
 
 priv fn search_mode(request: inference.StepRequest) -> Option<str> { choice(request, "webSearchMode", ["disabled", "cached", "live"]) }
 
+/// Leaves out what the user set up for Codex itself, because the turn has Cowork's own. This only counts for our threads.
+priv fn push_only_ours(mut o: std.json.ObjectBuilder) {
+    // Without the second one, Codex would later learn from our threads for chats outside of Cowork.
+    o.push("memories", loose.object([("use_memories", loose.flag(false)), ("generate_memories", loose.flag(false))]))
+    // The list of skills. Our tool `skill` has Cowork's, and those in `.agents`.
+    o.push("skills", loose.object([("include_instructions", loose.flag(false))]))
+    // The project's `AGENTS.md`, which our instructions have already.
+    o.push("project_doc_max_bytes", std.json.Value.from_u64(0))
+}
+
+/// Whether a Codex that greeted us with `answer` knows the setting `agents.enabled`, which came with 0.145.0. An older one
+/// takes it for the name of an agent, and then refuses the thread.
+fn can_turn_agents_off(answer: std.json.Value) -> bool {
+    // Such as `agent-coworker/0.180.0 (Mac OS 26.1; arm64) ...`.
+    let said = (loose.string_at(answer, "userAgent") ?? "").split(" ")[0].split("/")
+    if said.len() != 2 { return false }
+    let parts = said[1].split(".")
+    if parts.len() < 3 { return false }
+    let major = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let minor = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    major > 0 || minor > 145 || (minor == 145 && !said[1].contains("-"))
+}
+
 fn config_of(request: inference.StepRequest, web_search: bool) -> std.json.Value {
     let tools_off = has_no_tools(request)
     let list = request.allowed_tools
@@ -48,6 +71,7 @@ fn config_of(request: inference.StepRequest, web_search: bool) -> std.json.Value
     let tools = std.json.object()
     let disabled = loose.object([("enabled", loose.flag(false))])
     o.push("features", features_of(request))
+    push_only_ours(mut o)
     if tools_off || !allows_mcp(list) { o.push("mcp_servers", loose.object([])) }
     if tools_off || !web_search || !allows(list, SEARCH_TOOLS) {
         o.push("web_search", loose.text("disabled"))

@@ -45,6 +45,8 @@ pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, works
     }
     // Or it cuts the description of `codeMode`, which has the signatures of our tools, after 4,096 characters.
     set.insert("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "24000")
+    // Those are the user's own, from Claude Code outside of Cowork, which has its own memory.
+    set.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
     if options.never_thinks { set.insert("MAX_THINKING_TOKENS", "0") }
     if options.proxy is .Some(l) {
         create_home(claude_home(home))?

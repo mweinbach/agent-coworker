@@ -231,8 +231,20 @@ describe("main CI workflow", () => {
 
   test("skips remote MCP smoke on fork pull requests", () => {
     expect(workflow).toContain(
-      "if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork",
+      "if: needs.changes.outputs.rust == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)",
     );
+  });
+
+  test("path-filters pull request jobs while running everything on push and dispatch", () => {
+    const mainChanges = (jobs as Record<string, { "runs-on"?: string }>).changes;
+    const macChanges = (mac.jobs as Record<string, { "runs-on"?: string }>).changes;
+    expect(mainChanges?.["runs-on"]).toBe("ubuntu-latest");
+    expect(macChanges?.["runs-on"]).toBe("ubuntu-latest");
+    expect(workflow).toContain("needs.changes.outputs.blood == 'true'");
+    expect(workflow).toContain("needs.changes.outputs.rust == 'true'");
+    expect(workflow).toContain("needs.changes.outputs.lint == 'true'");
+    expect(macWorkflow).toContain("needs.changes.outputs.macos_smoke == 'true'");
+    expect(macWorkflow).toContain("needs.changes.outputs.blood == 'true'");
   });
 
   test("checks the Blood port and the schema it generates", () => {

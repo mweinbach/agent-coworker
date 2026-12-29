@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use cowork_storage::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -534,15 +536,36 @@ pub fn normalize_and_validate_args(
     }
 }
 
+/// SHA-256 of compact JSON, streamed into the hasher so the cache never stores or
+/// SipHashes a full schema string on every tool call.
+fn schema_cache_key(schema: &Value) -> ToolResult<[u8; 32]> {
+    struct Sha256Writer(Sha256);
+
+    impl Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut w = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut w, schema)
+        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    Ok(w.0.finalize().into())
+}
+
 pub(crate) fn cached_jsonschema_validator(
     schema: &Value,
 ) -> ToolResult<Arc<jsonschema::Validator>> {
     use std::sync::{LazyLock, RwLock};
     const MAX_CACHED_VALIDATORS: usize = 512;
-    static CACHE: LazyLock<RwLock<HashMap<String, Arc<jsonschema::Validator>>>> =
+    static CACHE: LazyLock<RwLock<HashMap<[u8; 32], Arc<jsonschema::Validator>>>> =
         LazyLock::new(|| RwLock::new(HashMap::new()));
-    let key = serde_json::to_string(schema)
-        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    let key = schema_cache_key(schema)?;
     if let Ok(guard) = CACHE.read()
         && let Some(existing) = guard.get(&key)
     {
@@ -553,12 +576,28 @@ pub(crate) fn cached_jsonschema_validator(
             .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?,
     );
     if let Ok(mut guard) = CACHE.write() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
         if guard.len() >= MAX_CACHED_VALIDATORS {
             guard.clear();
         }
         guard.insert(key, Arc::clone(&compiled));
     }
     Ok(compiled)
+}
+
+fn property_allows_null(prop_schema: &Value) -> bool {
+    prop_schema
+        .get("type")
+        .is_some_and(|t| t == "null" || t.as_array().is_some_and(|a| a.iter().any(|x| x == "null")))
+}
+
+fn is_required_property(schema: &Value, key: &str) -> bool {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(key)))
 }
 
 fn strip_null_optional_properties(schema: &Value, value: &mut Value) {
@@ -569,26 +608,19 @@ fn strip_null_optional_properties(schema: &Value, value: &mut Value) {
         return;
     };
 
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    obj.retain(|key, val| {
+        let Some(prop_schema) = props.get(key) else {
+            return true;
+        };
+        if !val.is_null() {
+            return true;
+        }
+        is_required_property(schema, key) || property_allows_null(prop_schema)
+    });
 
-    let keys: Vec<String> = obj.keys().cloned().collect();
-    for key in keys {
-        let is_required = required.contains(&key.as_str());
-        if let Some(prop_schema) = props.get(&key) {
-            let allows_null = prop_schema.get("type").is_some_and(|t| {
-                t == "null" || t.as_array().is_some_and(|a| a.iter().any(|x| x == "null"))
-            });
-            if obj.get(&key).is_some_and(Value::is_null) && !is_required && !allows_null {
-                obj.remove(&key);
-                continue;
-            }
-            if let Some(child) = obj.get_mut(&key) {
-                strip_null_optional_properties(prop_schema, child);
-            }
+    for (key, child) in obj.iter_mut() {
+        if let Some(prop_schema) = props.get(key) {
+            strip_null_optional_properties(prop_schema, child);
         }
     }
 }
@@ -1327,5 +1359,116 @@ mod lexical_gate_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod validator_cache_tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::{
+        cached_jsonschema_validator, normalize_and_validate_args, schema_cache_key,
+        strip_null_optional_properties,
+    };
+
+    fn representative_schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "filePath": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 20000 },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" },
+                        "nullable": { "type": ["string", "null"] }
+                    }
+                }
+            },
+            "required": ["filePath"]
+        })
+    }
+
+    #[test]
+    fn cache_reuses_compiled_validator_for_equal_schemas() {
+        let schema = representative_schema();
+        let first = cached_jsonschema_validator(&schema).unwrap();
+        let clone = schema.clone();
+        let second = cached_jsonschema_validator(&clone).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "equal schemas must share one compiled validator"
+        );
+        assert_eq!(
+            schema_cache_key(&schema).unwrap(),
+            schema_cache_key(&clone).unwrap()
+        );
+    }
+
+    #[test]
+    fn cache_hits_are_cheaper_than_recompiling() {
+        let schema = representative_schema();
+        let cached = cached_jsonschema_validator(&schema).unwrap();
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            let hit = cached_jsonschema_validator(&schema).unwrap();
+            assert!(Arc::ptr_eq(&cached, &hit));
+        }
+        let cached_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for i in 0..2_000 {
+            let mut unique = schema.clone();
+            unique["properties"]["filePath"]["description"] = json!(format!("marker {i}"));
+            jsonschema::validator_for(&unique).unwrap();
+        }
+        let compiled_elapsed = start.elapsed();
+
+        eprintln!(
+            "jsonschema cache: 2000 hits {:?}; 2000 fresh compiles {:?}",
+            cached_elapsed, compiled_elapsed
+        );
+        assert!(
+            cached_elapsed < compiled_elapsed,
+            "cached lookups ({cached_elapsed:?}) should beat recompilation ({compiled_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn strips_null_optional_properties_without_dropping_required_or_nullable() {
+        let schema = representative_schema();
+        let mut value = json!({
+            "filePath": null,
+            "offset": null,
+            "nested": { "mode": null, "nullable": null },
+            "unknown": null
+        });
+        strip_null_optional_properties(&schema, &mut value);
+        assert_eq!(value["filePath"], json!(null));
+        assert!(value.get("offset").is_none());
+        assert!(value["nested"].get("mode").is_none());
+        assert_eq!(value["nested"]["nullable"], json!(null));
+        assert_eq!(value["unknown"], json!(null));
+
+        let err =
+            normalize_and_validate_args(&schema, value.as_object().expect("object")).unwrap_err();
+        assert!(err.to_string().contains("Invalid tool arguments"), "{err}");
+
+        let ok = normalize_and_validate_args(
+            &schema,
+            json!({ "filePath": "a.rs", "offset": null })
+                .as_object()
+                .expect("object"),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.get("filePath").and_then(serde_json::Value::as_str),
+            Some("a.rs")
+        );
+        assert!(!ok.contains_key("offset"));
     }
 }

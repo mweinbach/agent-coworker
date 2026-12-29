@@ -55,7 +55,11 @@ test "the advice about web search follows the session" {
     assert local.contains("The local webSearch tool uses Perplexity.") && local.contains("Perplexity-extracted") && local.contains("includeImages")
     assert local.contains("## Gemini Web Search Fallback") && !local.contains("Exa")
     f.web = .Codex
-    assert f.fill(text).contains("## Codex Web Search Backend")
+    let codex = f.fill(text)
+    assert codex.contains("## Codex Web Search Backend") && !codex.contains("API key") && !codex.contains("Web Search Is Off")
+    f.web = .CodexOff
+    let off = f.fill(text)
+    assert off.contains("## Web Search Is Off") && !off.contains("API key") && !off.contains("## Codex Web Search Backend")
     f.web = .Gemini
     assert f.fill(text).contains("## Gemini Native Web Tools")
 }

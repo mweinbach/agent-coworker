@@ -51,7 +51,13 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
     let _ = features.remove("image_generation")
     let _ = features.remove("memories")
     for key in ["memories", "skills", "project_doc_max_bytes"] { let _ = config.remove(key) }
-    if all.get_view("developerInstructions") is .Some(text) { all.insert("developerInstructions", loose.text((text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly.").replace("${ABOUT_PICTURES}\n", ""))) }
+    if all.get_view("developerInstructions") is .Some(text) {
+        let said = (text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly.")
+        said = said.replace("sandboxing, and approvals for this turn.", "sandboxing, approvals, and native web search/fetch for this turn.")
+        said = said.replace("for local files and commands.", "for local files, commands, and web access.")
+        for line in [SEARCH_IS_OURS, SEARCH_IS_OFF, ABOUT_PICTURES] { said = said.replace("${line}\n", "") }
+        all.insert("developerInstructions", loose.text(said))
+    }
     config.insert("features", config_core.object_value(features))
     if config_core.section(config, "tools") is .Some(tools) {
         let _ = tools.remove("update_plan")

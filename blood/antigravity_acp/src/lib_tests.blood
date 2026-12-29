@@ -83,6 +83,26 @@ test "tools in Antigravity's wrapper" {
     assert bare.our_tool({ name => cowork(name) }) == .None && bare.like() == ["bash"]
 }
 
+test "direct tool without rawInput and deferred wrapper unwrap" {
+    let done = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":"ok"}"#
+    for bare in [
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"mcp_cowork_todoWrite","kind":"other"}"#,
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"mcp_cowork_todoWrite","kind":"other","rawInput":null}"#,
+    ] {
+        assert told([bare.clone(), done.clone()])? == ["start todoWrite", "input todoWrite {}", "result todoWrite \"ok\" false"]
+        let q = Question.of(loose.object([("toolCall", json(bare)?)]), .None)
+        assert q.our_tool({ name => cowork(name) }) == .Some("todoWrite")
+        assert loose.value_at(q.params, "toolCall") is .Some(call) && loose.value_at(call, "kind").is_none()
+    }
+    // Non-object rawInput stays un-unwrapped.
+    let bad = Question.of(loose.object([("toolCall", json(r#"{"toolCallId":"c","name":"mcp_cowork_todoWrite","rawInput":"nope"}"#)?)]), .None)
+    assert bad.our_tool({ name => cowork(name) }) == .None
+    // Wrapper named before rawInput arrives still renames when a later update omits name.
+    let open = r#"{"sessionUpdate":"tool_call","toolCallId":"c","name":"call_mcp_tool","kind":"execute"}"#
+    let args = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","rawInput":{"ServerName":"cowork","ToolName":"todoWrite","Arguments":{"a":1}}}"#
+    assert told([open, args, done])? == ["start call_mcp_tool", "input todoWrite {\"a\":1}", "result todoWrite \"ok\" false"]
+}
+
 test "a request that names only the call" {
     let u = Updates.new("t1", "s1")
     let events: Vec<inference.StreamEvent> = []

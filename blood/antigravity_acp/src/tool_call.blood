@@ -13,14 +13,16 @@ priv const SUMMARY: str = "toolSummary"
 /// `call` as if the tool had been called directly: with its usual name and what it gets.
 fn unwrapped(call: std.json.Value) -> std.json.Value {
     let .Some(name) = explicit_name(call) else { return call.clone() }
-    let .Some(input) = loose.value_at(call, "rawInput") else { return call.clone() }
     if name.starts_with(FRONT) && name.len() > FRONT.len() {
         let own = std.json.object()
-        let .Object { keys, values } = input else { return call.clone() }
-        for i in 0..keys.len() { if keys[i] != SUMMARY { own.push(keys[i], values[i].clone()) } }
+        if loose.value_at(call, "rawInput") is .Some(input) {
+            let .Object { keys, values } = input else { return call.clone() }
+            for i in 0..keys.len() { if keys[i] != SUMMARY { own.push(keys[i], values[i].clone()) } }
+        }
         return renamed(call, "mcp__cowork__${name[FRONT.len()..]}", own.finish())
     }
     if name != WRAPPER { return call.clone() }
+    let .Some(input) = loose.value_at(call, "rawInput") else { return call.clone() }
     let (.Some(server), .Some(tool)) = (word_at(input, ["ServerName"]), word_at(input, ["ToolName"])) else { return call.clone() }
     renamed(call, "mcp__${server}__${tool}", loose.value_at(input, "Arguments") ?? loose.object([]))
 }

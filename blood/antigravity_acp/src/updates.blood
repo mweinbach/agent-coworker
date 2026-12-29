@@ -162,9 +162,13 @@ priv fn Updates.use_tool(mut u: Updates, id: str, update: std.json.Value, ours: 
 /// Whether the call has another name now.
 priv fn Call.rename(mut c: Call, update: std.json.Value, ours: |str| -> Option<str>) -> bool {
     // An update can leave out what the first notice said, such as the name of the wrapper.
-    let known = unwrapped(config_core.object_value(c.fields))
+    let fields = config_core.object_value(c.fields)
+    let known = unwrapped(fields)
     let said = explicit_name(update).is_some()
-    let raw: Option<str> = if said { explicit_name(known) } else if c.is_named { .None } else { word_at(update, ["title", "kind"]) }
+    let raw: Option<str> = if said || c.is_named {
+        let now = explicit_name(known)
+        if said || now != explicit_name(fields) { now } else { .None }
+    } else { word_at(update, ["title", "kind"]) }
     let name = if raw is .Some(r) { ours(r) ?? r } else if c.name == "" { "tool" } else { return false }
     c.is_named = c.is_named || said
     let is_new = name != c.name

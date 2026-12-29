@@ -35,3 +35,40 @@ test "forms turn a typed value into a numbered action" {
     assert macro_forms.Action.decode(last) == .Some(macro_forms.Action { number: 2, form: 10, control: .None, act: .Close })
     assert fill.next(false)?.is_none()
 }
+
+priv fn part_view(id: u32, parent: Option<u32>, control: vba_projects.Control) -> macro_forms.PartView {
+    macro_forms.PartView {
+        id, parent, control: control.clone(), picture: 0, rows: [], heads: [], row: .None, chosen: [], top_row: 0,
+        selection: macro_forms.Selection { start: 0, length: 0 }, wants: macro_forms.Wants { keys: false, mouse: false, moves: false }
+    }
+}
+
+test "controls on inactive MultiPage tabs are not usable" {
+    let mp = vba_projects.Control.new("Pages", .MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .Some(0) } }))
+    let p0 = vba_projects.Control.new("Page0", .Page(vba_projects.Page {}))
+    let p1 = vba_projects.Control.new("Page1", .Page(vba_projects.Page {}))
+    let frame = vba_projects.Control.new("InnerFrame", .Frame(vba_projects.Surface {}))
+    let on_first = vba_projects.Control.new("FirstBox", .TextBox(vba_projects.TextBox {}))
+    let on_second = vba_projects.Control.new("SecondBox", .TextBox(vba_projects.TextBox {}))
+    let form = macro_forms.FormView {
+        id: 1, form: vba_projects.Form { name: "Tabbed" }, picture: 0, focus: .None, is_modal: true,
+        parts: [part_view(10, .None, mp), part_view(11, .Some(10), p0), part_view(12, .Some(10), p1), part_view(13, .Some(12), frame), part_view(14, .Some(11), on_first), part_view(15, .Some(13), on_second)]
+    }
+    if form.named("FirstBox") is .Some(first) {
+        assert usable(form, first)
+    } else { assert false }
+    if form.named("SecondBox") is .Some(second) {
+        assert !usable(form, second)
+        assert describe(form, second).contains("cannot be used now")
+    } else { assert false }
+    assert (try action_for(form, .Click("SecondBox"))).is_err()
+    // With no selected tab, neither page is usable.
+    let mp_none = vba_projects.Control.new("Pages", .MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .None } }))
+    let none_form = macro_forms.FormView {
+        id: 1, form: vba_projects.Form { name: "Tabbed" }, picture: 0, focus: .None, is_modal: true,
+        parts: [part_view(10, .None, mp_none), part_view(11, .Some(10), p0), part_view(14, .Some(11), on_first)]
+    }
+    if none_form.named("FirstBox") is .Some(first) {
+        assert !usable(none_form, first)
+    } else { assert false }
+}

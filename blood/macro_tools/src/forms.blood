@@ -97,11 +97,18 @@ fn action_for(form: macro_forms.FormView, deed: Deed) -> Option<macro_forms.Acti
 
 fn usable(form: macro_forms.FormView, part: macro_forms.PartView) -> bool {
     if !form.form.is_enabled || !part.control.is_visible || !part.control.is_enabled { return false }
+    let child = part.id
     let next = part.parent
     for _i in 0..form.parts.len() {
         let .Some(id) = next else { return true }
         let .Some(p) = form.part(id) else { return false }
         if !p.control.is_visible || !p.control.is_enabled { return false }
+        if p.control.kind is .MultiPage(mp) {
+            let .Some(open) = mp.tabs.selected else { return false }
+            let pages = form.children(.Some(id))
+            if open >= pages.len() || pages[open] != child { return false }
+        }
+        child = id
         next = p.parent
     }
     next.is_none()

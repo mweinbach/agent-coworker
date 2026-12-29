@@ -1,5 +1,6 @@
 import os
 import sys
+import socket
 import subprocess
 import threading
 import tempfile

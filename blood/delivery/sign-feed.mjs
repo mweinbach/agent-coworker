@@ -36,6 +36,7 @@ if (raw !== (process.env.COWORK_UPDATER_PUBKEY ?? "").trim())
 const targets = {};
 for (const pair of files.sort()) {
   const at = pair.indexOf("=");
+  if (at <= 0 || at === pair.length - 1) throw new Error(`Not a target and a file: ${pair}`);
   const target = pair.slice(0, at);
   const path = pair.slice(at + 1);
   const name = basename(path);

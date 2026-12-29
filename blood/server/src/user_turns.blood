@@ -67,6 +67,10 @@ priv layer UserTurn(job: AgentTicket, move sticky: std.sync.Shared<std.sync.Mute
         await_notes(notes)
         ask_watchers(job,sticky,id,frame)
     }
+    fn show(id: str, frame: str) -> Result<std.json.Value,str> {
+        await_notes(notes)
+        show_watchers(job,sticky,id,frame)
+    }
 }
 
 fn tell_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, notes: std.sync.Shared<std.sync.Mutex<Notes>>,

@@ -1,7 +1,7 @@
 /// What goes along with a message about the open file.
 namespace desktop
 
-priv fn note_open() -> State {
+fn note_open() -> State {
     let s = fixture("scene")
     s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the \\<north> wall.")) })
     s.screen = .Chat

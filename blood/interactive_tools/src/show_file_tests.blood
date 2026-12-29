@@ -1,0 +1,76 @@
+/// What the assistant asks the app to show, and what it hears back.
+namespace interactive_tools
+
+/// A project with one file in it, and a file outside.
+priv fn project_in(folder: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = config.canonicalize(folder)
+    std.sys.Fs.make_dir_all(std.path.join(base,"project/sub"))?
+    std.sys.write_text(std.path.join(base,"project/Report.pdf"),"x")?
+    std.sys.write_text(std.path.join(base,"other.txt"),"x")?
+    let ctx = tool_core.Context.local(std.path.join(base,"project"),base)
+    ctx.can_ask = true
+    ctx
+}
+
+/// The answer to the assistant, and what the app was asked.
+priv fn shows(ctx: tool_core.Context, args: str, reply: Result<std.json.Value,str>) -> (str,std.json.Value) needs { std.sys.Fs } {
+    let client = std.sync.Shared.new_mutex(Client { reply: reply.clone() })
+    defer release_record(move client)
+    let said = provide { ClientHost(client.share()) } {
+        match (try show_file(ctx,json(args))) { .Ok(out) => out.value().as_str() ?? "", .Err(e) => "Error: ${e.message}" }
+    }
+    let asked = client.with_mutex { mut r => if r.asked.is_empty() { std.json.Value.Null } else { r.asked[0].clone() } }
+    (said,asked)
+}
+
+test "the app hears the whole path and the place, and the assistant hears what the user sees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-show")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = project_in(tmp.path())?
+        let (said,asked) = shows(ctx,r#"{"path":"Report.pdf","page":3,"text":" Net revenue "}"#,.Ok(json(r#"{"status":"shown","detail":"page 3 of 9"}"#)))
+        assert loose.string_at(asked,"path") == .Some(std.path.join(ctx.cwd,"Report.pdf"))
+        assert loose.count_at(asked,"page") == .Some(3) && loose.string_at(asked,"text") == .Some("Net revenue")
+        assert asked.get_view("slide").is_none() && asked.get_view("range").is_none() && asked.get_view("line").is_none()
+        assert said == "The user now sees Report.pdf beside the chat: page 3 of 9"
+        let (_,cells) = shows(ctx,r#"{"path":"Report.pdf","range":"=Q3!B2:C9"}"#,.Err(""))
+        assert loose.string_at(cells,"range") == .Some("Q3!B2:C9")
+        let (_,lines) = shows(ctx,r#"{"path":"Report.pdf","lines":"20-14"}"#,.Err(""))
+        assert loose.count_at(lines,"line") == .Some(14) && loose.count_at(lines,"lastLine") == .Some(20)
+    }
+}
+
+test "every way it can go is told apart, and none of them reads as if the user had seen it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-show")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = project_in(tmp.path())?
+        let ask = r#"{"path":"Report.pdf"}"#
+        assert shows(ctx,ask,.Ok(json(r#"{"status":"opened","detail":"It has only 2 pages."}"#))).0 == "Report.pdf is open beside the chat, but not at the place you asked for: It has only 2 pages."
+        assert shows(ctx,ask,.Ok(json(r#"{"status":"offered","detail":"They present slides."}"#))).0.starts_with("The user is busy in the app, so nothing moved.")
+        assert shows(ctx,ask,.Ok(json(r#"{"status":"later"}"#))).0 == "The user is in another chat. Report.pdf opens when they come back to this one."
+        assert shows(ctx,ask,.Ok(json(r#"{"status":"failed","detail":"No preview."}"#))).0 == "Error: Report.pdf could not be shown: No preview."
+        assert shows(ctx,ask,.Ok(json("7"))).0.starts_with("Error: ")
+        assert shows(ctx,ask,.Err("no window")).0.starts_with("Not shown: the user doesn't have this chat open in the desktop app")
+    }
+}
+
+test "what can't be shown never reaches the app" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-show")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = project_in(tmp.path())?
+        for args in [r#"{"path":""}"#, r#"{"path":"sub"}"#, r#"{"path":"missing.pdf"}"#, r#"{"path":"../other.txt"}"#,
+            "{\"path\":\"${std.path.join(std.path.parent(ctx.cwd) ?? "","other.txt")}\"}", r#"{"path":"Report.pdf","page":0}"#, r#"{"path":"Report.pdf","slide":1.5}"#,
+            r#"{"path":"Report.pdf","lines":"a-b"}"#, r#"{"path":"Report.pdf","lines":"1-2-3"}"#] {
+            let (said,asked) = shows(ctx,args,.Ok(json(r#"{"status":"shown"}"#)))
+            assert said.starts_with("Error: ") && asked.is_null()
+        }
+        let helper = ctx.clone()
+        helper.is_root = false
+        assert shows(helper,r#"{"path":"Report.pdf"}"#,.Err("")).1.is_null()
+        let alone = ctx.clone()
+        alone.can_ask = false
+        assert shows(alone,r#"{"path":"Report.pdf"}"#,.Err("")).1.is_null()
+    }
+}

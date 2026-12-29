@@ -95,6 +95,7 @@ priv layer LocalChildren(
             if data.get_view("currentPhase") is .Some(.Str { value: "interrupt" }) { ready.notify_all() }
         }
     }
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
     fn call(r: agent_tools.AgentRequest) -> Result<std.json.Value, str> {
         if r.session_id != "parent" { return .Err("wrong parent") }

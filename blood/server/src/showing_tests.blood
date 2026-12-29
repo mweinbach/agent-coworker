@@ -1,0 +1,86 @@
+/// How a file gets from the assistant to a window of the desktop app, and what comes back.
+namespace server
+
+priv fn window(thread: str, name: str) -> Peer {
+    let peer = Peer { initialized: true, ready: true, shows: name == SHOWS_FILES }
+    follow(mut peer,thread,0)
+    peer
+}
+
+/// What the loop of a socket does.
+priv fn Peer.takes(mut p: Peer, clients: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str> {
+    let (frames,ids) = clients.with_mutex { mut c => c.to_show(p) }
+    p.showed = ids
+    frames
+}
+
+priv fn answers(clients: std.sync.Shared<std.sync.Mutex<Clients>>, p: Peer, id: str, status: str) -> bool {
+    clients.with_mutex { mut c => c.shown(p,id,.Ok(loose.object([("status",loose.text(status))]))) }
+}
+
+priv fn show_status(reply: Result<std.json.Value,str>) -> str { match reply { .Ok(v) => loose.string_at(v,"status") ?? "", .Err(e) => e.clone() } }
+
+test "a window gets a request once, and only for a chat that it follows" {
+    let clients = std.sync.Shared.new_mutex<Clients>(Clients { shows: [Showing { id: "show_1", thread: "t", frame: "frame" }] })
+    defer close_agent_clients(move clients)
+    let desk = window("t",SHOWS_FILES)
+    let elsewhere = window("other",SHOWS_FILES)
+    let phone = window("t","cowork-mobile")
+    assert phone.takes(clients).is_empty() && elsewhere.takes(clients).is_empty()
+    assert !answers(clients,phone,"show_1","shown")
+    // It has nothing to answer yet, and later it is taken once.
+    assert answers(clients,desk,"show_1","shown") && clients.with_mutex({ mut c => c.shows[0].replies.is_empty() })
+    assert desk.takes(clients) == ["frame"] && desk.takes(clients).is_empty()
+    assert clients.with_mutex({ mut c => c.shows[0].taken }) == 1
+    assert !answers(clients,desk,"req_1","shown")
+    assert answers(clients,desk,"show_1","nonsense") && answers(clients,desk,"show_1","later")
+    assert clients.with_mutex({ mut c => loose.string_at(c.shows[0].replies[0],"status") == .Some("failed") && loose.string_at(c.shows[0].replies[1],"status") == .Some("later") })
+    assert answers(clients,desk,"show_gone","shown")
+}
+
+test "the assistant hears at once that no window is there, waits for the best answer, and stops with the turn" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-shows")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let job = harness.reserve(home,protocol.TurnStartParams {
+            thread_id: parent_for_agents(home)?, input: .Text("show me"), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        })?
+        clients.with_mutex { mut c => c.live.insert(job.record.session_id.clone(),Active { id: job.id.clone() }) }
+        begin_user_turn(home,clients,job,"")
+        let .Some(ticket) = agent_take() else { assert false; return }
+        assert show_watchers(ticket,clients,"show_0","frame") == .Err(NO_WINDOW)
+        assert clients.with_mutex({ mut c => c.shows.is_empty() })
+        assert show_watchers(ticket,clients,"","frame").is_err()
+        let one = window(ticket.agent,SHOWS_FILES)
+        let two = window(ticket.agent,SHOWS_FILES)
+        let (best,slow,cut) = scope {
+            // One window has another chat open, and the other shows the file.
+            let best = fork { show_watchers(ticket,clients,"show_1","frame") }
+            let _ = nap(30)
+            assert one.takes(clients).len() == 1 && two.takes(clients).len() == 1
+            assert answers(clients,one,"show_1","later")
+            let _ = nap(60)
+            assert answers(clients,two,"show_1","shown")
+            let best = best.join_ok()
+            // The second window says nothing.
+            let slow = fork { show_watchers(ticket,clients,"show_2","frame") }
+            let _ = nap(30)
+            let _ = one.takes(clients)
+            let _ = two.takes(clients)
+            assert answers(clients,one,"show_2","offered")
+            let slow = slow.join_ok()
+            let cut = fork { show_watchers(ticket,clients,"show_3","frame") }
+            let _ = nap(30)
+            let _ = one.takes(clients)
+            let stop = protocol.TurnInterruptParams { thread_id: ticket.agent.clone(), turn_id: .None, include_subagents: .None }
+            assert clients.with_mutex({ mut c => interrupt(mut c,stop) })
+            (best,slow,cut.join_ok())
+        }
+        assert show_status(best) == "shown" && show_status(slow) == "offered" && cut.is_err()
+        assert clients.with_mutex({ mut c => c.shows.is_empty() })
+    }
+}

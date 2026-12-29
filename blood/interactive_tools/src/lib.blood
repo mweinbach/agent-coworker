@@ -1,7 +1,7 @@
 /// `interactive_tools` ports questions, todos and skills from `interactive.rs` and `replaced_skills.rs`.
 ///
 /// A caller supplies [[tool_core.Host]] for the current step, [[std.sys.Fs]] and [[tool_files.FileSys]].
-/// Call [[definitions]] for the three schemas and [[run]] after the usual checks. Only `skill`
+/// Call [[definitions]] for the schemas and [[run]] after the usual checks. Only `skill`
 /// may run as a parallel read. On a call to `skill`, set `skillName` from `skill`, then `name`,
 /// if missing before validating. For a configured turn pass `ctx.dirs`, `advanced_memory` and
 /// `workflows_enabled`. [[Discovery.of_config]] gives the same search to the session's prompt
@@ -16,6 +16,7 @@
 /// replaces the session's checklist only after validating the whole call.
 ///
 /// Intentional differences from Rust
+/// - `showFile` opens a file for the user in the desktop app, see [[tool_core.Host.show]].
 /// - Keep all question fields at the client boundary. Mask secret replies even from an old
 ///   client. Dismissal, cancellation or a reply without an answer stops the program.
 /// - No durable Task mode. The retired built-in is always hidden. A bundled skill must
@@ -39,6 +40,7 @@ pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core
     needs { tool_core.Host, std.sys.Fs, tool_files.FileSys } fails { tool_core.Error } {
     match name {
         "AskUserQuestion" => ask(ctx, args)?
+        "showFile" => show_file(ctx, args)?
         "todoWrite" => write_todos(args)?
         "skill" => load_skill(ctx, args)?
         _ => fail tool_core.error("Unknown interactive tool '${name}'.")

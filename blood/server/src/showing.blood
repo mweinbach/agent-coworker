@@ -1,0 +1,110 @@
+/// An agent shows the user a file, at a page, cells, a slide or a passage. The desktop app does it, and says how it went.
+///
+/// This is no question: nothing waits for the user, and the chat isn't marked as if it did. Only a client that can show
+/// files hears of it, so the agent learns at once that nobody has the desktop app open, instead of after a while.
+namespace server
+
+/// The name that the desktop app gives itself in `initialize`.
+const SHOWS_FILES: str = "cowork-desktop"
+
+const NO_WINDOW: str = "No window of the desktop app has this chat open."
+
+/// How long a window has to take the request. Sockets with a running turn look every few milliseconds.
+priv const TAKE_MS: u64 = 1_500
+/// How long it has to open the file. A large workbook takes a while.
+priv const OPEN_MS: u64 = 20_000
+/// How long a better answer from another window can still come.
+priv const BETTER_MS: u64 = 300
+
+struct Showing {
+    id: str,
+    thread: str,
+    frame: str,
+    /// How many windows got it.
+    taken: u64 = 0,
+    replies: Vec<std.json.Value> = [],
+}
+
+/// What this client should show now, and the ids of all that it has. It gets a request once.
+fn Clients.to_show(mut c: Clients, peer: Peer) -> (Vec<str>,Vec<str>) {
+    let frames: Vec<str> = []
+    let ids: Vec<str> = []
+    if !peer.shows { return (frames,ids) }
+    for s in mut c.shows {
+        if peer.showed.contains(s.id) { ids.push(s.id.clone()); continue }
+        if !peer.watches.any({ w => w.thread == s.thread }) { continue }
+        ids.push(s.id.clone())
+        s.taken += 1
+        frames.push(s.frame.clone())
+    }
+    (frames,ids)
+}
+
+/// Takes the answer of a client. False if it is about something else.
+fn Clients.shown(mut c: Clients, peer: Peer, key: str, answer: Result<std.json.Value,protocol.Fault>) -> bool {
+    if !peer.shows || !key.starts_with("show_") { return false }
+    for s in mut c.shows {
+        if s.id != key || !peer.showed.contains(key) { continue }
+        let reply = match answer {
+            .Ok(v) => if (try wire.decode<protocol.ViewShown>(v)).is_ok() { v.clone() } else { refused_view() }
+            .Err(_) => refused_view()
+        }
+        s.replies.push(reply)
+        return true
+    }
+    // One that came too late is no mistake of the client.
+    true
+}
+
+priv fn refused_view() -> std.json.Value {
+    loose.object([("status",loose.text("failed")),("detail",loose.text("The app couldn't show it."))])
+}
+
+fn show_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, id: str, frame: str)
+    -> Result<std.json.Value,str> needs { AgentPool, std.tasks.Tasks, std.sys.Clock } {
+    if id.is_empty() || id.len() > 320 || frame.len() > 65_536 { return .Err("Invalid request.") }
+    sticky.with_mutex { mut clients =>
+        clients.shows.push(Showing { id: id.clone(), thread: job.agent.clone(), frame: frame.clone() })
+        clients.generation += 1
+    }
+    let result = await_shown(job,sticky,id)
+    sticky.with_mutex { mut clients => clients.shows.retain(|s| s.id != id) }
+    result
+}
+
+priv fn await_shown(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, id: str)
+    -> Result<std.json.Value,str> needs { AgentPool, std.tasks.Tasks, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let first: Option<u64> = .None
+    loop {
+        if turn_halted(job,sticky) { return .Err("Turn interrupted.") }
+        let now = (std.sys.Clock.now()-began)/1_000_000
+        let (taken,replies) = sticky.with_mutex { mut clients =>
+            for s in clients.shows { if s.id == id { return (s.taken,s.replies.clone()) } }
+            (0,[])
+        }
+        if taken == 0 && now > TAKE_MS { return .Err(NO_WINDOW) }
+        for r in replies { if loose.string_at(r,"status") is .Some("shown" | "opened") { return .Ok(r.clone()) } }
+        if !replies.is_empty() {
+            if replies.len() >= taken { return .Ok(replies[0].clone()) }
+            let since = first ?? now
+            first = .Some(since)
+            if now-since > BETTER_MS { return .Ok(replies[0].clone()) }
+        }
+        if now > OPEN_MS { return .Ok(loose.object([("status",loose.text("opened")),("detail",loose.text("It is still opening."))])) }
+        std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => return .Err("Turn interrupted.") }
+    }
+}
+
+/// Puts the ids to the request of a tool and asks the windows.
+fn show_view(thread_id: str, turn_id: str, id: str, view: std.json.Value) -> Result<std.json.Value,str> needs { Decisions } {
+    if Decisions.stopped() { return .Err(tool_core.ABORTED) }
+    let .Object { keys, values } = view else { return .Err("Invalid request.") }
+    let all = std.json.object()
+    all.push("threadId",loose.text(thread_id))
+    all.push("turnId",loose.text(turn_id))
+    all.push("requestId",loose.text(id))
+    for i in 0..keys.len() { all.push(keys[i],values[i]) }
+    let .Ok(ask) = try wire.decode<protocol.ViewShowAsk>(all.finish()) else { return .Err("Invalid request.") }
+    Decisions.show(id,protocol.request(.Text(id.clone()),.ViewShow(ask)))
+}

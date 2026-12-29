@@ -849,5 +849,48 @@ pub struct ItemCommandExecutionRequestApprovalAsk {
     @wire.Json(optional) pub category: Option<ApprovalCategory>,
 }
 
+/// `cowork/view/show`: the agent wants the user to see a file, at one of these places in it.
+@derive(wire.Json)
+pub struct ViewShowAsk {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub turn_id: str,
+    @wire.Json(non_empty) pub request_id: str,
+    /// The whole path.
+    @wire.Json(non_empty, max: 4096) pub path: str,
+    /// The page of a PDF or a Word document, from 1.
+    @wire.Json(optional) pub page: Option<u64> = .None,
+    /// The slide of a presentation, from 1.
+    @wire.Json(optional) pub slide: Option<u64> = .None,
+    /// Cells such as "B2:C9" or "Budget!B2:C9", or the name of a sheet.
+    @wire.Json(optional, non_empty, max: 1024) pub range: Option<str> = .None,
+    /// Words that are in the file.
+    @wire.Json(optional, non_empty, max: 4096) pub text: Option<str> = .None,
+    /// The first and the last line of a text file, from 1.
+    @wire.Json(optional) pub line: Option<u64> = .None,
+    @wire.Json(optional) pub last_line: Option<u64> = .None,
+}
+
+/// What a client answers to `cowork/view/show`.
+@derive(wire.Json)
+pub struct ViewShown {
+    pub status: ViewShownStatus,
+    /// Where the user is in the file now, or why it doesn't show.
+    @wire.Json(optional, max: 4096) pub detail: Option<str> = .None,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ViewShownStatus {
+    /// The file shows, at the place that was asked for.
+    Shown,
+    /// The file shows, but the place isn't in it.
+    Opened,
+    /// The user is busy, so they got a button that shows it.
+    Offered,
+    /// The user is in another chat and sees the file when they come back.
+    Later,
+    /// The file can't show.
+    Failed,
+}
+
 @derive(Copy, Eq, wire.Json)
 pub enum ApprovalCategory { Filesystem, Network }

@@ -204,6 +204,7 @@ priv layer TurnHost(move sink: std.sync.Shared<std.sync.Mutex<HostEvents>>): too
         tool_core.Host.before(name)
     }
     fn cancelled() -> bool { tool_core.Host.cancelled() || sink.with_mutex({ mut s => s.failed }) }
+    fn show(view: std.json.Value) -> Result<std.json.Value,str> { tool_core.Host.show(view) }
     fn stop_after_step() { tool_core.Host.stop_after_step() }
     fn approve(request: tool_core.Approval) -> bool { tool_core.Host.approve(request) }
     fn approve_file(path: str, reason: Option<str>) -> bool { tool_core.Host.approve_file(path,reason) }

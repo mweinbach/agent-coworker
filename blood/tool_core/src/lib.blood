@@ -84,6 +84,9 @@ pub shareable service Host {
     fn approve_file(path: str, reason: Option<str>) -> bool;
     fn ask(questions: std.json.Value) -> Result<std.json.Value, str>;
     fn emit(kind: str, data: std.json.Value);
+    /// Shows the user a file. The request is a [[protocol.ViewShowAsk]] without its ids, the answer a [[protocol.ViewShown]].
+    /// An error is that no window of theirs can show it.
+    fn show(view: std.json.Value) -> Result<std.json.Value, str>;
     fn stop_after_step();
 }
 
@@ -94,6 +97,7 @@ pub layer NoHost: Host {
     fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
     fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("There is nobody to ask.") }
     fn emit(_kind: str, _data: std.json.Value) {}
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

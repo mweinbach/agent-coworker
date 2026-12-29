@@ -78,6 +78,11 @@ fn TextPane.keep_place(mut t: TextPane, old: TextPane) {
     t.zoom = old.zoom
     t.anchor = old.top_place()
     t.pans = old.pans.clone()
+    // What is selected stays while its words are still there.
+    if old.range is .Some(range) && range.to.part < t.read.parts.len() && t.words_of(range) == old.words_of(range) {
+        t.range = .Some(range)
+        t.wanted = old.wanted
+    }
     if old.find is .Some(find) { t.search(find.words); if t.find is .Some(now) && find.at < now.hits.len() { let f = std.mem.take(mut t.find) ?? TextFind {}; f.at = find.at; t.find = .Some(move f) }; t.wanted = .None }
 }
 

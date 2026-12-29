@@ -461,7 +461,7 @@ fn with_kept_titles(lines: [str], kept: [KeptTitle]) -> Vec<str> {
         if i + 2 >= lines.len || lines[i + 2] != ">" || !lines[i].starts_with("<definedName ") { continue }
         for j in 0..kept.len {
             if !lines[i].contains(" localSheetId=\"${kept[j].sheet}\"") || !lines[i].contains(" name=\"_xlnm.Print_Titles\"") { continue }
-            let parsed = std.json.Value.parse(lines[i + 1]) catch { _ => continue }
+            let .Ok(parsed) = try std.json.Value.parse(lines[i + 1]) else { continue }
             let .Some(text) = parsed.as_str() else { continue }
             let merged = if kept[j].is_rows { "$text,${kept[j].kept}" } else { "${kept[j].kept},$text" }
             next = .Some(std.json.encode(merged))

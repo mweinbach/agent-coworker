@@ -66,7 +66,9 @@ test "one-dimensional arrays also obey the row limit" {
     let h = vba.Heap.new()
     let items: Vec<vba.Value> = Vec.filled(MAX_ROWS + 1, vba.Value.Empty)
     let made = try h.new_list(0, move items)
-    let .Ok(.Array(id)) = made else { panic_with("no array"); return }
-    let done = try rows_of(mut h, id, false)
-    assert (if done is .Err(fault) { fault.number == 7 } else { false })
+    let number = if made is .Ok(.Array(id)) {
+        let done = try rows_of(mut h, id, false)
+        if done is .Err(fault) { fault.number } else { 0 }
+    } else { 0 }
+    assert number == 7
 }

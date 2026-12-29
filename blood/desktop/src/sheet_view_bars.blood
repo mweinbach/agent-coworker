@@ -59,11 +59,11 @@ priv fn font_ink(c: Option<drawing.Color>) -> Option<ui.Color> { .Some(if c is .
 
 priv fn fill_ink(f: Option<sheet_model.CellFill>) -> Option<ui.Color> { if f is .Some(own) && own.color() is .Some(c) { .Some(paper_ink(c)) } else { .None } }
 
-/// In a narrow window the last groups of tools move into a menu. While a drawing is chosen, those for cells are off.
+/// In a narrow window the last groups of tools move into a menu. While no cell is chosen, those for cells are off.
 priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     let can = !g.read_only && !g.text_file
-    let cells = g.drawing.is_none()
+    let cells = g.has_cells()
     let look = if cells { g.style_at(g.picked.at) } else { sheet_model.Style {} }
     let macros = g.has_macros() || g.can_hold_macros()
     let room = (if g.wide > 0.0 { g.wide } else { s.file_width(v.vp().w) })-16.0-70.0-104.0-34.0-(if macros { 30.0 } else { 0.0 })
@@ -101,7 +101,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         if shown > 3 || (g.text_file && !g.read_only) { sheet_tool(mut v,p,"sum","sigma","Sum",ToolLook { usable: cells && !g.raw },.Sheet(.Do(.Sum))) }
         if shown > 3 {
-            sheet_tool_menu(mut v,p,s,"chart","chart-column","Insert chart",true) { chart_items() }
+            sheet_tool_menu(mut v,p,s,"chart","chart-column","Insert chart",!g.cleared) { chart_items() }
             sheet_tool(mut v,p,"sheet-pivot","sheet-pivot",pivot_label(g),ToolLook { on: g.shows_pivots(), usable: cells },.Sheet(.Pivot(.Toggle)))
             sheet_tool_menu(mut v,p,s,"table","table","Table, filter and rules",cells) { table_items(g) }
         }
@@ -159,14 +159,14 @@ priv fn formula_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("formula",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         let at = sheet_model.Area.cell(g.picked.at.row,g.picked.at.col)
         let area = g.area()
-        let place = if g.drawing.is_some() { g.drawing_word() } else if area == g.active_area() { "$at" } else { "$at in $area" }
+        let place = if g.drawing.is_some() { g.drawing_word() } else if g.cleared { "" } else if area == g.active_area() { "$at" } else { "$at in $area" }
         v.row("place",ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
             let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,ui.FACE_MONO), text_trim: .Cap })
             v.text_box("text",place,.Hug,.Fixed { pt: 20.0 },style)
             if place.len() < 7 { v.spacer("rest",.Fixed { pt: 56.0-8.0*place.len().to_f32() },.Fixed { pt: 1.0 }) }
         }
-        let label = if g.drawing.is_some() { "No cell is chosen" } else { "Content of $at" }
-        filled_field(mut v,p,label," ",g.field,g.focused || !(g.entry is .None)) { move change => .Field(move change) }
+        let label = if !g.has_cells() { "No cell is chosen" } else { "Content of $at" }
+        filled_field(mut v,p,label," ",g.field,!g.cleared && g.focused || !(g.entry is .None),!g.cleared) { move change => .Field(move change) }
         let entry = g.entry
         v.on_input() { move e =>
             match e.kind {
@@ -226,7 +226,7 @@ priv fn sheet_find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
         if !s.sheet.read_only {
             v.row("second",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                 v.row("with",ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
-                    filled_field(mut v,p,"Replace with","Replace with",f.with,false) { move change => .ReplaceText(move change) }
+                    filled_field(mut v,p,"Replace with","Replace with",f.with,false,true) { move change => .ReplaceText(move change) }
                     v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.Replace)))
                     v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.FindClose)))
                 }

@@ -229,7 +229,7 @@ priv fn macro_running(g: SheetView, run: MacroRun, name: str, mut v: ui.View<Msg
             v.scroll("question",ui.Box { max_h: MAX_MACRO_LIST }) { mut v => lines_of(mut v,"words",question.text,p.text,14.0,20.0,macro_room(mut v)) }
             v.key(.Escape,ui.Mods {},macro_msg(.GiveAnswer(false)))
             v.col("answer",ui.Box { h: .Hug }) { mut v =>
-                filled_field(mut v,p,"Answer","Answer",g.macros.answer,true) { move change => .Macro(.Answer(move change)) }
+                filled_field(mut v,p,"Answer","Answer",g.macros.answer,true,true) { move change => .Macro(.Answer(move change)) }
                 v.on_key(.Enter,ui.Mods {},macro_msg(.GiveAnswer(true)))
             }
             macro_actions(mut v) { mut v =>

@@ -17,6 +17,30 @@ pub fn object_value(m: Map<str, std.json.Value>) -> std.json.Value {
 
 pub fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
+/// Compact RFC 8259 byte length of `v`, without building the encoded string.
+pub fn json_byte_len(v: std.json.Value) -> u64 {
+    match v {
+        .Null => 4
+        .Bool { value } => if value { 4 } else { 5 }
+        .Number { value } => value.text.len()
+        .Str { value } => std.json.str_encoded_len(value)
+        .List { items } => {
+            let n: u64 = 2
+            let count = items.len()
+            if count > 0 { n += count - 1 }
+            for i in 0..count { n += json_byte_len(items[i]) }
+            n
+        }
+        .Object { keys, values } => {
+            let n: u64 = 2
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if count > 0 { n += count - 1 }
+            for i in 0..count { n += std.json.str_encoded_len(keys[i]) + 1 + json_byte_len(values[i]) }
+            n
+        }
+    }
+}
+
 /// JSON formatted with two-space indentation and no trailing newline.
 pub fn pretty(v: std.json.Value) -> str { std.json.encode_pretty<std.json.Value>(v) }
 

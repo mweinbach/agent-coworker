@@ -22,7 +22,7 @@ fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHistory,V
     if messages.len() > 4096 { fail invalid("This conversation is too long to take over.") }
     for i in 0..messages.len() {
         let m = messages[i]
-        bytes += m.encode().len()
+        bytes += config_core.json_byte_len(m)
         if bytes > 8_388_608 { fail invalid("This conversation is too large to take over.") }
         // The runner expects canonical messages. Retain a provider-independent copy
         // of older Rust/TypeScript rows in the fork and leave the original unchanged.

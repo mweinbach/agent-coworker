@@ -112,14 +112,14 @@ priv const MAX_PROJECTION_ITEMS: u64 = 65_536
 fn snapshot(row: storage.SessionRecord, tail: u64, live: Option<protocol.Turn> = .None) -> Option<protocol.CoworkSnapshot> {
     if row.data.messages.len() + row.data.todos.len() > MAX_PROJECTION_ITEMS { return .None }
     let raw = row.data.provider_state ?? .Null
-    let size = raw.encode().len()
+    let size = config_core.json_byte_len(raw)
     if size > MAX_PROJECTION_BYTES { return .None }
     for message in row.data.messages {
-        size += message.encode().len()
+        size += config_core.json_byte_len(message)
         if size > MAX_PROJECTION_BYTES { return .None }
     }
     for todo in row.data.todos {
-        size += todo.encode().len()
+        size += config_core.json_byte_len(todo)
         if size > MAX_PROJECTION_BYTES { return .None }
     }
     // A chat of the Rust app has its conversation and its costs, but no turns of this harness before its next one.

@@ -22,7 +22,7 @@ fn History.previous(mut h: History, data: storage.SessionData) fails { protocol.
     if data.messages.len() >= MAX_HISTORY_MESSAGES { fail invalid("There are too many saved messages in this thread.") }
     let budget: u64 = 128 * 1024 * 1024
     for i in 0..data.messages.len() {
-        let size = data.messages[i].encode().len()
+        let size = config_core.json_byte_len(data.messages[i])
         if size > budget { fail invalid("The saved conversation exceeds the replay limit.") }
         budget -= size
         let .Some(saved) = inference.stored_message(data.messages[i],i,.Some(data.created_at.clone())) else {

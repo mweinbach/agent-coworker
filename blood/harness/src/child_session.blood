@@ -101,7 +101,7 @@ priv fn claim_child(home: Home, mut db: storage.SessionDb, session: str, revisio
     if state.has_pending_approval || state.has_pending_ask { fail invalid("A decision is pending in this child session.") }
     let used = context_section(state).len() + message.len() + state.system_prompt.len() + wire.encode<TurnHistory>(history).len()
     for data in state.messages {
-        used += data.encode().len()
+        used += config_core.json_byte_len(data)
         if used > 16_777_216 { fail invalid("This child session is full.") }
     }
     if used > 16_777_216 { fail invalid("This child session is full.") }

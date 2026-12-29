@@ -1,0 +1,39 @@
+/// Compact JSON byte counts match encode without building the string.
+namespace config_core
+
+priv fn parse(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+test "compact JSON byte length matches encode without building the string" {
+    for text in [
+        "null", "true", "false", "0", "-1.5", "[]", "{}", r#""""#, r#""a""#,
+        r#""quote \" and \\ slash / and \n""#, r#"{"type":"object","properties":{},"additionalProperties":true}"#,
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"p"}},"required":["path"]}"#,
+        r#"[1,{"a":true,"b":[null,"x"]},false]"#,
+    ] {
+        let v = parse(text)?
+        assert json_byte_len(v) == v.encode().len()
+    }
+}
+
+priv fn fat_args() -> std.json.Value {
+    let body = "abcdefghij"
+    for _ in 0..800 { body.push("abcdefghij") }
+    let o = std.json.object()
+    o.push("path", text_value("sample.txt"))
+    o.push("content", text_value(body))
+    o.finish()
+}
+
+pub fn bench_json_byte_len(mut b: std.perf.Bencher) -> u64 {
+    let v = fat_args()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(json_byte_len(v)) }
+    acc
+}
+
+pub fn bench_json_encode_len(mut b: std.perf.Bencher) -> u64 {
+    let v = fat_args()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(v.encode().len()) }
+    acc
+}

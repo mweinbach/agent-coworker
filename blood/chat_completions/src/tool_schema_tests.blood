@@ -15,7 +15,7 @@ test "compact JSON byte length matches encode without building the string" {
         r#"[1,{"a":true,"b":[null,"x"]},false]"#,
     ] {
         let v = parse(text)?
-        assert json_byte_len(v) == v.encode().len()
+        assert config_core.json_byte_len(v) == v.encode().len()
     }
 }
 
@@ -57,7 +57,7 @@ pub fn bench_accepted_plain_tools(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_json_byte_len(mut b: std.perf.Bencher) -> u64 {
     let schema = parse(r#"{"type":"object","properties":{"filePath":{"type":"string","description":"Path to read."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["filePath"],"additionalProperties":false}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
     let acc: u64 = 0
-    while b.step() { acc = acc.wrapping_add(json_byte_len(schema)) }
+    while b.step() { acc = acc.wrapping_add(config_core.json_byte_len(schema)) }
     acc
 }
 

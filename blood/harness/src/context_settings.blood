@@ -60,7 +60,7 @@ pub fn tool_calling_target(home: Home, thread: Option<str>) -> (protocol.Provide
 /// A typed round-trip also removes open extension keys before they reach a program.
 pub fn safe_patch(raw: Option<std.json.Value>, provider: protocol.ProviderId) -> Option<std.json.Value> fails { protocol.Fault } {
     let .Some(value) = raw else { return .None }
-    if value.encode().len() > 32_768 { fail invalid("Provider options are too large.") }
+    if config_core.json_byte_len(value) > 32_768 { fail invalid("Provider options are too large.") }
     let typed = wire.decode<protocol.ProviderOptions>(value) catch { _ => fail invalid("Invalid provider options.") }
     if typed.lmstudio is .Some(local) && local.base_url.is_some() {
         fail invalid("Only the server operator can set a model address.")

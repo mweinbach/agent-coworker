@@ -87,7 +87,7 @@ pub fn background_transcript(home: Home, id: str, args: std.json.Value) -> std.j
         let shown: Vec<std.json.Value> = []
         for item in turn.items {
             let .Some(visible) = visible_item(item,include,limit) else { continue }
-            let bytes = visible.encode().len()
+            let bytes = config_core.json_byte_len(visible)
             if bytes > left { fail invalid("Transcript page is too large. Request fewer turns.") }
             left -= bytes
             shown.push(visible)

@@ -142,7 +142,7 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams, display: Option<str>
     }
     let left: u64 = 128 * 1024 * 1024
     for v in row.data.messages {
-        let bytes = v.encode().len()
+        let bytes = config_core.json_byte_len(v)
         if bytes > left { fail invalid(TOO_LONG) }
         left -= bytes
     }

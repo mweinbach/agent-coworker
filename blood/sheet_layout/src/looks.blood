@@ -419,15 +419,13 @@ fn Looks.compares(mut l: Looks, book: sheet_model.Workbook, rows: sheet_model.Ro
     if s.value.is_none() { s.value = .Some(rows.value(s.cell)) }
     let value = s.value.clone() ?? sheet_model.Value.Empty
     if operator == "between" || operator == "notBetween" {
-        let is_between = false
-        if formulas.len > 1 {
-            if l.value_for(book, bounds, formulas[1], s.row, s.col) is .Some(second) {
-                let turned = sheet_formulas.compare(first, second) is .Greater
-                let low = if turned { second.clone() } else { first.clone() }
-                let high = if turned { first } else { second }
-                is_between = !(sheet_formulas.compare(value, low) is .Less) && !(sheet_formulas.compare(value, high) is .Greater)
-            }
-        }
+        if formulas.len <= 1 { return false }
+        let .Some(second) = l.value_for(book, bounds, formulas[1], s.row, s.col) else { return false }
+        if second is .Error(_) { return false }
+        let turned = sheet_formulas.compare(first, second) is .Greater
+        let low = if turned { second.clone() } else { first.clone() }
+        let high = if turned { first } else { second }
+        let is_between = !(sheet_formulas.compare(value, low) is .Less) && !(sheet_formulas.compare(value, high) is .Greater)
         return is_between == (operator == "between")
     }
     let order = sheet_formulas.compare(value, first)

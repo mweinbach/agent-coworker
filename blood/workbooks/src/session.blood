@@ -134,15 +134,21 @@ fn OpenFile.save_by(
 /// Gets ready for changes. A file that can't be changed fails here, and can still be looked at.
 fn OpenFile.start(mut f: OpenFile, progress: office_files.Progress) fails { Error } {
     if f.shown.is_empty() { return }
-    if f.shown[0].own.file is .Some(file) {
-        sheet_edit.check_editable(file) catch { sheet_edit.Error { message } => fail error(message) }
-        let .Some(shown) = f.shown.try_pop() else { return }
-        let OpenBook { book, file: known, left_out, calculated, .. } = shown.own
+    if f.shown[0].own.file.is_some() {
+        let own_file = match f.shown[0].own.file {
+            .Some(file) => {
+                sheet_edit.check_editable(file) catch { sheet_edit.Error { message } => fail error(message) }
+                file.clone()
+            }
+            .None => return
+        }
+        let book = f.shown[0].own.book.clone()
         // The editor has the new workbook, and not the file that it comes from.
         book.kind = .Xlsx
-        if left_out is .Some(notes) { book.notes = book.notes.slice(notes.len(), book.notes.len()) }
-        let .Some(own_file) = known else { return }
-        f.editor.push(editor_of(own_file, book, calculated)?)
+        if f.shown[0].own.left_out is .Some(notes) { book.notes = book.notes.slice(notes.len(), book.notes.len()) }
+        let editor = editor_of(own_file, book, f.shown[0].own.calculated)?
+        f.editor.push(editor)
+        f.shown.clear()
         f.pass_permission()
     } else {
         f.text.push(sheet_edit.TextFile.open(f.shown[0].bytes, f.name, progress) catch { sheet_edit.Error { message } => fail error(message) })

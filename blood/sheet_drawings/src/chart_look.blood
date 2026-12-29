@@ -166,8 +166,19 @@ fn color_series(mut x: office_files.Xml, place: SeriesPlace, color: str) fails {
 /// The number of values of a series, as the chart keeps it.
 fn slice_count(x: office_files.Xml, series: office_files.NodeId) -> u64 {
     let values = x.child(series, "val") ?? return 0
+    let counts = x.find_all(values, "ptCount")
+    if !counts.is_empty() {
+        let count: u64 = 0
+        for own in counts { count = std.num.max(count, x.whole(own, "val") ?? 0) }
+        return count
+    }
+    if reference_of(x, series, ["val"]) is .Some(formula) {
+        if read_cells(formula) is .Some(cells) { return std.num.min(cells.cells(), MAX_POINTS) }
+    }
     let count: u64 = 0
-    for own in x.find_all(values, "ptCount") { count = std.num.max(count, x.whole(own, "val") ?? 0) }
+    for point in x.all(series, "dPt") {
+        if number_in(x, point, "idx") is .Some(index) { count = std.num.max(count, index.saturating_add(1)) }
+    }
     count
 }
 

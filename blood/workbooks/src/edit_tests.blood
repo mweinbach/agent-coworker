@@ -366,6 +366,24 @@ test "threads give the same files" {
     }
 }
 
+test "open_file_together stays viewable when editor_of fails" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let w = office_files.ArchiveWriter.new()
+        let book = "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"One\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Two\" sheetId=\"2\" r:id=\"rId1\"/></sheets></workbook>"
+        let rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        let sheet = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><f>1+2</f></c></row></sheetData></worksheet>"
+        w.add("xl/workbook.xml", std.bytes.of_str(book), true)
+        w.add("xl/_rels/workbook.xml.rels", std.bytes.of_str(rels), true)
+        w.add("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), true)
+        let fonts = bundled()
+        let f = open_file_together(w.finish([])?, "shared.xlsx", NOON, going(), mut fonts)?
+        assert !f.shown.is_empty()
+        assert f.book().sheets.len() == 2
+        assert f.notes().len() == f.shown[0].own.book.notes.len()
+        assert (try f.save()).is_ok()
+    }
+}
+
 test "a formula tells the path of the file that is saved" {
     let ops = r#"{"op":"set","range":"More!A1","value":"=CELL(\"filename\",A1)"}"#
     for (output, wanted) in [("/tmp/x y/b.xlsx", "/tmp/x y/[b.xlsx]More"), ("C:\\Data\\b.xlsx", "C:\\Data\\[b.xlsx]More")] {

@@ -372,15 +372,24 @@ fn SheetText.open_block(mut s: SheetText, at: u64) -> u64 fails { Error } {
 /// Takes the rows of a block apart. That alone changes nothing, whichever states have the block.
 fn SheetText.take_apart(mut s: SheetText, block: u64) fails { Error } {
     let text = ""
-    if s.blocks[block].held is .Text(_) {
-        if std.mem.replace(mut s.blocks[block].held, .Open) is .Text(own) { text = own.clone() }
-        s.plain_bytes -= std.num.min(text.len(), s.plain_bytes)
+    let was_text = false
+    if s.blocks[block].held is .Text(own) {
+        text = own.clone()
+        was_text = true
     } else {
         s.read_near(block)
         text = s.block_text(block, 0)?
     }
-    s.blocks[block].rows = OpenRows.new(move text, s.tags)?
-    s.blocks[block].source = std.mem.replace(mut s.blocks[block].held, .Open)
+    let len = text.len()
+    let rows = OpenRows.new(move text, s.tags)?
+    if was_text {
+        s.plain_bytes -= std.num.min(len, s.plain_bytes)
+        s.blocks[block].held = .Open
+        s.blocks[block].source = .Open
+    } else {
+        s.blocks[block].source = std.mem.replace(mut s.blocks[block].held, .Open)
+    }
+    s.blocks[block].rows = rows
     s.blocks[block].is_same = true
     s.make_room(block)?
 }

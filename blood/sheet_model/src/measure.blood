@@ -123,6 +123,7 @@ pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Fon
             }
             all[at].usual = std.f64.max(all[at].usual, width)
         }
+        if count > MAX_MEASURED { break }
     }
     let widths: Vec<ColumnWidth> = []
     for col in 0..all.len() {

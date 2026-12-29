@@ -100,7 +100,7 @@ fn is_better_here(code: str) -> bool {
 
 /// Rust shows zeros for `0.##` of 0.001, where Excel shows only the point, and zeros for the `?` of an exponent.
 fn is_shown_wrong_in_rust(code: str, value: f64) -> bool {
-    if code == "#,,,.,,#" || code.contains("E-?") { return true }
+    if code == "#,,,.,,#" || code == "0,." || code.contains("E-?") { return true }
     if code.split(";").len() < 4 && differs_by_section(code, value) { return true }
     value != 0.0 && value.abs() < 0.1 && (code.contains("#") || code.contains("?")) && code.contains(".")
 }

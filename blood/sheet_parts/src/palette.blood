@@ -51,8 +51,10 @@ pub fn Palette.drawing_color(p: Palette, x: office_files.Xml, id: office_files.N
 fn Palette.fill_color(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
     if x.child(id, "solidFill") is .Some(fill) { return p.drawing_color(x, fill) }
     if x.child(id, "pattFill") is .Some(fill) {
-        let front = p.drawing_color(x, x.child(fill, "fgClr")?)
-        return .Some(mixed(0.5, front, p.drawing_color(x, x.child(fill, "bgClr")?)))
+        let front: Option<drawing.Color> = if x.child(fill, "fgClr") is .Some(fg) { p.drawing_color(x, fg) } else { .None }
+        let back: Option<drawing.Color> = if x.child(fill, "bgClr") is .Some(bg) { p.drawing_color(x, bg) } else { .None }
+        if front.is_none() && back.is_none() { return .None }
+        return .Some(mixed(0.5, front, back))
     }
     let stops = x.path(id, ["gradFill", "gsLst"])?
     let sums: [f64; 3] = [0.0, 0.0, 0.0]

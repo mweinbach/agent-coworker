@@ -106,3 +106,16 @@ test "names of pivot tables in charts" {
         assert own.name == name && own.sheet == sheet && own.book == book
     }
 }
+
+test "the chart of a pivot table keeps quotes when its sheet or book needs them" {
+    let b = pivot_book()?
+    b.swap(CHART, "[Costs.xlsx]Report!PivotTable1", "'[a b.xlsx]Report'!PivotTable1")?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    b.book.sheets[0].name = "It's 2025"
+    b.book.sheets[0].pivots[0].name = "Pivot 2"
+    assert b.values.refresh(mut b.file.package, b.book, [])?.len() == 1
+    holds("quoted sheet and book", b.text(CHART)?, "<c:name>'[a b.xlsx]It''s 2025'!Pivot 2</c:name>")
+    b.book.sheets[0].name = "Summary"
+    assert b.values.refresh(mut b.file.package, b.book, [])?.len() == 1
+    holds("quoted book with plain sheet", b.text(CHART)?, "<c:name>'[a b.xlsx]Summary'!Pivot 2</c:name>")
+}

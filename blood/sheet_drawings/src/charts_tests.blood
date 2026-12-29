@@ -360,6 +360,12 @@ test "every type takes colors and labels" {
         assert first.point_colors.len() == 2 && first.percent_labels
         assert first.point_colors[0].at == 0 && shown_color(.Some(first.point_colors[0].color)) == "445566"
         assert first.point_colors[1].at == 2 && shown_color(.Some(first.point_colors[1].color)) == "112233"
+        let both = with_chart()?
+        both.change("'type': '$kind', 'range': 'A1:B4', 'colors': ['#112233', '#445566', '#778899']")?
+        let made = both.chart()?.plots[0].series[0].clone()
+        assert made.point_colors.len() == 3
+        assert shown_color(.Some(made.point_colors[0].color)) == "112233"
+        assert shown_color(.Some(made.point_colors[2].color)) == "778899"
     }
 }
 

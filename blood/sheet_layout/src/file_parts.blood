@@ -11,13 +11,19 @@ fn are_same<S: PictureFiles>(files: S, seen: [SeenPart]) -> bool {
     true
 }
 
-/// Copies a part and the list of what it leads to into a package, unless it's there. Gives whether it is there now.
+/// Copies a part and the list of what it leads to into a package, replacing them if they changed. Gives whether it is there now.
 fn copy_part<S: PictureFiles>(mut package: office_files.Package, files: S, part: str, mut seen: Vec<SeenPart>) -> bool {
     for name in [part.clone(), office_files.relations_path(part)] {
         if seen.any({ own => own.part == name }) { continue }
         seen.push(SeenPart { part: name.clone(), version: files.version(name) })
-        if package.has(name) { continue }
-        if files.read(name) is .Some(bytes) { package.set(name, bytes) }
+        if files.read(name) is .Some(bytes) {
+            let is_same = false
+            if package.has(name) {
+                let old = try package.read(name)
+                if old is .Ok(existing) { is_same = existing == bytes }
+            }
+            if !is_same { package.set(name, bytes) }
+        }
     }
     package.has(part)
 }

@@ -444,6 +444,22 @@ test "drawings are drawn again only after a change" {
     }
 }
 
+test "copy_part updates modified parts in a persistent package" {
+    let files = PartFiles {}
+    files.put_text("xl/media/a.bin", "first")
+    let package = office_files.Package.empty(.Slide)
+    let seen: Vec<SeenPart> = []
+    assert copy_part(mut package, files, "xl/media/a.bin", mut seen)
+    let first = try package.read("xl/media/a.bin")
+    assert if first is .Ok(bytes) { bytes == std.bytes.of_str("first") } else { false }
+    files.put_text("xl/media/a.bin", "second")
+    let seen2: Vec<SeenPart> = []
+    assert copy_part(mut package, files, "xl/media/a.bin", mut seen2)
+    let second = try package.read("xl/media/a.bin")
+    assert if second is .Ok(bytes) { bytes == std.bytes.of_str("second") } else { false }
+    assert seen2[0].version != seen[0].version
+}
+
 test "damaged parts of drawings end in a picture or a note" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let deep = ""

@@ -171,7 +171,10 @@ fn XlsxFile.write_file(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Ve
     let parts: Vec<office_files.NewPart> = []
     for i in 0..saving.sheets.len() {
         let plan: view SheetPlan = saving.sheets[i]
-        let content = f.texts[plan.place].finish_packing(plan, std.mem.take(mut for_sheets[i]))?
+        let content = f.texts[plan.place].finish_packing(plan, std.mem.take(mut for_sheets[i])) catch { Error { message } => {
+            if !saving.old_texts.is_empty() { f.packed_strings = .None }
+            fail error(message)
+        } }
         parts.push(office_files.NewPart { name: plan.part.clone(), content })
     }
     if f.needs_strings() {

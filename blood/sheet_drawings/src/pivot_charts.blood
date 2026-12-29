@@ -291,7 +291,15 @@ fn PivotSpot.renew(spot: PivotSpot, mut x: office_files.Xml, book: sheet_model.W
         let old = PivotName.parse(x.all_text(id))
         let (sheet, name) = (book.sheets[spot.sheet].name.clone(), book.sheets[spot.sheet].pivots[spot.at].name.clone())
         if old.sheet != sheet || old.name != name {
-            x.set_text(id, "${old.book}$sheet!$name")
+            let quoted = sheet_formulas.quote_sheet(sheet)
+            let prefix = if quoted.starts_with("'") {
+                "'${old.book}${quoted[1..quoted.len()]}"
+            } else if old.book.len() >= 2 && old.book.starts_with("[") && old.book.ends_with("]") && sheet_formulas.quote_sheet("${old.book[1..old.book.len() - 1]}").starts_with("'") {
+                "'${old.book}$quoted'"
+            } else {
+                "${old.book}$quoted"
+            }
+            x.set_text(id, "$prefix!$name")
             is_changed = true
         }
     }

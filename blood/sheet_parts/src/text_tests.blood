@@ -229,7 +229,15 @@ test "one row with endless text does not make an endless text" {
     book.sheets.push(sheet)
     let text = workbook_text(book)
     assert text.len() < 9 << 20 && text.ends_with("because it is too long.\n")
-    assert !grid(book, book.sheets[0], sheet_model.Area.whole_sheet(), .Values, 1 << 40).complete
+    let big = grid(book, book.sheets[0], sheet_model.Area.whole_sheet(), .Values, 1 << 40)
+    assert !big.complete && big.shown.is_none()
+}
+
+test "grid returns no shown area when stopped before any data row" {
+    let book = data_book()
+    let area = sheet_model.Area.parse("B3:D5") ?? sheet_model.Area {}
+    let cut = grid(book, book.sheets[0], area, .Values, 1)
+    assert !cut.complete && cut.shown.is_none()
 }
 
 test "finds what cells show in any case" {

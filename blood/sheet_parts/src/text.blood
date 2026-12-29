@@ -133,7 +133,7 @@ pub fn grid(book: sheet_model.Workbook, sheet: sheet_model.Sheet, area: sheet_mo
     let formats = sheet_model.FormatCache.new()
     let line = ""
     let shown = ""
-    let last = used.top
+    let last: Option<u32> = .None
     for place in sheet.rows.range(used.top, used.bottom) {
         line.clear()
         std.text.push_u64(mut line, place.number.to_u64() + 1)
@@ -151,11 +151,15 @@ pub fn grid(book: sheet_model.Workbook, sheet: sheet_model.Sheet, area: sheet_mo
         }
         if is_empty { continue }
         if out.len() + line.len() > max_bytes && place.number > used.top || line.len() > MAX_TEXT_BYTES {
-            return Grid { text: out, shown: .Some(sheet_model.Area.new(used.top, used.left, last, used.right)), complete: false }
+            let shown_area: Option<sheet_model.Area> = match last {
+                .Some(bottom) => .Some(sheet_model.Area.new(used.top, used.left, bottom, used.right))
+                .None => .None
+            }
+            return Grid { text: out, shown: shown_area, complete: false }
         }
         out.push(line)
         out.push("\n")
-        last = place.number
+        last = .Some(place.number)
     }
     Grid { text: out, shown: .Some(used), complete: true }
 }

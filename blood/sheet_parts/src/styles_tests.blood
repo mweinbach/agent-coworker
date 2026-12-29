@@ -164,3 +164,13 @@ test "theme colors" {
     let all = x.all(root, "b")
     assert p.color(x, all[0]).is_none() && p.color(x, all[1]).is_none() && p.color(x, all[2]).is_some()
 }
+
+test "pattern fills keep a single foreground or background color" {
+    let p = Palette.new(new_theme())
+    let fg_only = sheet_xml("<a><pattFill><fgClr><srgbClr val=\"FF0000\"/></fgClr></pattFill></a>")?
+    let bg_only = sheet_xml("<a><pattFill><bgClr><srgbClr val=\"0000FF\"/></bgClr></pattFill></a>")?
+    let empty = sheet_xml("<a><pattFill/></a>")?
+    assert p.fill_color(fg_only, fg_only.root()) == .Some(drawing.Color.rgb(255, 128, 128))
+    assert p.fill_color(bg_only, bg_only.root()) == .Some(drawing.Color.rgb(0, 0, 128))
+    assert p.fill_color(empty, empty.root()) == .None
+}

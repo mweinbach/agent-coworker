@@ -249,3 +249,19 @@ test "rows near the end of the sheet stay when others are removed and added abov
     s.insert_rows(1, 1)?
     assert s.to_text()? == sheet_with("<row r=\"3\"><c r=\"A3\"><v>1</v></c></row>")
 }
+
+test "deleting columns past the end of the sheet does nothing" {
+    let s = SheetText.from_text(PLAIN_SHEET.clone())?
+    s.delete_cols(std.u32.MAX - 2, 10)?
+    assert s.to_text()? == PLAIN_SHEET
+}
+
+test "taking a bad text block apart keeps its text" {
+    let s = SheetText.from_text(sheet_with("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>"))?
+    let bad = "<row><c/></row>"
+    s.blocks[0].held = .Text(bad.clone())
+    s.plain_bytes = bad.len()
+    assert (try { s.take_apart(0)? }).is_err()
+    assert s.blocks[0].held is .Text(_)
+    assert s.plain_bytes == bad.len()
+}

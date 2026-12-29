@@ -120,3 +120,25 @@ test "a save that is stopped changes nothing" {
         assert part_of(text_parts(f.save_together(office_files.Progress.new())?)?, "xl/sharedStrings.xml").contains("new")
     }
 }
+
+test "a failed finish_packing clears partial packed_strings" {
+    let w = office_files.ArchiveWriter.new()
+    let links = BOOK_LINKS.replace("</Relationships>", "<Relationship Id=\"rId2\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>")
+    w.add("xl/workbook.xml", std.bytes.of_str(BOOK), true)
+    w.add("xl/_rels/workbook.xml.rels", std.bytes.of_str(links), true)
+    w.add("xl/sharedStrings.xml", std.bytes.of_str("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"1\" uniqueCount=\"1\"><si><t>existing</t></si></sst>"), true)
+    w.add("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><dimension ref=\"A1\"/><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row></sheetData></worksheet>"), true)
+    let f = open_file(w.finish([])?)?
+    let progress = office_files.Progress.new()
+    let _ = f.read(progress)?
+    let _ = f.open_text(0)?
+    f.texts[0].set_cell(0, 1, number_cell("2")?)?
+    let _ = f.add_string("added")?
+    let saving = f.start_save(progress)?
+    let made = [f.try_job(saving, job, progress) for job in saving.jobs]
+    saving.sheets[0].head = "<worksheet><dimension ref=broken>"
+    assert (try { f.finish_save(saving, move made)? }).is_err()
+    assert f.packed_strings.is_none()
+    let strings = part_of(text_parts(f.save()?)?, "xl/sharedStrings.xml")
+    assert strings.contains("existing") && strings.contains("added")
+}

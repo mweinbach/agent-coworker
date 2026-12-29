@@ -108,9 +108,12 @@ pub fn SheetText.insert_cols(mut s: SheetText, at: u32, count: u32) fails { Erro
 
 /// Takes columns out, and moves the ones right of them to the left. Formulas and areas are not changed.
 pub fn SheetText.delete_cols(mut s: SheetText, at: u32, count: u32) fails { Error } {
+    s.must_be_loaded()?
+    if count == 0 || at >= sheet_model.MAX_COLS { return }
     let by = std.num.min(count, sheet_model.MAX_COLS)
+    let end = std.num.min(at.to_u64() + by.to_u64(), sheet_model.MAX_COLS.to_u64()).to_u32()
     s.each_row_apart() { mut parts =>
-        let (from, to) = (parts.place(at), parts.place(at + by))
+        let (from, to) = (parts.place(at), parts.place(end))
         if from < parts.cells.len() {
             let cells: Vec<CellPlace> = Vec.with_capacity(parts.cells.len())
             for i in 0..parts.cells.len() {

@@ -28,6 +28,7 @@ priv layer Conversation(log: std.sync.Mutex<Timeline>): tool_core.Host needs { t
         if key == "cancel" { return .Err("cancelled") }
         .Ok(loose.object([("answers", loose.object([("colour",loose.text("blue"))]))]))
     }
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() { log.with { mut t => t.stopped += 1 } }
     fn emit(kind: str, data: std.json.Value) { log.with { mut t => t.log.push((kind.clone(), data.clone())) } }
     ..

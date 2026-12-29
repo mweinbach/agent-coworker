@@ -254,3 +254,56 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         assert reserve(h,p)?.replay
     }
 }
+
+test "a program keeps the chat's conversation after a failure, with another model and other settings" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-agent-goes-on")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // It answers with the session it goes on with. The second turn fails because the provider is busy.
+        let script = r#"
+resume=new
+while [ $# -gt 0 ]; do case $1 in --resume) resume=$2 ;; esac; shift; done
+IFS= read -r initial || exit 7
+IFS= read -r question || exit 8
+printf '%s\n' '{"type":"assistant","session_id":"s-1","message":{"id":"m1","content":[{"type":"text","text":"on '$resume'"}]}}'
+# A new session gets the earlier messages too, so the last one comes first.
+case $question in
+  *Again*) ;;
+  *refused*) printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"api_error_status":400,"session_id":"s-1","result":"Bad request"}'; exit ;;
+  *busy*) printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"api_error_status":529,"session_id":"s-1","result":"Overloaded"}'; exit ;;
+esac
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"s-1","result":"","usage":{"input_tokens":3,"output_tokens":2}}'
+"#
+        let launch = providers.ClaudeCode { command: "/bin/sh", args: ["-c", script, "sh"], env: std.sys.EnvMap.empty(), cwd: tmp.path(), home: tmp.path(), version: "1" }
+        let h = Home {
+            cwd: tmp.path(), root: tmp.path(), provider: .ClaudeSdk, model: "claude-sonnet-4-6",
+            profile: .Some(Profile { enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(launch) } }),
+        }
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let p = runtime_input(h)?
+        p.tools = .Some(.Nothing)
+        let turns: [(str,str); 5] = [("Hi","on new"),("busy",""),("More","on s-1"),("refused",""),("Again","on new")]
+        for i in 0..turns.len {
+            let (said,answer) = turns[i]
+            p.input = .Text(said.clone())
+            p.client_message_id = .Some("m-$i")
+            if i == 2 {
+                let model = protocol.SessionModelSetParams { thread_id: p.thread_id.clone(), provider: .None, model: "claude-opus-4-8" }
+                let _ = route(h,.SessionModelSet(model))?
+                let config: Map<str,std.json.Value> = Map.new()
+                config.insert("providerOptions",std.json.Value.parse(r#"{"claude-sdk":{"effort":"high"}}"#)?)
+                let _ = route(h,.SessionConfigSet(protocol.SessionConfigSetParams { thread_id: p.thread_id.clone(), config }))?
+            }
+            let job = reserve(h,p)?
+            let (completion,_) = fixture_step(h,job,[],server)
+            let .Ok(done) = completion else { assert false; return }
+            assert done.result.text == answer && done.result.success == (answer != "")
+            save(h,job,done.result)?
+        }
+        let rows = [std.json.Value.parse(l)? for l in std.sys.Fs.read_text(request_log_path(h))?.lines()]
+        assert [loose.string_at(r,"conversation") ?? "" for r in rows] == ["new","continued","new"]
+        assert loose.string_at(rows[1],"model") == .Some("claude-opus-4-8") && loose.member(rows[1],"cached") == .Some(std.json.Value.from_u64(0))
+    }
+}

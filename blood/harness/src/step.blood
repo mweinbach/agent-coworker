@@ -142,6 +142,8 @@ struct RunPlan {
     prices: inference.Prices,
     setup: tools.Setup,
     prompt: str,
+    /// Goes to the model with the user's message.
+    note: str,
     policy: inference.RequestPolicy,
 }
 
@@ -160,7 +162,7 @@ priv fn RunPlan.of(home: Home, j: Job, control: ToolAccess, auth: Access) -> Run
         max_attempts: if auth.url.is_some() || is_program(id) { 1 } else { 3 },
         step_timeout_ms: if is_program(id) { .None } else { .Some(300_000) },
     }
-    RunPlan { specs, catalog, prices: inference.Prices.load(std.sys.EnvMap.empty()), setup, prompt, policy }
+    RunPlan { specs, catalog, prices: inference.Prices.load(std.sys.EnvMap.empty()), setup, prompt, note: control.note.clone(), policy }
 }
 
 pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion needs { Runtime, Delivery, HostCosts, SteeringInput } fails { protocol.Fault } {
@@ -197,6 +199,17 @@ pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion ne
 priv struct Ledger {
     costs: inference.CostTracker,
     host: f64 = 0.0,
+    /// How many requests to a model this turn has made.
+    requests: u64 = 0,
+}
+
+/// Writes down what the requests of a step used. `went_on` is whether there was a conversation before it.
+priv fn Ledger.log(mut book: Ledger, home: Home, j: Job, plan: RunPlan, requests: Vec<protocol.TurnUsage>, went_on: bool, is_whole_turn: bool = false) needs { std.sys.Clock, std.sys.Fs } {
+    let at = plan.setup.endpoint
+    log_requests(home,LoggedStep {
+        chat: j.record.session_id.clone(), turn: j.id.clone(), provider: at.provider, model: at.model.clone(), before: book.requests, went_on, is_whole_turn,
+    },requests)
+    book.requests += requests.len()
 }
 
 priv fn Ledger.accept(
@@ -242,6 +255,7 @@ priv fn converse(
     let replay = prepare_history(j,j.user,ctx)?
     let prior = replay.prior
     let messages = move replay.messages
+    if plan.note != "" { messages[messages.len()-1].content.push(.Text { text: plan.note.clone() }) }
     let prompt = plan.prompt.clone()
     if !replay.memory.is_empty() {
         prompt.push("\n\n")
@@ -273,6 +287,8 @@ priv fn converse(
     let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
     defer drop_heard(move heard)
     let stop: Option<Stop> = .None
+    // With what a program can go on if this turn doesn't end well. It still knows all that it did.
+    let left: Option<inference.Continuation> = .None
     let media = input_caps(home,d)
     let full = Stop { message: "This turn is too long to continue. Send another message to go on." }
     for round in 1..(rounds+1) {
@@ -305,9 +321,17 @@ priv fn converse(
             state.continuation = .None
             continue
         }
-        if answer is .Err(e) { stop = .Some(Stop.of_call(e,spec,at.model)); break }
+        if answer is .Err(e) {
+            if heard.with_mutex({ mut h => std.mem.replace(mut h.left,.None) }) is .Some(rest) {
+                stats.log(home,j,plan,rest.requests,rest.went_on)
+                if tool_core.Host.cancelled() || goes_on_after(e) { left = rest.continuation.clone() }
+            }
+            stop = .Some(Stop.of_call(e,spec,at.model))
+            break
+        }
         let .Ok(step) = answer else { break }
         stats.accept(j,plan,step,sink)
+        stats.log(home,j,plan,if step.requests.is_empty() { [step.usage.clone()] } else { step.requests.clone() },step.went_on ?? (prior > 0),is_program(at.provider) && step.requests.is_empty())
         sink.with_mutex { mut state =>
             let events = state.project.end_step()
             state.emit(events)
@@ -373,6 +397,7 @@ priv fn converse(
                 }
                 let generated: Option<inference.Message> = if summary is .Ok(s) {
                     stats.accept(j,plan,s,sink)
+                    stats.log(home,j,plan,[s.usage.clone()],true)
                     .Some(s.message.clone())
                 } else { .None }
                 if compact.collect(through,generated) { state.continuation = .None }
@@ -387,7 +412,8 @@ priv fn converse(
     }
     let fresh = [messages[i].clone() for i in prior..messages.len()]
     let memory_cursor: Option<u64> = .None
-    if compact.active() || !success { state.continuation = .None }
+    if !success { state.continuation = left }
+    if compact.active() { state.continuation = .None }
     // Advanced memory asks a model once the turn is saved, see [[learn]].
     if success && !tool_core.Host.cancelled() && ctx.enable_memory && !ctx.advanced_memory {
         let candidate = d.clone()

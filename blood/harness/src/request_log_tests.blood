@@ -1,0 +1,37 @@
+namespace harness
+
+priv fn used(input: u64, cached: Option<u64>) -> protocol.TurnUsage {
+    protocol.TurnUsage { prompt_tokens: input, completion_tokens: 5, total_tokens: input+5, cached_prompt_tokens: cached }
+}
+
+test "each request has a line with its share from the cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("request-log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "m" }
+        let step = LoggedStep { chat: "c", turn: "t", provider: .CodexCli, model: "m", before: 0, went_on: false }
+        log_requests(home,step,[used(1000,.None),used(1200,.Some(1000))])
+        step.provider = .Lmstudio
+        step.before = 2
+        log_requests(home,step,[used(50,.None)])
+        let rows = [std.json.Value.parse(l)? for l in std.sys.Fs.read_text(request_log_path(home))?.lines()]
+        assert rows.len() == 3
+        let short = [loose.list([loose.member(r,k) ?? .Null for k in ["request","conversation","cached","hitPercent"]]).encode() for r in rows]
+        assert short == ["[1,\"new\",0,0]","[2,\"continued\",1000,83]","[3,\"continued\",null,null]"]
+        // A provider that doesn't say so isn't one without a cache.
+        assert loose.member(rows[2],"input") == .Some(std.json.Value.from_u64(50))
+    }
+}
+
+test "a full log makes room" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("request-log-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "m" }
+        std.sys.Fs.make_dir_all("${home.root}/logs")?
+        std.sys.Fs.write(request_log_path(home),Vec.filled<u8>(8_388_609,10))?
+        log_requests(home,LoggedStep { chat: "c", turn: "t", provider: .Openai, model: "m", before: 0, went_on: false },[used(1,.None)])
+        assert std.sys.Fs.read_text(request_log_path(home))?.lines().len() == 1
+        assert std.sys.Fs.exists("${request_log_path(home)}.old")?
+    }
+}

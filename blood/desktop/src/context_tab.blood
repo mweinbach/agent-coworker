@@ -206,10 +206,10 @@ priv fn context_usage(s: State, c: UsageCount, mut v: ui.View<Msg>, p: Paint) {
     pair(mut v,p,"cost","Estimated cost",if stop is .Some(cap) { "$cost / ${money(.Some(cap))} cap" } else { cost },if over { p.danger } else { p.text })
     if stop is .Some(cap) && cap > 0.0 { spent_bar(mut v,p,std.num.max(OVERLAY_RAIL,s.frame(v.vp().w).rail)-32.0,std.num.clamp((c.cost ?? 0.0)/cap,0.0,1.0).to_f32(),over) }
     v.row("counts",ui.Box { gap: 12.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
-        for (name,n) in [("Input",c.input),("Cached",c.cache),("Output",c.output)] {
+        for (name,n) in [("Input",usage_tokens(c.input)),("Cached",cached_tokens(c)),("Output",usage_tokens(c.output))] {
             v.col("count-$name",ui.Box { gap: 2.0 }) { mut v =>
                 caption(mut v,"name",name,p.dim,13.0,0,true)
-                caption(mut v,"value",usage_tokens(n),p.text,14.0,1,true)
+                caption(mut v,"value",n,p.text,14.0,1,true)
             }
         }
     }

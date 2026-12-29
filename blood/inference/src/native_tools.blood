@@ -82,7 +82,7 @@ pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> Ste
 pub const CORE_TOOLS: [str; 7] = ["bash", "read", "write", "edit", "glob", "grep", "skill"]
 
 /// Other tools that the model never has to look for.
-priv const ALWAYS_THERE: [str; 7] = ["askuserquestion", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall"]
+priv const ALWAYS_THERE: [str; 8] = ["askuserquestion", "showfile", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall"]
 
 /// Whether the request always has all of `t`, even if the model looks for the other tools.
 pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool {

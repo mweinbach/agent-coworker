@@ -1,4 +1,9 @@
-/// Going on with a thread that Codex kept, so that only what is new has to be sent.
+/// Going on with a thread that Codex kept, so that it still knows everything it has read.
+///
+/// Only the messages have to be the same. Codex takes another model, effort, sandbox and settings when a thread goes
+/// on. It keeps the thread's first instructions, so what has changed in them goes to the thread as a message. It also
+/// keeps the first tools of ours. [[Plan.ask]] refuses those that a turn may not use, but if there are others, only a
+/// new thread can have them.
 namespace codex_app_server
 
 /// What Codex has of a conversation.
@@ -7,33 +12,67 @@ pub struct Kept {
     pub thread_id: str,
     /// How many of the request's messages that is.
     pub messages: u64,
+    /// What has changed in the instructions since then.
+    pub news: Option<str> = .None,
+    /// The tools that the thread began with.
+    priv tools: Map<str, str> = Map.new(),
 }
+
+/// A thread that has just begun with the plan.
+pub fn Plan.begun(p: Plan, thread_id: str) -> Kept { Kept { thread_id: thread_id.clone(), messages: 0, tools: p.tool_digests() } }
 
 /// What Codex has of the request, if its continuation can be used.
 pub fn Plan.kept(p: Plan) -> Option<Kept> {
     let r = p.request
     let .Some(stored) = r.continuation else { return .None }
-    let .CodexCli { thread_id, .. } = stored else { return .None }
-    for from in inference.unknown_from(r.messages) {
+    let .CodexCli { thread_id, told, .. } = stored else { return .None }
+    if told is .Some(t) { if !t.has_tools(p.tool_digests()) { return .None } }
+    let broke_off = told is .Some(t) && t.broke_off
+    for from in if broke_off { inference.after_what_user_said(r.messages) } else { inference.unknown_from(r.messages) } {
         // Codex only begins a turn when the user says something.
         if new_input(r.messages.view_of()[from..]).is_empty() { continue }
         let known = [plain(r.messages[i]) for i in 0..from]
-        if stored.usable(.CodexCli, r.model, p.fingerprint(known)) { return .Some(Kept { thread_id: thread_id.clone(), messages: from }) }
+        if told is .Some(t) {
+            if stored.fingerprint() != .Some(p.fingerprint(known)) { continue }
+            return .Some(Kept { thread_id: thread_id.clone(), messages: from, news: t.news(p.instructions), tools: t.tools.clone() ?? Map.new() })
+        }
+        if stored.usable(.CodexCli, r.model, p.old_fingerprint(known)) { return .Some(Kept { thread_id: thread_id.clone(), messages: from, tools: p.tool_digests() }) }
     }
     .None
 }
 
-/// What to store with Cowork's thread after `answer`. `steers` is what the user said during the turn. The
-/// harness puts that before the answer.
-pub fn Plan.continuation(p: Plan, thread_id: str, steers: Vec<Vec<std.json.Value>>, answer: inference.Message, now: str) -> inference.Continuation {
-    let known = [plain(m) for m in p.request.messages]
-    for input in steers { known.push(user_message(input)) }
-    known.push(plain(answer.for_replay() ?? answer.clone()))
-    .CodexCli { model: p.request.model.clone(), thread_id: thread_id.clone(), updated_at: now.clone(), request_fingerprint: .Some(p.fingerprint(known)) }
+/// `thread/inject_items` with [[Kept.news]].
+pub fn tell(thread_id: str, news: str) -> std.json.Value {
+    let text = loose.object([("type", loose.text("input_text")), ("text", loose.text(news))])
+    let message = loose.object([("type", loose.text("message")), ("role", loose.text("developer")), ("content", loose.list([text]))])
+    loose.object([("threadId", loose.text(thread_id)), ("items", loose.list([message]))])
 }
 
-/// The rights are in it too, so that a thread that began with more of them doesn't go on.
-priv fn Plan.fingerprint(p: Plan, known: Vec<inference.Message>) -> str {
+/// What to store with Cowork's thread after the turn, which ran in `thread`. `steers` is what the user said during the
+/// turn. The harness puts that before the answer. Without an answer the turn broke off.
+pub fn Plan.continuation(p: Plan, thread: Kept, steers: Vec<Vec<std.json.Value>>, answer: Option<inference.Message>, now: str) -> inference.Continuation {
+    let known = [plain(m) for m in p.request.messages]
+    for input in steers { known.push(user_message(input)) }
+    if answer is .Some(m) { known.push(plain(m.for_replay() ?? m.clone())) }
+    let told = inference.Told.of(p.instructions)
+    told.tools = .Some(thread.tools.clone())
+    told.broke_off = answer.is_none()
+    .CodexCli {
+        model: p.request.model.clone(), thread_id: thread.thread_id.clone(), updated_at: now.clone(), request_fingerprint: .Some(p.fingerprint(known)), told: .Some(told),
+    }
+}
+
+/// Codex checks the arguments of each of our tools itself.
+priv fn Plan.tool_digests(p: Plan) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for t in p.request.tools { if p.names.contains(t.name) { out.insert(t.name.clone(), inference.digest(t.parameters)) } }
+    out
+}
+
+priv fn Plan.fingerprint(p: Plan, known: Vec<inference.Message>) -> str { inference.messages_fingerprint(ID, known, has_no_tools(p.request)) }
+
+/// Rust's fingerprint, which older versions of the app stored too. It has everything in it, even the rights.
+fn Plan.old_fingerprint(p: Plan, known: Vec<inference.Message>) -> str {
     let r = p.request
     let options = r.options.clone()
     if p.setup.rights is .Some(rights) {
@@ -53,7 +92,7 @@ priv fn Plan.fingerprint(p: Plan, known: Vec<inference.Message>) -> str {
 
 /// A message without what the harness gave it. The user's is what Codex got, because what they say during a turn
 /// is stored later, with an id and a time that we don't know.
-priv fn plain(m: inference.Message) -> inference.Message {
+fn plain(m: inference.Message) -> inference.Message {
     if m.role is .User { return user_message(input_of(m, false)) }
     let out = m.clone()
     out.id = ""

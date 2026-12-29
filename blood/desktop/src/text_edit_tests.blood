@@ -1,7 +1,7 @@
 /// The text editor as a user meets it: typing, undo, finding, saving, and files that change outside.
 namespace desktop
 
-priv fn written(path: str, body: str) -> State {
+fn written(path: str, body: str) -> State {
     let s = fixture("scene")
     s.link = .Open
     s.reconnect = false

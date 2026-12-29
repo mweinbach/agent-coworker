@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.53`
+- Current protocol version: `7.54`
 - WebSocket protocol mode: `jsonrpc`
 
 Every client sends the access token of the server on `/ws`, `/rpc`, and `/cowork/*`, also on loopback
@@ -709,6 +709,23 @@ reusing the request ID with a different response returns `-32602` with
 terminal `turn/completed` notification expires any requests that remain outstanding for that turn,
 including requests ended by cancellation or the server-side prompt timeout.
 
+`cowork/view/show` is no question to the user: the assistant calls it through its `showFile` tool to
+open a file beside the chat and select a place in it. The server sends it only to a client that names
+itself `cowork-desktop` in `initialize` and that follows the thread, and it never replays it. `path`
+is absolute and inside the project. One kind of place can come with it: `page`, `slide`, `range`
+(`Q3!B2:C9`, a sheet, or a name of the workbook), or `line` with an optional `lastLine`. All numbers
+count from 1. `text` is a passage to find and select, alone or on that page or slide. The client
+answers with a `status` and an optional `detail` for the assistant:
+
+- `shown`: the user sees the place. `detail` says what is selected.
+- `opened`: the file is open, but not at the place. `detail` says why.
+- `offered`: the user is busy, so the client left the screen alone and offered a button.
+- `later`: the thread is not on the screen, and the file opens when the user comes back to it.
+- `failed`: nothing opened. `detail` says why.
+
+The client leaves the keyboard focus where it is, and keeps unsaved changes. If no client takes the
+request within 1.5 seconds, the tool tells the assistant that no window has the chat open.
+
 `cowork/plugins/read`, `cowork/plugins/enable`, `cowork/plugins/disable`, `cowork/plugins/delete`, `cowork/plugins/checkUpdate`, and `cowork/plugins/update` accept an optional `scope` field (`workspace` or `user`) so callers can address a specific installed copy when the same plugin id exists in both scopes. Plugin catalog snapshots keep installed plugins in `plugins`; built-in remote marketplace offers live in `availablePlugins`, use `installed: false`, include `installSource`, and do not expose local paths until installed.
 
 A marketplace `marketplace.json` may include `sourceHash: "sha256:<64 hex chars>"` on plugin and standalone skill entries. Installed marketplace copies report `installedSourceHash`, `latestSourceHash`, and `updateAvailable` when Cowork can compare the stored install hash with the latest marketplace hash. Updates stay opt-in: clients should offer `cowork/plugins/update` or `cowork/skills/installation/update` only when the catalog or explicit check says an update is available.
@@ -1036,6 +1053,7 @@ present pending checks as progress rather than as a failure, and re-poll until t
 
 - `item/tool/requestUserInput`
 - `item/commandExecution/requestApproval`
+- `cowork/view/show`
 
 ### JSON-RPC replay and read model
 
@@ -1158,6 +1176,10 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.54`:
+
+- The Blood server asks a desktop client with `cowork/view/show` to open a file beside the chat, at a page, cells, a slide, lines, or a passage. The Rust server does not send it.
 
 Changes in `7.53`:
 

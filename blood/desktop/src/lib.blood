@@ -362,9 +362,11 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_choice(mut slot.session.scene) { dirty = true }
         if s.tend_rename(mut slot.session.scene) { dirty = true }
         s.beam(slot.session.scene,mut slot.sh)
+        s.show.wide = slot.session.scene.slab.v.vp().w
         r.restore_slot(i,move slot)
     }
     if s.pace(std.sys.Clock.now()/1_000_000) { dirty = true }
+    if s.show_turn_of_view(std.sys.Clock.now()/1_000_000) { dirty = true }
     let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.is_still() || s.chrome.themed != .Some(s.dark) || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }

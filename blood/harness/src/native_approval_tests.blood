@@ -15,6 +15,7 @@ priv layer Asked(yes: bool, move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>
         if yes { .Ok(std.json.Value.parse(r#"{"answers":{"q1":"Blue","colour":"Blue"},"skipped":false}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) } else { .Err("Nobody is here.") }
     }
     fn emit(_kind: str, _data: std.json.Value) {}
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

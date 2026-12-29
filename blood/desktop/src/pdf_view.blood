@@ -120,6 +120,8 @@ struct PdfFind {
     /// The page to go on with, or none when all are searched.
     next: Option<u64> = .None
     is_asked: bool = false
+    /// The assistant looks for a passage, so the bar for the search stays away.
+    is_quiet: bool = false
 }
 
 /// A chosen note or mark, with the text as it is being written.
@@ -1116,7 +1118,7 @@ priv fn PdfDoc.find_step(mut d: PdfDoc, step: PdfFindStep) {
     }
 }
 
-priv fn PdfDoc.search(mut d: PdfDoc, words: str) {
+fn PdfDoc.search(mut d: PdfDoc, words: str) {
     let run = if d.find is .Some(f) { f.run+1 } else { 1 }
     let is_blank = words.trim_view().is_empty()
     d.find = .Some(PdfFind { words: words.clone(), run, start: d.here, next: if is_blank { .None } else { .Some(d.here) } })

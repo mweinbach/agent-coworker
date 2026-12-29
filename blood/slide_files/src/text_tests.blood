@@ -44,6 +44,16 @@ test "the slide number shows where a field asks for it" {
     assert texts[0].starts_with("Page") && texts[0].ends_with("12") && texts[1].ends_with("‹#›")
 }
 
+test "the words of a shape are those of its text or of all its cells" {
+    let deck = deck_with(["<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Net </a:t></a:r><a:r><a:t>revenue</a:t></a:r></a:p></p:txBody></p:sp>",
+        "<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Q3</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>12</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"])?
+    for (part, kind, words) in [("ppt/slides/slide1.xml", "sp", "Net revenue"), ("ppt/slides/slide2.xml", "graphicFrame", "Q3\n12")] {
+        let chain = deck.chain(part)?
+        let .Some(shape) = chain.slide_root(deck).find(kind) else { assert false; return }
+        assert words_in(shape) == words
+    }
+}
+
 fn look_with(size: f64) -> Look { Look { size, bold: false, italic: false, underline: false, strike: false, color: drawing.BLACK, font: "Arial" } }
 
 test "the look of words is that of the first one, or of what is before the caret" {

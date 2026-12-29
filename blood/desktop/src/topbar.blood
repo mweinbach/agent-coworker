@@ -124,7 +124,7 @@ fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
         let known: Option<UsageCount> = if s.active == "" { .None } else { s.usage.current.clone() }
         let .Some(c) = known else { caption(mut v,"none","No token usage recorded yet.",p.dim,12.0,0,true); return }
         detail(mut v,p,"tokens","Session tokens","${usage_tokens(c.input)} in · ${usage_tokens(c.output)} out")
-        detail(mut v,p,"cached","Cached tokens",usage_tokens(c.cache))
+        detail(mut v,p,"cached","Cached tokens",cached_tokens(c))
         detail(mut v,p,"cost","Estimated cost",money(c.cost))
         if s.usage.last is .Some(t) {
             hairline(mut v,"above-last",p)

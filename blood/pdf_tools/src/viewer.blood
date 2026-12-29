@@ -309,10 +309,25 @@ fn Book.link_target(d: Book, id: u64) -> Option<LinkTarget> {
     .Some(.Page { page, top })
 }
 
+/// A pattern for words that may go over the end of a line, with any quotation marks and dashes.
+fn loose_pattern(words: str) -> str {
+    let out = ""
+    let is_gap = false
+    for c in words.trim_view().chars() {
+        if c is ' ' | '\n' | '\t' | '\r' | 0xa0 { is_gap = true; continue }
+        if is_gap { out.push("\\s+"); is_gap = false }
+        if c is '"' | 0x201c | 0x201d { out.push("[\"“”]") }
+        else if c is '\'' | 0x2018 | 0x2019 { out.push("['‘’]") }
+        else if c is '-' | 0x2010 | 0x2011 | 0x2013 | 0x2014 { out.push("[-‐‑–—]") }
+        else { out.push(escaped_query(std.text.from_scalar(c))) }
+    }
+    out
+}
+
 /// The places where a page has the words, in any case.
 pub fn Viewer.find(mut v: Viewer, index: u64, words: str) -> Vec<PageMatch> {
     let out: Vec<PageMatch> = []
-    let .Ok(q) = try query_of(loose.object([("query", jt(words))])) else { return out }
+    let .Ok(q) = try query_of(loose.object([("query", jt(loose_pattern(words))), ("regex", loose.flag(true))])) else { return out }
     let .Some(layer) = v.layer(index) else { return out }
     let at: u64 = 0
     while at < layer.text.len() && out.len() < MAX_HITS {

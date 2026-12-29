@@ -103,7 +103,7 @@ pub fn run_with_hosts(launched: harness.Home, j: harness.Job) -> harness.Complet
         provide {
             TurnSearch(grants.keys), TurnWorkflow(grants.workflow), OwnedMcp(grants.provider,grants.model), providers.ChatCodex(ctx.session_id,providers.CodexPool.era())
         } {
-            if !j.no_tools { access.prompt.push(session_prompt(ctx,j.record.data.todos.view_of())) }
+            if !j.no_tools { access.note = checklist_note(ctx,j.record.data.todos.view_of()) }
             with_host_runtime<Result<harness.Completion,protocol.Fault>>(base,ctx) { runtime =>
                 let active = access.clone()
                 active.runtime = runtime.clone()

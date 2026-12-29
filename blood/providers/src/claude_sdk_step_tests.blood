@@ -2,7 +2,7 @@
 namespace providers
 
 /// The user and Cowork's tools. `log` is the script's folder.
-priv layer ClaudeDesk(log: str): agent_program.HostTools needs { std.sys.Fs } {
+priv layer ClaudeDesk(log: str): agent_program.HostTools, agent_program.RunningTurn needs { std.sys.Fs } {
     fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
     /// Bash never, and `Read` only once the script has reported the change before it.
     fn approves(method: str, params: std.json.Value) -> bool {
@@ -15,6 +15,12 @@ priv layer ClaudeDesk(log: str): agent_program.HostTools needs { std.sys.Fs } {
     fn ask_user(_method: str, params: std.json.Value) -> std.json.Value {
         if !params.encode().contains("Which color?") { return loose.object([]) }
         loose.object([("answers", loose.object([("Which color?", loose.text("Blue"))]))])
+    }
+    fn next_message() -> Option<inference.Message> { .None }
+    fn took(_message_id: str, _is_taken: bool) {}
+    fn show_todos(_todos: Vec<protocol.Todo>) {}
+    fn broke_off(left: agent_program.Leftover) {
+        if left.continuation is .Some(c) { std.sys.write_text(config.join(log, "left"), wire.encode<inference.Continuation>(c)) ?? () }
     }
 }
 
@@ -88,7 +94,7 @@ priv fn claude_run(script: str, asked: inference.StepRequest, profile: Option<st
         let result = scope {
             let token = std.tasks.scope_token()
             let stopper = fork { cancel_once(stop, token, over) }
-            let result = provide { Kept(sent.share()), ClaudeDesk(log.path().clone()), agent_program.NoRunningTurn, NoCodexServers, model_http.SystemTls, model_http.KeptConnections } {
+            let result = provide { Kept(sent.share()), ClaudeDesk(log.path().clone()), NoCodexServers, model_http.SystemTls, model_http.KeptConnections } {
                 try step(specs.of(.ClaudeSdk), request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, Programs { claude: .Some(how) })
             }
             over.notify_all()
@@ -287,6 +293,40 @@ priv fn next_claude_request() -> inference.StepRequest needs { std.sys.Host, std
     request.messages.push(a_message(.User, .Text { text: "More" }))
     request.continuation = r.continuation.clone()
     request
+}
+
+test "a session goes on although everything around the messages has changed" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = next_claude_request()?
+        request.model = "claude-sonnet-5"
+        request.options.insert("reasoningEffort", loose.text("high"))
+        request.system_prompt = "Be brief.\n\n## Memory\nlikes tea"
+        request.tools = [inference.ToolDefinition { name: "todoWrite", description: "", parameters: loose.object([]) }]
+        let t = claude_run("say m2 $$resume; finish", request, .None, [])?
+        assert t.error() == "" && t.sent[0] == "text s-1"
+        let heard = t.file("heard0")
+        assert heard.contains("likes tea") && heard.contains("Cowork Harness MCP Tools") && !heard.contains("Be brief") && !heard.contains("Hello")
+        let .Ok(r) = t.result else { return }
+        assert r.went_on == .Some(true)
+        request.messages.append_cloned([r.message.clone(), a_message(.User, .Text { text: "Again" })])
+        request.continuation = r.continuation.clone()
+        assert !claude_run("say m3 $$resume; finish", request, .None, [])?.file("heard0").contains("likes tea")
+    }
+}
+
+test "after a turn that was stopped, the session goes on" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = claude_request()
+        let t = claude_run("say m1 Hm; sleep 0.2; touch \"$$log/stop\"; hear", request, .None, [])?
+        assert t.result is .Err(e) && e.kind is .Aborted
+        request.continuation = .Some(wire.decode<inference.Continuation>(std.json.Value.parse(t.file("left"))?)?)
+        request.messages.append_cloned([a_message(.Assistant, .Text { text: "Hm" }), a_message(.User, .Text { text: "More" })])
+        let next = claude_run("say m2 $$resume; finish", request, .None, [])?
+        assert next.error() == "" && next.sent[0] == "text s-1"
+        assert next.file("heard0").contains("More") && !next.file("heard0").contains("Hm") && !next.file("heard0").contains("Go")
+    }
 }
 
 test "a turn goes on with the last session" {

@@ -31,7 +31,7 @@ priv const ANTHROPIC_URL: str = "https://api.anthropic.com"
 
 fn claude_sdk_step(spec: config_core.ProviderSpec, how: ClaudeCode, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
     needs {
-        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
         std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     }
     fails { inference.CallError } {
@@ -49,19 +49,35 @@ fn claude_sdk_step(spec: config_core.ProviderSpec, how: ClaudeCode, request: inf
 /// Goes on with the last session. If Claude Code no longer has it, everything is sent to a new one.
 priv fn ClaudeTurn.attempt(t: ClaudeTurn, mut gate: inference.Gate) -> inference.StepResult
     needs {
-        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
         std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     }
     fails { inference.CallError } {
-    if claude_sdk.resume_from(t.request) is .Some(resume) {
-        let reader = claude_sdk.AnswerReader.new(t.request, .Some(resume.clone()))
+    let prompt = t.system_prompt() ?? ""
+    if claude_sdk.resume_from(t.request, prompt) is .Some(resume) {
+        let reader = claude_sdk.AnswerReader.new(t.request, prompt, .Some(resume.clone()))
         match (try t.run(.Some(resume), mut reader, mut gate)) {
             .Ok(result) => return result
-            .Err(e) => if gate.is_open() || e.kind is .Aborted || !reader.lost_session() { fail e }
+            .Err(e) => if gate.is_open() || e.kind is .Aborted || !reader.lost_session() {
+                tell_broken(reader, true)
+                fail e
+            }
         }
         gate.forget()
     }
-    t.run(.None, mut claude_sdk.AnswerReader.new(t.request, .None), mut gate)?
+    let reader = claude_sdk.AnswerReader.new(t.request, prompt, .None)
+    match (try t.run(.None, mut reader, mut gate)) {
+        .Ok(result) => result
+        .Err(e) => {
+            tell_broken(reader, false)
+            fail e
+        }
+    }
+}
+
+priv fn tell_broken(reader: claude_sdk.AnswerReader, went_on: bool) needs { agent_program.RunningTurn, std.sys.Clock } {
+    let now = config_core.iso_millis(std.sys.Clock.wall())
+    agent_program.RunningTurn.broke_off(agent_program.Leftover { continuation: reader.unfinished(now), requests: reader.requests(), went_on })
 }
 
 /// Starts the program for one turn, with what it needs around it. All of that is gone afterwards.

@@ -2,17 +2,17 @@
 namespace claude_sdk
 
 /// The names of the counts, in the order of [[counts_of]].
-priv const MAIN: [str; 4] = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+const MAIN: [str; 4] = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
 priv const BY_MODEL: [str; 4] = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"]
 
 priv const NONE: inference.ClaudeUsageTotals = inference.ClaudeUsageTotals { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
-priv fn counts_of(v: std.json.Value, names: [str; 4]) -> inference.ClaudeUsageTotals {
+fn counts_of(v: std.json.Value, names: [str; 4]) -> inference.ClaudeUsageTotals {
     let n = [loose.count_at(v, name) ?? 0 for name in names]
     inference.ClaudeUsageTotals { input_tokens: n[0], output_tokens: n[1], cache_read_input_tokens: n[2], cache_creation_input_tokens: n[3] }
 }
 
-priv fn merged(a: inference.ClaudeUsageTotals, b: inference.ClaudeUsageTotals, how: |u64, u64| -> u64) -> inference.ClaudeUsageTotals {
+fn merged(a: inference.ClaudeUsageTotals, b: inference.ClaudeUsageTotals, how: |u64, u64| -> u64) -> inference.ClaudeUsageTotals {
     inference.ClaudeUsageTotals {
         input_tokens: how(a.input_tokens, b.input_tokens), output_tokens: how(a.output_tokens, b.output_tokens),
         cache_read_input_tokens: how(a.cache_read_input_tokens, b.cache_read_input_tokens),
@@ -27,6 +27,14 @@ priv fn turn_usage(t: inference.ClaudeUsageTotals) -> protocol.TurnUsage {
         prompt_tokens: prompt, completion_tokens: t.output_tokens, total_tokens: prompt.saturating_add(t.output_tokens),
         cached_prompt_tokens: if read > 0 { .Some(read) } else { .None }, cache_write_prompt_tokens: if wrote > 0 { .Some(wrote) } else { .None },
     }
+}
+
+/// For a request, Claude always says how much came from the cache, so 0 means that nothing did.
+fn request_usage(t: inference.ClaudeUsageTotals) -> protocol.TurnUsage {
+    let u = turn_usage(t)
+    u.cached_prompt_tokens = .Some(t.cache_read_input_tokens)
+    u.cache_write_prompt_tokens = .Some(t.cache_creation_input_tokens)
+    u
 }
 
 /// What a result says that the turn has used.

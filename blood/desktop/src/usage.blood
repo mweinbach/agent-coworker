@@ -73,6 +73,13 @@ fn usage_usd(v: std.json.Value, key: str) -> Option<f64> {
     if std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
 }
 
+/// How much of the input came from the provider's cache, such as `1.4K (53%)`.
+fn cached_tokens(c: UsageCount) -> str {
+    let words = usage_tokens(c.cache)
+    let (.Some(cached),.Some(input)) = (c.cache,c.input) else { return words }
+    if input == 0 { words } else { "$words (${std.num.min(cached.saturating_mul(100) / input,100)}%)" }
+}
+
 fn usage_numbers(v: std.json.Value, source: UsageSource) -> Option<UsageCount> {
     let session = source == .Session
     let turn = source == .Turn

@@ -1,0 +1,100 @@
+/// Going on with the conversation that a program keeps, although its instructions have changed.
+///
+/// Codex and Claude Code keep the first instructions of a conversation for good, and nothing can take them back. A new
+/// conversation would lose everything that the program has read. So the program hears what is new and goes on.
+namespace inference
+
+/// What the program knows besides the messages.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Told {
+    /// The digest of each section of its instructions, by heading.
+    pub sections: Map<str, str>,
+    /// The digest of each tool that the conversation began with, if the program can't get others later.
+    @wire.Json(optional) pub tools: Option<Map<str, str>> = .None,
+    /// The last turn broke off. The program has the user's message and what it did until then, but no answer.
+    @wire.Json(default_json: "false", skip_default) pub broke_off: bool = false,
+}
+
+pub fn Told.of(instructions: str) -> Told {
+    let known: Map<str, str> = Map.new()
+    for s in sections_in(instructions) { known.insert(s.name.clone(), sha256_hex(s.text)) }
+    Told { sections: known }
+}
+
+/// What to say about `instructions` to a program that knows `t`. None if nothing has changed.
+pub fn Told.news(t: Told, instructions: str) -> Option<str> {
+    let gone = t.sections.clone()
+    let changed: Vec<str> = []
+    for s in sections_in(instructions) {
+        if gone.remove(s.name) != .Some(sha256_hex(s.text)) { changed.push(s.text.clone()) }
+    }
+    if changed.is_empty() && gone.is_empty() { return .None }
+    let out: Vec<str> = ["<instructions_update>\nAn automatic note from the app, not written by the user. Your instructions have changed since you last read them. Don't mention this note. What it doesn't name still applies."]
+    if !changed.is_empty() { out.push("Each of these sections is new, or takes the place of the earlier one with its heading or tag:\n\n${std.text.join(changed, "\n\n")}") }
+    let names = [n.clone() for n in gone.keys_view() if n != ""]
+    if !names.is_empty() { out.push("These sections no longer apply:\n${std.text.join(names, "\n")}") }
+    out.push("</instructions_update>")
+    .Some(std.text.join(out, "\n\n"))
+}
+
+/// The digest of a tool's parameters. The order of their keys doesn't matter.
+pub fn digest(parameters: std.json.Value) -> str { sha256_hex(sorted(parameters).encode()) }
+
+/// Whether the conversation began with each of `tools`, given as names and digests.
+pub fn Told.has_tools(t: Told, tools: Map<str, str>) -> bool {
+    let .Some(known) = t.tools else { return true }
+    for name in tools.keys_view() { if known.lookup(name) != tools.lookup(name) { return false } }
+    true
+}
+
+priv struct Section { name: str, text: str }
+
+/// Our prompts have headings, or tags for the same. Small sections keep the news short, for example on a new day.
+priv fn is_heading(line: str) -> bool {
+    if line.starts_with("#") { return line.replace("#", "").starts_with(" ") }
+    line.starts_with("<") && !line.starts_with("</") && line.trim_end().ends_with(">")
+}
+
+/// The text before the first heading has no name. Of two sections with the same heading, the second has a number.
+priv fn sections_in(text: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let seen: Map<str, u64> = Map.new()
+    let (name, lines): (str, Vec<str>) = ("", [])
+    for line in text.split("\n") {
+        if is_heading(line) {
+            add_section(name, lines, mut out)
+            let heading = line.trim().clone()
+            let nth = (seen.lookup(heading) ?? 0) + 1
+            seen.insert(heading.clone(), nth)
+            name = if nth == 1 { heading } else { "$heading ($nth)" }
+            lines = []
+        }
+        lines.push(line.clone())
+    }
+    add_section(name, lines, mut out)
+    out
+}
+
+priv fn add_section(name: str, lines: Vec<str>, mut out: Vec<Section>) {
+    let text = std.text.join(lines, "\n").trim().clone()
+    if text != "" { out.push(Section { name: name.clone(), text }) }
+}
+
+/// Where a turn that broke off may end in `messages`, the likeliest place first: after something that the user said,
+/// with more from the user behind it.
+pub fn after_what_user_said(messages: [Message]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let has_more = false
+    let i = messages.len()
+    while i > 0 && out.len() < MOST_PLACES {
+        i -= 1
+        if !(messages[i].role is .User) { continue }
+        if has_more { out.push(i + 1) }
+        has_more = true
+    }
+    out
+}
+
+/// Every place costs a digest of the whole conversation.
+priv const MOST_PLACES: u64 = 8

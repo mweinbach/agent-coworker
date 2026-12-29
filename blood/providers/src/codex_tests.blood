@@ -98,7 +98,7 @@ priv fn next_after(first: inference.StepRequest, result: inference.StepResult, t
 }
 
 /// What Cowork was asked and told during a turn, and what the user says in it.
-priv struct Notes { said: Vec<str> = [], heard: Vec<str> = [] }
+priv struct Notes { said: Vec<str> = [], heard: Vec<str> = [], left: Option<agent_program.Leftover> = .None }
 
 priv layer Noted(move notes: std.sync.Shared<std.sync.Mutex<Notes>>): agent_program.HostTools, agent_program.RunningTurn needs { std.tasks.Tasks } {
     defer forget(move notes)
@@ -119,6 +119,9 @@ priv layer Noted(move notes: std.sync.Shared<std.sync.Mutex<Notes>>): agent_prog
     fn next_message() -> Option<inference.Message> { says(notes) }
     fn took(message_id: str, is_taken: bool) { hears(notes, "${message_id} ${if is_taken { "taken" } else { "waits" }}") }
     fn show_todos(todos: Vec<protocol.Todo>) { hears(notes, "todos ${std.text.join([t.content.clone() for t in todos], ",")}") }
+    fn broke_off(left: agent_program.Leftover) {
+        notes.with_mutex { mut n => n.left = .Some(left.clone()) }
+    }
 }
 
 priv fn forget(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
@@ -130,7 +133,7 @@ priv fn says(notes: std.sync.Shared<std.sync.Mutex<Notes>>) -> Option<inference.
     .Some(user(text))
 }
 
-struct Turn { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, heard: Vec<str> }
+struct Turn { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, heard: Vec<str>, left: Option<agent_program.Leftover> }
 
 fn Turn.error(t: Turn) -> str { if t.result is .Err(e) { e.message.clone() } else { "" } }
 
@@ -150,9 +153,9 @@ priv fn turn_with(codex: Codex, request: inference.StepRequest, said: Vec<str>, 
     }
     let all = sent.with_mutex { mut all => std.mem.take(mut all) }
     let_go(move sent)
-    let heard = notes.with_mutex { mut n => std.mem.take(mut n.heard) }
+    let (heard, left) = notes.with_mutex { mut n => (std.mem.take(mut n.heard), n.left.clone()) }
     forget(move notes)
-    Turn { result, sent: all, heard }
+    Turn { result, sent: all, heard, left }
 }
 
 /// One turn in a folder of its own, without an app server that is kept.
@@ -405,13 +408,87 @@ test "the next turn goes to the same app server" {
             let log = d.log()
             assert std.text.join(log.slice(8, log.len()), " ") == "end start initialize initialized thread/resume turn/start thread/backgroundTerminals/clean"
 
-            // With other rights the thread itself doesn't go on.
+            // Codex takes other rights when the thread goes on.
             louder.setup.rights = .None
             assert turn_with(louder, third, [], 0).error() == ""
-            assert d.asked("thread/start").len() == 2
+            assert d.asked("thread/start").len() == 1
+            assert loose.string_at(d.asked("thread/resume")[1], "sandbox") == .Some("read-only")
             CodexServers.end_idle()
             assert [line.clone() for line in d.log() if line == "end"].len() == 3
         } }
+    }
+}
+
+test "a thread goes on although everything around the messages has changed" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("turn() { answer yes; }")?
+        let first = asking([user("Hi")])
+        first.system_prompt = "## Tone\nBe kind.\n\n## Memory\nlikes tea"
+        let one = turn_with(codex, first, [], 0)
+        let .Ok(r1) = one.result else { assert one.error() == ""; return }
+        assert r1.went_on == .Some(false)
+
+        // Another model, effort and memory, and a tool less.
+        let second = next_after(first, r1, "More")
+        second.model = "gpt-5.5"
+        second.options.insert("reasoningEffort", loose.text("high"))
+        second.system_prompt = "## Tone\nBe kind.\n\n## Memory\nlikes coffee"
+        second.tools = []
+        let two = turn_with(codex, second, [], 0)
+        let .Ok(r2) = two.result else { assert two.error() == ""; return }
+        assert r2.went_on == .Some(true) && d.asked("thread/start").len() == 1
+        assert texts_in(d.asked("turn/start")[1]) == ["More"] && loose.string_at(d.asked("thread/resume")[0], "model") == .Some("gpt-5.5")
+        let told = d.asked("thread/inject_items")[0].encode()
+        assert told.contains("likes coffee") && !told.contains("Be kind") && told.contains("\"developer\"")
+
+        // It knows that now, and still has its first tool.
+        let third = next_after(second, r2, "Again")
+        third.tools = first.tools.clone()
+        let three = turn_with(codex, third, [], 0)
+        let .Ok(r3) = three.result else { assert three.error() == ""; return }
+        assert d.asked("thread/start").len() == 1 && d.asked("thread/inject_items").len() == 2
+        assert !d.asked("thread/inject_items")[1].encode().contains("likes coffee")
+
+        // Codex can't get a new tool later.
+        let fourth = next_after(third, r3, "New")
+        fourth.tools.push(inference.ToolDefinition { name: "sub", description: "Subtracts", parameters: loose.object([]) })
+        assert turn_with(codex, fourth, [], 0).error() == "" && d.asked("thread/start").len() == 2
+    }
+}
+
+test "after a turn that was stopped, the thread goes on" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("turn() { if [ \"$$starts\" = 1 ]; then begin; note item/completed ',\"item\":{\"type\":\"userMessage\",\"id\":\"u\"}'; text Hm; else answer yes; fi; }")?
+        let first = asking([user("Hi")])
+        let one = turn_with(codex, first, [], 1_000)
+        assert one.result is .Err(e) && e.kind is .Aborted
+        let .Some(left) = one.left else { assert false; return }
+        // The harness stores what there was of the answer, and maybe a message that never got to Codex.
+        let next = first.clone()
+        next.messages.append_cloned([inference.Message { id: "a", role: .Assistant, content: [.Text { text: "Hm" }], created_at: "" }, user("More")])
+        next.continuation = left.continuation
+        let two = turn_with(codex, next, [], 0)
+        assert two.error() == "" && d.asked("thread/start").len() == 1
+        assert texts_in(d.asked("turn/start")[1]) == ["More"]
+    }
+}
+
+test "a turn that was stopped before Codex had the message leaves nothing" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let t = one_turn(d, "turn() { begin; end failed '{\"message\":\"no\",\"codexErrorInfo\":\"badRequest\"}'; }", [])?
+        assert t.error() == "no" && t.left is .Some(left) && left.continuation.is_none()
     }
 }
 

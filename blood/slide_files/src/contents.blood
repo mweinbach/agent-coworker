@@ -166,6 +166,18 @@ fn collect_text(shapes: Element, skipped: [str], depth: u64, mut out: Vec<str>) 
     }
 }
 
+/// The text of one shape, or of all cells of a table.
+pub fn words_in(shape: Element) -> str {
+    if shape.child("txBody") is .Some(body) { return body_text(body) }
+    let out = ""
+    let .Some(table) = shape.path(["graphic", "graphicData", "tbl"]) else { return out }
+    for row in table.all("tr") { for cell in row.all("tc") {
+        if !out.is_empty() { out.push("\n") }
+        if cell.child("txBody") is .Some(body) { out.push(body_text(body)) }
+    } }
+    out
+}
+
 fn push_text(mut out: Vec<str>, move text: str) { if !is_blank(text) { out.push(text) } }
 
 fn row_text(row: Element) -> str {

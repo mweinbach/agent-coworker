@@ -15,7 +15,15 @@ pub enum Continuation {
         /// For models that take changes to the system prompt and tools in the middle of a conversation.
         @wire.Json(optional) system_input_state: Option<SystemInputState> = .None,
     },
-    CodexCli { model: str, thread_id: str, updated_at: str, @wire.Json(optional) request_fingerprint: Option<str> },
+    CodexCli {
+        model: str,
+        thread_id: str,
+        updated_at: str,
+        /// With `told`, it's only of the messages. Codex goes on whatever else has changed.
+        @wire.Json(optional) request_fingerprint: Option<str>,
+        /// None if an older version stored this, or Rust.
+        @wire.Json(optional) told: Option<Told> = .None,
+    },
     ClaudeSdk {
         model: str,
         session_id: str,
@@ -24,6 +32,8 @@ pub enum Continuation {
         /// What Claude Code had counted for each model after the last run. It counts whole sessions, so
         /// the next run costs what it adds to this.
         @wire.Json(optional) model_usage_totals: Option<Map<str, ClaudeUsageTotals>> = .None,
+        /// As in `CodexCli`.
+        @wire.Json(optional) told: Option<Told> = .None,
     },
     AntigravityAcp {
         model: str,
@@ -90,6 +100,22 @@ pub fn Continuation.fingerprint(c: Continuation) -> Option<str> {
         .Openai { request_fingerprint, .. } | .Google { request_fingerprint, .. } => .Some(request_fingerprint.clone())
         .CodexCli { request_fingerprint, .. } | .ClaudeSdk { request_fingerprint, .. } | .AntigravityAcp { request_fingerprint, .. } => request_fingerprint.clone()
     }
+}
+
+/// What a program knows besides the messages, if it can hear about changes.
+pub fn Continuation.told(c: Continuation) -> Option<Told> {
+    match c {
+        .CodexCli { told, .. } | .ClaudeSdk { told, .. } => told.clone()
+        _ => .None
+    }
+}
+
+/// The fingerprint of a conversation with a program that can hear about everything but the messages. `tools_off` is in
+/// it, because such a turn has other rules from the start.
+pub fn messages_fingerprint(provider: str, messages: Vec<Message>, tools_off: bool) -> str {
+    let options: Map<str, std.json.Value> = Map.new()
+    if tools_off { options.insert("toolsDisabled", std.json.Value.Bool { value: true }) }
+    RequestContext { provider: provider.clone(), model: "", system_prompt: "", tools: [], messages: messages.clone(), options }.fingerprint()
 }
 
 /// Whether the next request may build on it: same provider, same model, and nothing it was made from has

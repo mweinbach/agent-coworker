@@ -1,0 +1,88 @@
+/// Opens a file for the user in the desktop app, at the place that the assistant talks about.
+///
+/// Rust has no such tool. There the assistant can only name the file, and the user has to look for it.
+namespace interactive_tools
+
+/// The places that a call can name. A file has one kind of them, and `text` works in all.
+priv struct Spot { page: Option<u64> = .None, slide: Option<u64> = .None, range: str = "", text: str = "", line: Option<u64> = .None, last_line: Option<u64> = .None }
+
+priv fn count_of(args: std.json.Value, key: str) -> Option<u64> fails { tool_core.Error } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let n = loose.count_at(args,key) ?? 0
+    if n == 0 { fail tool_core.error("$key has to be a whole number from 1.") }
+    .Some(n)
+}
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "$n" } } }
+
+/// "14" and "14-20".
+priv fn lines_in(text: str) -> (u64,Option<u64>) fails { tool_core.Error } {
+    let parts = text.replace("–","-").split("-")
+    let numbers: Vec<u64> = []
+    for part in parts { numbers.push(std.num.parse_u64(part.trim()) ?? 0) }
+    if numbers.is_empty() || numbers.len() > 2 || numbers.contains(0) { fail tool_core.error("lines has to look like \"14\" or \"14-20\".") }
+    if numbers.len() == 1 { return (numbers[0],.None) }
+    (std.num.min(numbers[0],numbers[1]),.Some(std.num.max(numbers[0],numbers[1])))
+}
+
+priv fn spot_in(args: std.json.Value) -> Spot fails { tool_core.Error } {
+    let s = Spot { page: count_of(args,"page")?, slide: count_of(args,"slide")? }
+    s.range = (loose.string_at(args,"range") ?? "").trim()
+    if s.range.starts_with("=") { s.range = s.range[1..].trim() }
+    s.text = (loose.string_at(args,"text") ?? "").trim()
+    if s.range.len() > 1024 { fail tool_core.error("range is too long.") }
+    if s.text.len() > 4096 { fail tool_core.error("text is too long. The first sentence of the passage is enough.") }
+    let lines = (loose.string_at(args,"lines") ?? "").trim()
+    if lines != "" {
+        let (first,last) = lines_in(lines)?
+        s.line = .Some(first)
+        s.last_line = last
+    }
+    s
+}
+
+/// The file by the name that the app knows it by, which starts with the project folder as the app opened it.
+priv fn shown_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    if path.trim_view().is_empty() { fail tool_core.error("path is required") }
+    let found = tool_files.info(ctx,path)?
+    if found.kind != .File { fail tool_core.error("'$path' is a folder. showFile opens one file.") }
+    let real = tool_files.read_path(ctx,path)?
+    let root = config.canonicalize(ctx.cwd)
+    if !config.is_inside(root,real) { fail tool_core.error("The app only opens files of this project. '$path' is outside of it.") }
+    if root == ctx.cwd { return real }
+    host_path.join(ctx.cwd,host_path.relative(root,real))
+}
+
+fn show_file(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+    needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    if !ctx.is_root || !ctx.can_ask { fail tool_core.error("showFile only works in a chat with the user.") }
+    let given = loose.string_at(args,"path") ?? ""
+    let path = shown_path(ctx,given)?
+    let spot = spot_in(args)?
+    let view = std.json.object()
+    view.push("path",loose.text(path))
+    if spot.page is .Some(n) { view.push("page",number(n)) }
+    if spot.slide is .Some(n) { view.push("slide",number(n)) }
+    if spot.range != "" { view.push("range",loose.text(spot.range)) }
+    if spot.text != "" { view.push("text",loose.text(spot.text)) }
+    if spot.line is .Some(n) { view.push("line",number(n)) }
+    if spot.last_line is .Some(n) { view.push("lastLine",number(n)) }
+    let answer = tool_core.Host.show(view.finish())
+    tool_core.check_cancelled()?
+    let name = host_path.file_name(path) ?? path.clone()
+    match answer {
+        .Err(_) => .Text("Not shown: the user doesn't have this chat open in the desktop app now. Tell them the file's path and the place instead.")
+        .Ok(v) => {
+            let detail = loose.string_at(v,"detail") ?? ""
+            let at = if detail == "" { "." } else { ": $detail" }
+            match loose.string_at(v,"status") ?? "" {
+                "shown" => .Text("The user now sees $name beside the chat$at")
+                "opened" => .Text("$name is open beside the chat, but not at the place you asked for$at")
+                "offered" => .Text("The user is busy in the app, so nothing moved. They got a button that shows $name$at")
+                "later" => .Text("The user is in another chat. $name opens when they come back to this one$at")
+                _ => fail tool_core.error("$name could not be shown$at")
+            }
+        }
+    }
+}

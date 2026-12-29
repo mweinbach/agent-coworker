@@ -18,6 +18,10 @@ struct Peer {
     office: OfficeState = OfficeState {},
     agent_owner: str = "",
     http: bool = false,
+    /// It has a window that can show files.
+    shows: bool = false,
+    /// The ids of the [[Showing]] that it got.
+    showed: Vec<str> = [],
     /// Its notices wait in a [[MobileQueue]], which has room for a limited number.
     phone: bool = false,
     /// The last of [[Clients.posts]] from this HTTP client.
@@ -38,6 +42,7 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
     }
     peer.muted = skips
     peer.retry_lineage = caps.tool_retry_lineage == .Some(true)
+    peer.shows = !peer.http && hello.client_info.name == SHOWS_FILES
     peer.initialized = true
     protocol.answer(id, .Initialize(protocol.InitializeResult {
         protocol_version: protocol.JSONRPC_PROTOCOL_VERSION,
@@ -176,7 +181,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
         }
         .Answer { id, answer } => {
-            if id is .Text(key) && decide(mut clients,peer,key,answer) { return [] }
+            if id is .Text(key) && (decide(mut clients,peer,key,answer) || clients.shown(peer,key,answer)) { return [] }
             // An agent that answers the wrong question would otherwise wait forever. Over HTTP an answer gets no reply.
             if !peer.ready || peer.http || is_phone(peer.agent_owner) { return [] }
             [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"Nothing waits for this answer. Somebody answered it already, or its turn ended."))]
@@ -202,6 +207,8 @@ struct Clients {
     /// Skills that were used or should be improved, see [[skill_worker]].
     skills: Vec<SkillWork> = [],
     answers: Vec<LateAnswer> = [],
+    /// Files that agents want to show now.
+    shows: Vec<Showing> = [],
     said: Vec<Said> = [],
     said_last: u64 = 0,
     said_bytes: u64 = 0,

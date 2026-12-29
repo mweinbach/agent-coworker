@@ -1,0 +1,525 @@
+/// The assistant opens a file beside the chat and goes to a place in it: a page, cells, a slide, lines, or a passage.
+///
+/// The server asks with `cowork/view/show` and gets one answer, so the assistant knows what the user sees now. The keyboard
+/// always stays where it is. Someone who is busy keeps the screen as it is and gets a button instead, and a chat that isn't on the
+/// screen shows its file when the user comes back to it.
+namespace desktop
+
+const SHOW_VIEW: str = "cowork/view/show"
+
+/// How long the last key in a file counts as being at work there, in seconds.
+priv const AT_WORK: u64 = 5
+/// How long the button stays, in seconds.
+priv const OFFER_FOR: u64 = 60
+/// How long the assistant waits, and how long the app goes on after that, in thousandths of a second.
+priv const ANSWER_IN: u64 = 18_000
+priv const GIVE_UP_IN: u64 = 90_000
+/// A file that the assistant has just written can still be the old one here for a moment.
+priv const LOOK_AGAIN: u64 = 2_500
+priv const MOST_LATER: u64 = 32
+
+/// What to show. Numbers count from 1.
+struct ViewWish {
+    thread: str = "", path: str = "",
+    page: Option<u64> = .None, slide: Option<u64> = .None,
+    range: str = "", text: str = "",
+    line: Option<u64> = .None, last_line: Option<u64> = .None,
+}
+
+/// A wish that is being carried out.
+struct ViewTask {
+    wish: ViewWish,
+    /// Whom to tell, until that is done.
+    asker: Option<protocol.FrameId> = .None,
+    /// The chat is in a small window, which has no room for files.
+    from_small: bool = false,
+    began: Option<u64> = .None,
+    /// When the file was there.
+    opened: Option<u64> = .None,
+    asked: bool = false,
+    /// The page or slide was gone to.
+    moved: bool = false,
+    /// What of the quote is looked for now, by [[quote_parts]], and whether a search for it runs.
+    part: u64 = 0,
+    searches: bool = false,
+}
+
+struct ViewShow {
+    task: Option<ViewTask> = .None,
+    /// What the button in the notice shows.
+    offered: Option<ViewWish> = .None,
+    /// By chat, for when the user comes back to it. The last wish of a chat counts.
+    later: Map<str,ViewWish> = Map.new(),
+    /// The width of the window.
+    wide: f32 = 0.0,
+    /// When the user last typed into a file, in seconds.
+    typed: u64 = 0,
+}
+
+/// How far a wish came.
+enum ViewFound { Wait, Here, Not(str) }
+
+fn view_wish(p: std.json.Value) -> Option<ViewWish> {
+    let w = ViewWish {
+        thread: string(p,"threadId"), path: string(p,"path"), range: string(p,"range"), text: string(p,"text"),
+        page: loose.count_at(p,"page"), slide: loose.count_at(p,"slide"), line: loose.count_at(p,"line"), last_line: loose.count_at(p,"lastLine"),
+    }
+    if w.thread == "" || w.thread.len() > 1024 || w.path == "" || w.path.len() > 4096 || w.range.len() > 4096 || w.text.len() > 16_384 { return .None }
+    .Some(move w)
+}
+
+fn ViewWish.has_place(w: ViewWish) -> bool { w.page.is_some() || w.slide.is_some() || w.line.is_some() || w.range != "" || w.text != "" }
+
+priv fn ViewWish.name(w: ViewWish) -> str { host_path.file_name(w.path) ?? w.path.clone() }
+
+/// The place in a few words, for the notice.
+priv fn ViewWish.place(w: ViewWish) -> str {
+    if w.range != "" { return w.range.clone() }
+    if w.page is .Some(n) { return "Page $n" }
+    if w.slide is .Some(n) { return "Slide $n" }
+    if w.line is .Some(n) { return if w.last_line is .Some(last) && last > n { "Lines $n to $last" } else { "Line $n" } }
+    if w.text != "" { "“${shorten(w.text.replace("\n"," "),60)}”" } else { "" }
+}
+
+// Who shows it
+
+/// Gives the request to the window with the room for a file. Only one answer goes back, whatever windows there are.
+fn AllWindows.show_view(mut d: AllWindows, root: str, id: protocol.FrameId, p: std.json.Value) {
+    let .Some(wish) = view_wish(p) else { d.say_shown(root,id,"failed","The request can't be read."); return }
+    let is_mine = d.main.root == root && d.main.mode == .Main && !d.main.chrome.hidden
+    if is_mine && d.main.active == wish.thread { d.main.want_view(wish,.Some(id.clone()),false); return }
+    for i in 0..d.small.len() {
+        if d.small[i].mode == .Utility || d.small[i].root != root || d.small[i].active != wish.thread { continue }
+        if !is_mine { d.say_shown(root,id,"failed","The chat is in a small window, which has no room for files."); return }
+        d.small[i].toast(Toast { key: "main", title: "${wish.name()} is in the main window" })
+        d.main.want_view(wish,.Some(id.clone()),true)
+        return
+    }
+    if d.main.mode != .Main { d.say_shown(root,id,"failed","The app only shows a small window, which has no room for files."); return }
+    d.main.keep_view(wish)
+    d.say_shown(root,id,"later","")
+}
+
+/// Answers through a state that has the connection to the project.
+priv fn AllWindows.say_shown(mut d: AllWindows, root: str, id: protocol.FrameId, status: str, detail: str) {
+    if d.main.root == root { d.main.say_shown(id,status,detail); return }
+    for s in mut d.small { if s.root == root && s.mode != .Utility { s.say_shown(id,status,detail); return } }
+    for h in mut d.near.held { if h.root == root { h.say_shown(id,status,detail); return } }
+}
+
+fn State.say_shown(mut s: State, id: protocol.FrameId, status: str, detail: str) {
+    let o = std.json.object()
+    o.push("status",loose.text(status))
+    if detail != "" { o.push("detail",loose.text(shorten(detail,1_000))) }
+    s.effects.push(.Send(client.answer(id,o.finish())))
+}
+
+priv fn State.keep_view(mut s: State, wish: ViewWish) {
+    if s.show.later.len() >= MOST_LATER && !s.show.later.contains(wish.thread) { return }
+    s.show.later.insert(wish.thread.clone(),wish.clone())
+}
+
+/// Shows it, or offers it to someone who is busy.
+fn State.want_view(mut s: State, wish: ViewWish, asker: Option<protocol.FrameId>, from_small: bool) {
+    s.show.later.remove(wish.thread)
+    if !allowed(s.root,wish.path) { if asker is .Some(id) { s.say_shown(id,"failed","The file isn't in the open project.") }; return }
+    let why = s.is_busy_for(wish.path)
+    if why != "" {
+        s.show.offered = .Some(wish.clone())
+        s.toast(Toast { key: "show-file", title: "The assistant wants to show you ${wish.name()}", about: wish.place(), offers: [("Show",.Rail(.ShowPlace))] })
+        for t in mut s.chrome.toasts { if t.key == "show-file" { t.until = s.chrome.now+OFFER_FOR } }
+        if asker is .Some(id) { s.say_shown(id,"offered",why) }
+        return
+    }
+    s.begin_view(wish,asker,from_small)
+}
+
+priv fn State.begin_view(mut s: State, wish: ViewWish, asker: Option<protocol.FrameId>, from_small: bool) {
+    if std.mem.take(mut s.show.task) is .Some(old) { if old.asker is .Some(id) { s.say_shown(id,"opened","Something else was shown right after it.") } }
+    s.close_toast("show-file")
+    s.show.offered = .None
+    s.show.task = .Some(ViewTask { wish: wish.clone(), asker: asker.clone(), from_small })
+}
+
+/// The button in the notice.
+fn State.show_offered(mut s: State) {
+    s.close_toast("show-file")
+    if std.mem.take(mut s.show.offered) is .Some(wish) { s.begin_view(wish,.None,true) }
+}
+
+/// Why the screen has to stay as it is, or nothing.
+fn State.is_busy_for(s: State, path: str) -> str {
+    if !(s.screen is .Chat | .Preview) || s.choosing_first_project { return "They are in another part of the app." }
+    if s.slides.show.kind != .Off { return "They present slides." }
+    if s.popup.is_open() || s.chrome.sheet.is_open() { return "They have a menu or a dialog open." }
+    if s.chrome.renaming != "" || s.browser.renaming != "" || s.browser.making.is_some() { return "They are typing a name." }
+    if s.file_shown() && s.types_in_file() { return "They are typing in ${host_path.file_name(s.open_path()) ?? "a file"}." }
+    if s.showing_file(path) { return "" }
+    // Beside the chat it takes nothing away. In its place it would.
+    if s.screen == .Chat && s.file_covers() && (s.draft_text().trim() != "" || s.prompt.is_some()) { return "They are writing a message, and the file would cover the chat." }
+    ""
+}
+
+priv fn State.types_in_file(s: State) -> bool {
+    if s.show.typed > 0 && s.chrome.now < s.show.typed+AT_WORK { return true }
+    if s.sheet.is_open() && s.sheet.entry != .None { return true }
+    if s.slides.is_open() { return s.slides.typing.is_some() }
+    s.pdf_open() && s.pdf.doc[0].has_typed_field()
+}
+
+/// Whether an open file has the place of the chat.
+priv fn State.file_covers(s: State) -> bool {
+    if !s.flag("canvas") { return true }
+    let w = s.show.wide
+    if w <= 0.0 { return false }
+    if w < NARROW { return true }
+    w-(if s.side { s.side_width(w) } else { 0.0 }) < CHAT_MIN+FILE_MIN+1.0
+}
+
+/// Whether a message is typing into a file.
+fn Msg.types_in_file(msg: Msg) -> bool {
+    match msg {
+        .Word(a) => a is .Key { .. } | .Type(_) | .Compose(_)
+        .Edit(a) => a is .Pane(.Key { .. } | .Type { .. }) | .Pasted(_)
+        .Pdf(a) => a is .Type(_)
+        .Sheet(a) => a is .Type(_) | .Field(_)
+        .Slides(a) => a is .NotesText(_) | .NotesComposing { .. } | .NotesKey { .. }
+        _ => false
+    }
+}
+
+// Going there
+
+/// Whether the event loop should come back soon.
+fn State.shows_soon(s: State) -> bool { s.show.task.is_some() }
+
+/// Goes on with what is being shown. `now` is in thousandths of a second. True if the screen changed.
+fn State.show_turn_of_view(mut s: State, now: u64) -> bool needs { drawing_fonts.FontFiles } {
+    if s.show.task.is_none() {
+        if s.show.later.len() == 0 || s.active == "" || s.screen != .Chat || s.loading || s.chrome.hidden || s.link != .Open { return false }
+        let .Some(wish) = s.show.later.get_cloned(s.active) else { return false }
+        s.want_view(wish,.None,false)
+        return true
+    }
+    let .Some(task) = std.mem.take(mut s.show.task) else { return false }
+    if task.began.is_none() { task.began = .Some(now) }
+    let spent = now-std.num.min(now,task.began ?? now)
+    // The user went to another chat in the meantime.
+    if !task.from_small && s.active != task.wish.thread {
+        s.keep_view(task.wish)
+        if task.asker is .Some(id) { s.say_shown(id,"later","") }
+        return false
+    }
+    let found = s.step_view(mut task,now)
+    if found is .Wait && spent < GIVE_UP_IN {
+        if spent >= ANSWER_IN { if std.mem.take(mut task.asker) is .Some(id) { s.say_shown(id,"opened","It is still opening.") } }
+        s.show.task = .Some(move task)
+        return false
+    }
+    if s.pdf_open() && s.pdf.doc[0].find is .Some(find) && find.is_quiet { s.pdf.doc[0].find = .None }
+    let is_open = s.showing_file(task.wish.path)
+    if task.asker is .Some(id) {
+        let place = s.viewed_place().label()
+        match found {
+            .Here => s.say_shown(id,"shown",place)
+            .Not(why) => s.say_shown(id,if is_open { "opened" } else { "failed" },if is_open && place != "" { "$why They see: $place." } else { why })
+            .Wait => s.say_shown(id,"failed","It took too long to open.")
+        }
+    }
+    true
+}
+
+priv fn State.step_view(mut s: State, mut task: ViewTask, now: u64) -> ViewFound needs { drawing_fonts.FontFiles } {
+    let path = task.wish.path.clone()
+    if task.opened.is_none() {
+        let waits = s.browser.busy && s.browser.again == ""
+        if !s.showing_file(path) {
+            if task.asked && !waits && s.open_path() != path {
+                let why = std.mem.take(mut s.error)
+                return .Not(if why == "" { "The app couldn't open it." } else { why })
+            }
+            if waits || s.is_saving() { return .Wait }
+            // What the chat says in this place stays, unless this is about the file.
+            let before = std.mem.take(mut s.error)
+            s.open_file(path)
+            task.asked = true
+            if s.error != "" { let why = std.mem.replace(mut s.error,move before); return .Not(why) }
+            s.error = move before
+            // A workbook that was open before comes back at once, and with the keyboard.
+            s.sheet.stay_away()
+            return .Wait
+        }
+        if waits { return .Wait }
+        s.sheet.stay_away()
+        task.opened = .Some(now)
+    }
+    let found = s.go_to_wish(mut task)
+    if found is .Not(_) && now < (task.opened ?? now)+LOOK_AGAIN { task.moved = false; task.searches = false; task.part = 0; return .Wait }
+    found
+}
+
+/// Doesn't take the keyboard after the file opened.
+fn SheetView.stay_away(mut v: SheetView) {
+    if !v.focus_on.is_empty() { v.focused = false }
+    v.focus_on.clear()
+    v.refocus = false
+}
+
+/// Whether the assistant is opening this file.
+fn State.is_shown(s: State, path: str) -> bool { s.show.task is .Some(task) && task.wish.path == path }
+
+priv const NEEDS_PASSWORD: str = "It needs its password first."
+
+priv fn State.go_to_wish(mut s: State, mut task: ViewTask) -> ViewFound needs { drawing_fonts.FontFiles } {
+    if s.slides.is_open() { return s.slides.go_to_wish(mut task) }
+    if s.sheet.is_open() { return s.go_to_cells(task.wish) }
+    if s.word_open() { return if s.word.pane.h <= 0.0 { .Wait } else { s.word.doc[0].go_to_wish(task.wish) } }
+    if s.word_shows() { return .Not(NEEDS_PASSWORD) }
+    if s.pdf_open() { return s.pdf.doc[0].go_to_wish(mut task) }
+    if s.edit_open() { return s.preview.editing[0].pane.go_to_wish(task.wish) }
+    if s.text_open() { return s.go_to_text(task.wish) }
+    if s.preview.kind is .Picture { return if task.wish.has_place() { .Not("It is a picture, which has no such places.") } else { .Here } }
+    .Not("The app has no preview for this kind of file.")
+}
+
+priv fn only(count: u64, what: str) -> str { if count == 1 { "It has only one $what." } else { "It has only $count ${what}s." } }
+
+priv const NOT_THERE: str = "That text isn't in it."
+
+priv fn PdfDoc.go_to_wish(mut d: PdfDoc, mut task: ViewTask) -> ViewFound {
+    if d.lock.is_some() { return .Not(NEEDS_PASSWORD) }
+    if d.tops.is_empty() || d.pane.h <= 0.0 { return .Wait }
+    let w: view ViewWish = task.wish
+    if !task.moved {
+        if w.page is .Some(n) {
+            if n > d.tops.len() || n == 0 { return .Not(only(d.tops.len(),"page")) }
+            d.range = .None
+            d.go(n-1,.None)
+        }
+        task.moved = true
+    }
+    let parts = quote_parts(w.text)
+    if parts.is_empty() { return if w.page.is_none() && w.has_place() { .Not("A PDF has pages and text.") } else { .Here } }
+    if !task.searches {
+        d.search(shorten_quote(parts[task.part]))
+        if std.mem.take(mut d.find) is .Some(find) { find.is_quiet = true; d.find = .Some(move find) }
+        task.searches = true
+        return .Wait
+    }
+    let .Some(find) = d.find else { return .Not(NOT_THERE) }
+    if find.at < find.found.len() {
+        // The page has to be there to bring the passage into view.
+        if d.reveals { return .Wait }
+        let hit = find.found[find.at]
+        d.range = .Some(PdfRange { from: PdfPlace { page: hit.page, at: hit.from }, to: PdfPlace { page: hit.page, at: hit.to } })
+        d.find = .None
+        return .Here
+    }
+    if find.next.is_some() || find.is_asked { return .Wait }
+    task.part += 1
+    task.searches = false
+    if task.part < parts.len() { .Wait } else { task.part = 0; .Not(NOT_THERE) }
+}
+
+/// The search takes no longer ones.
+priv fn shorten_quote(words: str) -> str { words[..words.floor_char_boundary(std.num.min(words.len(),600))].clone() }
+
+priv fn State.go_to_cells(mut s: State, w: ViewWish) -> ViewFound needs { drawing_fonts.FontFiles } {
+    if s.sheet.size.w <= 0.0 || s.sheet.canvas.is_empty() { return .Wait }
+    if !w.has_place() { return .Here }
+    if s.sheet.raw { return .Not("It shows as plain text now.") }
+    if w.range != "" { if s.go_to_range(w.range) is .Some(why) { return .Not(why) } }
+    if w.text == "" { return if w.range == "" { .Not("A workbook has sheets and cells.") } else { .Here } }
+    let first = s.sheet.sheet
+    let count = s.sheet.book().sheets.len()
+    for part in quote_parts(w.text) {
+        for i in 0..count {
+            let at = (first+i)%count
+            if !(s.sheet.book().sheets[at].visibility is .Visible) { continue }
+            let .Some(cell) = s.sheet.cell_with(at,part) else { continue }
+            s.turn_to_sheet(at)
+            if s.sheet.sheet != at { return .Not("The sheet can't be left while a cell is being typed.") }
+            s.sheet.choose(cell,cell)
+            s.sheet.reveal_spot(cell)
+            return .Here
+        }
+    }
+    .Not(NOT_THERE)
+}
+
+/// The first cell of a sheet that shows the words.
+priv fn SheetView.cell_with(v: SheetView, at: u64, words: str) -> Option<CellSpot> {
+    let formats = sheet_model.FormatCache.new()
+    let sheet = sheet_at(v.book(),at)
+    let used = sheet.used_area()?
+    for row in used.top..=used.bottom { for col in used.left..=used.right {
+        let .Some(cell) = sheet.cell(row,col) else { continue }
+        if cell.has_content() && find_passage(v.book().shown(sheet,cell,mut formats).text,words,0).is_some() { return .Some(CellSpot { row, col }) }
+    } }
+    .None
+}
+
+/// Selects "Q3!B2:C9", "B2", a sheet or a named range. Says why not.
+fn State.go_to_range(mut s: State, name: str) -> Option<str> needs { drawing_fonts.FontFiles } {
+    let v: view SheetView = s.sheet
+    let place = name.trim()
+    let bare = unquoted(place)
+    if v.book().sheet_index(bare) is .Some(i) && sheet_model.Area.parse(place).is_none() { return s.go_to_area(i.to_u64(),.None) }
+    if sheet_model.Area.parse(place[after_sheet_name(place)..]).is_none() {
+        if sheet_formulas.find_name(v.book(),v.sheet.to_u32(),place) is .Some(found) { place = found.formula.clone() }
+    }
+    let cut = after_sheet_name(place)
+    let sheet = if cut == 0 { Option.Some(v.sheet.to_u32()) } else { v.book().sheet_index(unquoted(place[..cut-1].clone())) }
+    let .Some(i) = sheet else { return .Some("It has no sheet \"${unquoted(place[..cut-1].clone())}\". Its sheets are ${v.sheet_names()}.") }
+    let .Some(area) = sheet_model.Area.parse(place[cut..]) else { return .Some("It has no cells or name \"$name\".") }
+    s.go_to_area(i.to_u64(),.Some(area))
+}
+
+priv fn State.go_to_area(mut s: State, at: u64, area: Option<sheet_model.Area>) -> Option<str> needs { drawing_fonts.FontFiles } {
+    if !(s.sheet.book().sheets[at].visibility is .Visible) { return .Some("The sheet \"${s.sheet.book().sheets[at].name}\" is hidden.") }
+    s.turn_to_sheet(at)
+    if s.sheet.sheet != at { return .Some("The sheet can't be left while a cell is being typed.") }
+    let .Some(a) = area else { return .None }
+    let (start,end) = (CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right })
+    s.sheet.choose(start,end)
+    // All of it when there is room, and in any case where it begins.
+    if a.bottom-a.top < 200 && a.right-a.left < 50 { s.sheet.reveal_spot(end) }
+    s.sheet.reveal_spot(start)
+    .None
+}
+
+priv fn unquoted(name: str) -> str from {} {
+    if name.len() > 1 && name.starts_with("'") && name.ends_with("'") { return name[1..name.len()-1].clone().replace("''","'") }
+    name.clone()
+}
+
+priv fn SheetView.sheet_names(v: SheetView) -> str {
+    let names: Vec<str> = []
+    for sheet in sheets_of(v.book()) { if sheet.visibility is .Visible && names.len() < 30 { names.push("\"${sheet.name}\"") } }
+    std.text.join(names,", ")
+}
+
+priv fn Slides.go_to_wish(mut d: Slides, mut task: ViewTask) -> ViewFound {
+    if d.file.locked { return .Not(NEEDS_PASSWORD) }
+    if d.file.problem != "" { return .Not(d.file.problem.clone()) }
+    if d.file.loading || !d.has_slide() { return .Wait }
+    let w: view ViewWish = task.wish
+    if !task.moved {
+        let wanted = if w.slide.is_some() { w.slide } else { w.page }
+        if wanted is .Some(n) {
+            if n > d.facts.slides.len() || n == 0 { return .Not(only(d.facts.slides.len(),"slide")) }
+            d.go_to(n-1)
+            d.picked = []
+            d.selected = []
+        }
+        task.moved = true
+    }
+    let parts = quote_parts(w.text)
+    if parts.is_empty() { return if w.slide.is_none() && w.page.is_none() && w.has_place() { .Not("A presentation has slides and text.") } else { .Here } }
+    if !task.searches {
+        d.found = .None
+        d.post(.Find { slide: d.current.clone(), words: parts })
+        task.searches = true
+        return .Wait
+    }
+    let .Some((slide,shape)) = d.found.clone() else { return .Wait }
+    if slide == "" { d.found = .None; return .Not(NOT_THERE) }
+    if d.current != slide { d.show_slide(slide); d.reveal(); d.picked = [] }
+    // Only shapes that were drawn can be selected.
+    if !(d.view is .Some(seen) && seen.slide == slide) { return .Wait }
+    d.found = .None
+    d.selected = if shape == "" { [] } else { [shape] }
+    .Here
+}
+
+priv fn WordDoc.go_to_wish(mut d: WordDoc, w: ViewWish) -> ViewFound needs { drawing_fonts.FontFiles } {
+    if d.view.height <= 0.0 { return .Wait }
+    if w.page is .Some(n) {
+        if n > d.page_count || n == 0 { return if d.is_complete { .Not(only(d.page_count,"page")) } else { .Wait } }
+        // The caret goes along, so that the chat is told the right page.
+        d.session.press(mut d.fonts,doc_session.Press { page: n-1, x: 0.0, y: 0.0 })
+        d.reveals = false
+        d.view.top = d.view.page_top(d.session.pages(mut d.fonts),n-1)-PAGE_GAP/2.0
+        d.settle()
+    }
+    let parts = quote_parts(w.text)
+    if parts.is_empty() { return if w.page.is_none() && w.has_place() { .Not("A Word document has pages and text.") } else { .Here } }
+    for part in parts {
+        let found = d.session.first_where(true) { text => find_passage(text,part,0) }
+        if found.is_none() { found = d.session.first_where(false) { text => find_passage(text,part,0) } }
+        let .Some(spot) = found else { continue }
+        d.session.select(spot)
+        d.reveals = true
+        d.settle()
+        return .Here
+    }
+    .Not(NOT_THERE)
+}
+
+/// The bytes of these lines, without the last break.
+priv fn lines_from(text: str, first: u64, last: u64) -> Option<(u64,u64)> {
+    let from: Option<u64> = if first == 1 { .Some(0) } else { .None }
+    let line: u64 = 1
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        if line == last && from is .Some(start) { return .Some((start,i)) }
+        line += 1
+        if line == first { from = .Some(i+1) }
+    }
+    .Some((from?,text.len()))
+}
+
+priv fn line_count(text: str) -> u64 { line_at(text,text.len())+(if text.ends_with("\n") { 0 } else { 1 }) }
+
+priv fn EditPane.go_to_wish(mut p: EditPane, w: ViewWish) -> ViewFound {
+    if p.room.rows <= 0.0 { return .Wait }
+    let place: Option<(u64,u64)> = .None
+    if w.line is .Some(n) {
+        place = lines_from(p.text,n,w.last_line ?? n)
+        if place.is_none() { return .Not(only(line_count(p.text),"line")) }
+    }
+    for part in quote_parts(w.text) {
+        let near = find_passage(p.text,part,if place is .Some(lines) { lines.0 } else { 0 })
+        let found = if near.is_some() { near } else { find_passage(p.text,part,0) }
+        if found.is_some() { place = found; break }
+    }
+    let .Some((from,to)) = place else { return if w.text != "" { .Not(NOT_THERE) } else if w.has_place() { .Not("A text file has lines and text.") } else { .Here } }
+    // The caret ends at the first line, so that is what comes into view.
+    p.select(to,from)
+    p.reveal()
+    .Here
+}
+
+priv fn State.go_to_text(mut s: State, w: ViewWish) -> ViewFound {
+    if s.preview.text.pane.w <= 0.0 { return .Wait }
+    if !w.has_place() { return .Here }
+    let place: Option<TextRange> = .None
+    if w.line is .Some(n) {
+        let last = w.last_line ?? n
+        let is_same = !s.preview.text.read.is_markdown
+        let source = if is_same && !s.preview.text.read.parts.is_empty() { s.preview.text.read.parts[0].text.clone() } else if s.preview.source is .Some(own) { own.text.clone() } else if !s.preview.editing.is_empty() { s.preview.editing[0].pane.text.clone() } else { "" }
+        let .Some((from,to)) = lines_from(source,n,last) else { return .Not(only(line_count(source),"line")) }
+        if is_same { place = .Some(TextRange { from: TextPlace { part: 0, at: from }, to: TextPlace { part: 0, at: to } }) }
+        else if s.preview.text.place_of_source(source,from) is .Some(start) {
+            let end = if last > n { s.preview.text.place_of_source(source,line_around(source,to).0) ?? start } else { start }
+            let part = std.num.max(end.part,start.part)
+            place = .Some(TextRange { from: TextPlace { part: start.part, at: 0 }, to: TextPlace { part, at: s.preview.text.read.parts[part].text.len() } })
+        }
+    }
+    let t: view TextPane = s.preview.text
+    let quotes = quote_parts(w.text)
+    if t.read.is_markdown && w.text != "" { for part in quote_parts(without_markdown(w.text)) { if !quotes.contains(part) { quotes.push(part.clone()) } } }
+    let hit: Option<TextRange> = .None
+    for part in quotes {
+        for i in 0..t.read.parts.len() {
+            if find_passage(t.read.parts[i].text,part,0) is .Some((from,to)) { hit = .Some(TextRange { from: TextPlace { part: i, at: from }, to: TextPlace { part: i, at: to } }); break }
+        }
+        if hit.is_some() { break }
+    }
+    if hit.is_none() { hit = place }
+    let .Some(range) = hit else { return .Not(if w.text != "" || w.line.is_some() { NOT_THERE } else { "A text file has lines and text." }) }
+    s.preview.text.range = .Some(range)
+    s.preview.text.wanted = .Some(range.from)
+    s.preview.text.is_drawn = false
+    .Here
+}

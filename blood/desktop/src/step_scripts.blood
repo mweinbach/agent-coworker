@@ -28,7 +28,7 @@ fn script_object(kind: StepKind, code: str) -> str {
         .Search => written_value(code,["pattern","query"])
         .WebSearch => written_value(code,["q","query"])
         .Fetch => written_value(code,["url"])
-        .Read | .Edit | .Create => base_name(written_value(code,["file_path","path","filePath"]))
+        .Read | .Edit | .Create | .Show => base_name(written_value(code,["file_path","path","filePath"]))
         .FindTools => sought(code)
         .Script => {
             let note = opening_note(code)

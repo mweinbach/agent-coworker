@@ -5,6 +5,8 @@ namespace harness
 pub struct ToolAccess {
     pub ctx: tool_core.Context,
     pub prompt: str = "",
+    /// What goes to the model with the user's message, from the app.
+    pub note: str = "",
     pub features: tool_catalog.Features = tool_catalog.Features {},
     pub runtime: Option<runtime_core.Runtime> = .None,
     pub servers: Option<mcp.Setup> = .None,
@@ -30,7 +32,7 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
     ctx.asks_outside = !j.no_tools
     with_memory(home,j.no_tools,mut ctx)?
     ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.local_tools { .None } else {
-        let allowed: Vec<str> = ["read","write","edit","grep","glob","AskUserQuestion"]
+        let allowed: Vec<str> = ["read","write","edit","grep","glob","AskUserQuestion","showFile"]
         if ctx.enable_memory {
             if ctx.advanced_memory {
                 allowed.push("recallMemory")

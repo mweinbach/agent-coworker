@@ -26,6 +26,7 @@ priv struct Piece {
 /// pieces isn't shown again.
 pub struct AnswerReader {
     priv request: inference.StepRequest,
+    priv prompt: str,
     /// The tools of Cowork's that Claude Code has.
     priv offered: Vec<inference.ToolDefinition>,
     priv resume: Option<Resume>,
@@ -44,12 +45,14 @@ pub struct AnswerReader {
     /// Whether Claude Code has begun with the turn.
     priv has_begun: bool = false,
     priv result: Option<std.json.Value> = .None,
+    /// What each request to the model used, as far as Claude Code has said.
+    priv requests: Vec<inference.ClaudeUsageTotals> = [],
 }
 
-/// `resume` is the session that Claude Code goes on with.
-pub fn AnswerReader.new(request: inference.StepRequest, resume: Option<Resume>) -> AnswerReader {
+/// `prompt` is the system prompt that Claude Code got, and `resume` the session that it goes on with.
+pub fn AnswerReader.new(request: inference.StepRequest, prompt: str, resume: Option<Resume>) -> AnswerReader {
     let session: Option<str> = if resume is .Some(on) { .Some(on.session.clone()) } else { .None }
-    AnswerReader { request: request.clone(), offered: offered_tools(request), resume: resume.clone(), session }
+    AnswerReader { request: request.clone(), prompt: prompt.clone(), offered: offered_tools(request), resume: resume.clone(), session }
 }
 
 /// What Claude Code has asked since the last time. It waits for the answers.
@@ -63,6 +66,16 @@ pub fn AnswerReader.lost_session(r: AnswerReader) -> bool {
     let said = std.text.ascii_lower_str(failure(result).message)
     said.contains("no conversation found") || (said.contains("session") && said.contains("not found"))
 }
+
+/// How the session can go on although the turn has no end. None if Claude Code hadn't begun with it. What the session
+/// has used so far only comes at the end of a turn.
+pub fn AnswerReader.unfinished(r: AnswerReader, now: str) -> Option<inference.Continuation> {
+    let (true, .Some(session)) = (r.has_begun, r.session.clone()) else { return .None }
+    .Some(continuation_after(r.request, r.prompt, .None, session, .None, now))
+}
+
+/// What each request of the main agent has used so far.
+pub fn AnswerReader.requests(r: AnswerReader) -> Vec<protocol.TurnUsage> { [request_usage(t) for t in r.requests] }
 
 pub impl inference.AnswerReader for AnswerReader {
     fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
@@ -102,8 +115,8 @@ pub impl inference.AnswerReader for AnswerReader {
             stop_reason: .Some(stop_reason(result)), created_at: created_at.clone(),
         }
         let used = used_in(result, r.request.model, r.resume)
-        let continuation: Option<inference.Continuation> = if r.session is .Some(s) { .Some(continuation_after(r.request, message, s, used.totals)) } else { .None }
-        inference.StepResult { message, usage: used.usage, shares: used.shares, continuation }
+        let continuation: Option<inference.Continuation> = if r.session is .Some(s) { .Some(continuation_after(r.request, r.prompt, .Some(message.clone()), s, used.totals, created_at)) } else { .None }
+        inference.StepResult { message, usage: used.usage, shares: used.shares, continuation, requests: r.requests(), went_on: .Some(r.resume.is_some()) }
     }
 }
 
@@ -132,7 +145,13 @@ priv fn AnswerReader.add_piece(mut r: AnswerReader, event: std.json.Value, mut o
         "message_start" => {
             r.message = loose.string_at(loose.value_at(event, "message") ?? std.json.Value.Null, "id") ?? ""
             let _ = r.written.remove(r.message)
+            r.requests.push(counts_of(loose.value_at(loose.value_at(event, "message") ?? std.json.Value.Null, "usage") ?? std.json.Value.Null, MAIN))
             r.settle()
+        }
+        // It has the counts of the whole message again.
+        "message_delta" => if !r.requests.is_empty() {
+            let at = r.requests.len() - 1
+            r.requests[at] = merged(r.requests[at], counts_of(loose.value_at(event, "usage") ?? std.json.Value.Null, MAIN)) { x, y => std.num.max(x, y) }
         }
         "content_block_start" => r.start_block(at, loose.value_at(event, "content_block") ?? std.json.Value.Null, mut out)
         "content_block_delta" => r.grow_block(at, loose.value_at(event, "delta") ?? std.json.Value.Null, mut out)

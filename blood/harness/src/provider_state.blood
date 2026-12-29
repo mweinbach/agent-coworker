@@ -21,7 +21,27 @@ fn remembered(data: storage.SessionData, endpoint: inference.Endpoint) -> Provid
         }
         return s.clone()
     }
+    // A program goes on with its conversation under another model. What the old one said about itself doesn't count.
+    if history.runtime is .Some(s) && s.address == endpoint.url && s.provider == endpoint.provider && s.continuation is .Some(c) && c.told().is_some() && c.provider() == s.provider {
+        return ProviderState { provider: endpoint.provider, model: endpoint.model.clone(), address: endpoint.url.clone(), continuation: s.continuation.clone() }
+    }
     ProviderState { provider: endpoint.provider, model: endpoint.model.clone(), address: endpoint.url.clone() }
+}
+
+/// The settings of the chat have changed. Only a program that can hear about them keeps its conversation.
+fn TurnHistory.settings_changed(mut h: TurnHistory) {
+    let kept: Option<inference.Continuation> = if h.runtime is .Some(s) && s.continuation is .Some(c) && c.told().is_some() { .Some(c.clone()) } else { .None }
+    h.runtime = if h.runtime is .Some(s) && kept.is_some() {
+        .Some(ProviderState { provider: s.provider, model: s.model.clone(), address: s.address.clone(), continuation: kept })
+    } else { .None }
+}
+
+/// Whether the conversation can go on after a turn that failed with `e`. If the provider refused it for what is in it,
+/// only a new one helps.
+fn goes_on_after(e: inference.CallError) -> bool {
+    if !(e.kind is .Refused) { return true }
+    if e.code is .Some(code) && code is "usageLimitExceeded" | "serverOverloaded" { return true }
+    e.status is .Some(s) && (s == 401 || s == 403 || s == 408 || s == 429 || s >= 500)
 }
 
 /// One resume path for the UI, child sessions and the turn runner. Never reset a corrupt or

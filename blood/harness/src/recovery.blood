@@ -22,5 +22,6 @@ priv fn close_claim(mut db: storage.SessionDb, home: Home, id: str) needs { Disk
     if !history.active() { return }
     let data = row.data.clone()
     add_messages(mut data,lost_messages(mut db,id,history.turns[history.turns.len()-1]))?
+    history.runtime = .None
     finish(mut db, row, move data, move history, "interrupted")?
 }

@@ -356,7 +356,7 @@ priv fn TextPane.source_place(t: TextPane, text: str) -> Option<u64> {
     .None
 }
 
-priv fn TextPane.place_of_source(t: TextPane, text: str, first: u64) -> Option<TextPlace> {
+fn TextPane.place_of_source(t: TextPane, text: str, first: u64) -> Option<TextPlace> {
     if t.read.parts.is_empty() { return .None }
     if !t.read.is_markdown { return .Some(TextPlace { part: 0, at: std.num.min(first,t.read.parts[0].text.len()) }) }
     let about = (t.read.parts.len()*first/std.num.max(text.len(),1)).to_i64()

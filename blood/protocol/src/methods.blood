@@ -347,4 +347,6 @@ pub enum Notice {
 pub enum Ask {
     @wire.Methods(name: "item/tool/requestUserInput") ItemToolRequestUserInput(ItemToolRequestUserInputAsk),
     @wire.Methods(name: "item/commandExecution/requestApproval") ItemCommandExecutionRequestApproval(ItemCommandExecutionRequestApprovalAsk),
+    /// Only a client that can show files gets it. See [[ViewShown]] for the answer.
+    @wire.Methods(name: "cowork/view/show") ViewShow(ViewShowAsk),
 }

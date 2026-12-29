@@ -223,5 +223,6 @@ priv fn close_child(home: Home, mut db: storage.SessionDb, parent: str, id: str)
     let state = row.data.clone()
     state.execution_state = .Some(.Interrupted)
     add_messages(mut state,lost_messages(mut db,id,history.turns[history.turns.len()-1]))?
+    history.runtime = .None
     finish(mut db,row,move state,move history,"interrupted")?
 }

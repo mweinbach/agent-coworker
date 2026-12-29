@@ -9,7 +9,12 @@
 /// - Agent programs must already be available. No discovery, installation or sign-in as
 ///   a side effect of a turn. Claude Code uses only the user's own sign-in inside that app.
 /// - Model changes retain the transcript, usage and turn receipts. Provider continuations
-///   belong to one model at one address and expire on a change of model or settings.
+///   belong to one model at one address and expire on a change of model or settings. Only a
+///   program such as Codex keeps its conversation then, and after a failed or stopped turn, as
+///   nobody else has the results of its tools.
+/// - The to-do list goes with the user's message and not into the system prompt, where each change
+///   of it would keep the provider from using its cache.
+/// - `logs/model-requests.jsonl` says for each request how much of it came from the provider's cache.
 /// - Tool retries use committed, typed turn items in this thread. A missing digest or
 ///   incomplete claim cannot supply arguments or an approval. The model must make a new
 ///   call under current host policy. Matching an input only labels its relationship.

@@ -91,7 +91,7 @@ test "the same sessions go on" {
     provide { std.sys.Host } {
         for c in cases("sessions")? {
             let request = request_in(interop.get(c, "input"))?
-            let known: Option<u64> = if resume_from(request) is .Some(r) { .Some(r.known) } else { .None }
+            let known: Option<u64> = if resume_from(request, "") is .Some(r) { .Some(r.known) } else { .None }
             assert known == interop.get(c, "known").as_u64()
         }
     }
@@ -134,14 +134,14 @@ test "turns are read the same" {
                 .Some(Resume { session: "s-1", known: 2, used: if before is .Some(b) { .Some(wire.decode<Map<str, inference.ClaudeUsageTotals>>(b)?) } else { .None } })
             } else { .None }
 
-            let (events, end) = interop.read_stream(mut AnswerReader.new(request, resume), frames, "Claude Code ended")
+            let (events, end) = interop.read_stream(mut AnswerReader.new(request, "", resume), frames, "Claude Code ended")
             check_same(frames.encode(), events, interop.get(c, "events"))
             let rust = interop.get(c, "end")
             if interop.str_in(rust, "error") == "Claude SDK exited" {
                 assert interop.str_in(end, "error") == "Claude Code ended"
             } else { check_same(frames.encode(), end, rust) }
 
-            let r = AnswerReader.new(request, resume)
+            let r = AnswerReader.new(request, "", resume)
             let out: Vec<inference.StreamEvent> = []
             let read = try {
                 for f in loose.items_of(frames) { if r.add(f.as_str() ?? "", mut out)? { break } }
@@ -154,7 +154,7 @@ test "turns are read the same" {
                     for s in done.shares { shares.insert(s.model.clone(), interop.json_of<protocol.TurnUsage>(s.usage)) }
                     check_same(frames.encode(), config_core.object_value(shares), interop.get(more, "shares"))
                     let kept = config_core.object_of(interop.json_of<Option<inference.Continuation>>(done.continuation)) ?? Map.new()
-                    for key in ["updatedAt", "requestFingerprint"] { let _ = kept.remove(key) }
+                    for key in ["updatedAt", "requestFingerprint", "told"] { let _ = kept.remove(key) }
                     check_same(frames.encode(), config_core.object_value(kept), interop.get(more, "kept"))
                 }
                 .Err(_) => assert loose.flag(r.lost_session()) == interop.get(more, "lost_session")

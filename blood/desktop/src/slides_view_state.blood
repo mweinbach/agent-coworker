@@ -74,6 +74,8 @@ struct Slides {
     zoom: f64 = 1.0,
     pan: (f64,f64) = no_pan(),
     list: Option<ui.VList> = .None,
+    /// Where the words are that the desk was asked for. Without a slide they are nowhere.
+    found: Option<(str,str)> = .None,
     /// A copy in case of a crash, and the state that it has.
     copy: Option<(Option<Vec<u8>>,u64)> = .None,
     /// Changes that weren't saved are on their way into the deck, and whether that worked.
@@ -632,6 +634,7 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
         }
         .Chart { of, marks } => { if d.chart == .Some(of) { d.chart_marks = move marks; d.point_at_chart() }; return }
         .Kept { bytes, mark } => { d.copy = .Some((move bytes,mark)); return }
+        .Found { slide, shape } => { d.found = .Some((slide,shape)); return }
         other => { if d.waiting > 0 { d.waiting -= 1 }; d.settle(move other) }
     }
     d.catch_up()

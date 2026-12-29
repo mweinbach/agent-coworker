@@ -14,6 +14,7 @@ priv layer Events(move record: std.sync.Shared<std.sync.Mutex<Vec<(str, std.json
     fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
     fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("no questions") }
     fn emit(kind: str, data: std.json.Value) { record.with_mutex { mut r => r.push((kind.clone(), data.clone())) } }
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

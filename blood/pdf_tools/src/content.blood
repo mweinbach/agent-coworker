@@ -140,6 +140,71 @@ fn Book.replace(mut d: Book, args: std.json.Value) -> std.json.Value needs { too
     loose.object([("replaced", jn(replaced)), ("refused", loose.list(refused)), ("left", jn(left))])
 }
 
+fn Book.layer_arg(d: Book, v: std.json.Value) -> u64 fails { tool_core.Error } {
+    if args_present(v, "layer") { d.lookup_layer(required(v, "layer")?)? } else { 0 }
+}
+
+fn Book.wrap_layer(mut d: Book, page: u64, layer: u64, code: str) -> str fails { tool_core.Error } {
+    if layer == 0 { return code.clone() }
+    let key = d.resource(page, "Properties", layer)?
+    let sep = if code.is_empty() || code.ends_with("\n") { "" } else { "\n" }
+    "/OC /$key BDC\n$code${sep}EMC\n"
+}
+
+fn Book.alpha_state(mut d: Book, page: u64, fill_alpha: f64, stroke_alpha: f64) -> str fails { tool_core.Error } {
+    if fill_alpha >= 1.0 && stroke_alpha >= 1.0 { return "" }
+    let gs = d.link()
+    d.put_num(gs, "ca", fill_alpha)
+    d.put_num(gs, "CA", stroke_alpha)
+    let k = d.resource(page, "ExtGState", gs)?
+    "/$k gs\n"
+}
+
+fn rotate_matrix(degrees: f64, cx: f64, cy: f64) -> Matrix {
+    let turn = drawing.Transform.rotate_at(degrees, drawing.Point.at(cx, cy))
+    Matrix { a: turn.sx, b: turn.ky, c: turn.kx, d: turn.sy, e: turn.tx, f: turn.ty }
+}
+
+fn grow_box(bounds: Option<Box>, x: f64, y: f64) -> Option<Box> {
+    let one = Box { x0: x, y0: y, x1: x, y1: y }
+    .Some(if bounds is .Some(before) { before.join(one) } else { one })
+}
+
+fn parse_dash(v: std.json.Value) -> Vec<f64> fails { tool_core.Error } {
+    if !args_present(v, "dash") { return [] }
+    let .Some(raw) = v.get_view("dash") else { return [] }
+    let values: Vec<f64> = []
+    if raw.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.is_empty() || std.text.lower(trimmed) == "none" || std.text.lower(trimmed) == "solid" {
+            return []
+        }
+        for part in trimmed.replace(",", " ").split(" ") {
+            let item = part.trim()
+            if item.is_empty() { continue }
+            let n = std.num.parse_f64(item) catch { _ => fail tool_core.error("dash needs nonnegative numbers.") }
+            if !drawing.is_finite(n) || n < 0.0 || n > 10000.0 { fail tool_core.error("Invalid dash length.") }
+            values.push(n)
+        }
+    } else if raw is .List { .. } {
+        let list = many(v, "dash")
+        if list.len() > 32 { fail tool_core.error("Give at most 32 dash lengths.") }
+        if !list.is_empty() {
+            for n in numbers(v, "dash", list.len())? {
+                if n < 0.0 || n > 10000.0 { fail tool_core.error("Invalid dash length.") }
+                values.push(n)
+            }
+        }
+    } else {
+        fail tool_core.error("dash needs a string like '4,2' or a list of numbers.")
+    }
+    if values.len() > 32 { fail tool_core.error("Give at most 32 dash lengths.") }
+    let total: f64 = 0.0
+    for n in values { total += n }
+    if !values.is_empty() && total <= 0.0 { fail tool_core.error("dash lengths cannot all be zero.") }
+    values
+}
+
 fn Book.images(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
     let p = d.page(v)?
     let page = d.pages[p]
@@ -156,10 +221,24 @@ fn Book.images(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.js
         return loose.object([("page", jn(p + 1)), ("images", loose.list(images))])
     }
     if op == "add_image" {
+        if args_present(v, "src_page") { fail tool_core.error("add_image supports PNG and JPEG images only; 'src_page' is not supported.") }
+        if args_present(v, "locked") { fail tool_core.error("add_image does not support 'locked'.") }
+        if args_present(v, "static") { fail tool_core.error("add_image does not support 'static'.") }
+        let layer = d.layer_arg(v)?
+        let alpha = std.f64.clamp(scalar(v, "opacity", 1.0), 0.0, 1.0)
+        let angle = scalar(v, "rotate", 0.0)
         let (item, w, h) = d.new_image(files.read(required(v, "path")?)?)?
         let scale = std.f64.min(1.0, std.f64.min(g.w / (w * 2.0), g.h / (h * 2.0)))
         let r = placement(v, g, w * scale, h * scale)?
-        d.show_image(page, item, r, flag(v, "under", false))?
+        let name = d.resource(page, "XObject", item)?
+        let place = Matrix { a: r.w(), d: -r.h(), e: r.x0, f: r.y1 }
+        let local = if angle != 0.0 {
+            place.then(rotate_matrix(angle, (r.x0 + r.x1) * 0.5, (r.y0 + r.y1) * 0.5))?
+        } else { place }
+        let m = local.then(g.pdf)?
+        let gs = d.alpha_state(page, alpha, alpha)?
+        let code = d.wrap_layer(page, layer, "q\n$gs${m.code()}/$name Do\nQ\n")?
+        d.overlay(page, code, flag(v, "under", false))?
         return loose.object([("page", jn(p + 1)), ("rect", r.json())])
     }
     let i = integer(v, "index", std.u64.MAX)
@@ -235,6 +314,17 @@ fn Book.stamp(mut d: Book, a: std.json.Value, op: str) -> std.json.Value needs {
     if text.len() > 20480 { fail tool_core.error("Give at most 20000 bytes of text.") }
     if args_present(a, "font_file") { fail tool_core.error("Use a built-in PDF face. A custom font file cannot be embedded by this editor.") }
     let stamp = op == "stamp"
+    let base_font = if args_present(a, "font") {
+        let asked = required(a, "font")?
+        let .Some(resolved) = standard_font_name(asked) else {
+            fail tool_core.error("Unsupported font '$asked'. Use one of the 12 standard PDF text fonts (Helvetica, Times-Roman, Courier, and their Bold/Italic/Oblique variants).")
+        }
+        resolved
+    } else { "Helvetica" }
+    let layer = d.layer_arg(a)?
+    let file_name = if stamp {
+        if loose.text_at(a, "file") is .Some(path) { filename_of(path) } else { "" }
+    } else { "" }
     let pages: Vec<u64> = if stamp { d.selection(a, "pages", true)? } else { [d.page(a)?] }
     let size = std.f64.clamp(scalar(a, "font_size", if stamp { 32.0 } else { 12.0 }), 4.0, 400.0)
     let ink = color(a, "color", drawing.BLACK)?
@@ -244,24 +334,26 @@ fn Book.stamp(mut d: Book, a: std.json.Value, op: str) -> std.json.Value needs {
     let rotation = Matrix { a: turn.sx, b: turn.ky, c: turn.kx, d: turn.sy }
     let alpha = std.f64.clamp(scalar(a, "opacity", 1.0), 0.0, 1.0)
     let r = box_at(0.0, 0.0, 1.0, 1.0)
-    let lines = text.split("\n")
-    if pages.len() * (text.len() + lines.len() * 100) > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    let total_text: u64 = 0
     for i in pages {
         tool_core.check_cancelled()?
+        let expanded = if stamp {
+            text.replace("{page}", "${i + 1}").replace("{pages}", "${d.pages.len()}").replace("{file}", file_name)
+        } else { text.clone() }
+        if expanded.len() > 32768 { fail tool_core.error(TOO_BIG) }
+        let lines = expanded.split("\n")
+        total_text += expanded.len() + lines.len() * 100
+        if total_text > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        let max_chars: u64 = 0
+        for idx in 0..lines.len() { max_chars = std.num.max(max_chars, lines[idx].char_count()) }
         let page = d.pages[i]
         let g = d.geometry(page)?
         let h = size * 1.2 * lines.len().to_f64()
-        let w = std.f64.min(g.w, std.f64.max(1.0, size * text.char_count().to_f64() * 0.55))
+        let w = std.f64.min(g.w, std.f64.max(1.0, size * max_chars.to_f64() * 0.55))
         r = placement(a, g, w, h)?
         if r.h() + 1.0 < size { fail tool_core.error("Text is taller than this rectangle.") }
-        let font = d.standard_font(page)?
-        let code = "q\n${pdf_color(ink)} rg\n"
-        if alpha < 1.0 {
-            let gs = d.link()
-            d.put_num(gs, "ca", alpha)
-            let k = d.resource(page, "ExtGState", gs)?
-            code.push("/$k gs\n")
-        }
+        let font = d.standard_font_named(page, base_font)?
+        let code = "q\n${pdf_color(ink)} rg\n${d.alpha_state(page, alpha, alpha)?}"
         let line = r.y0
         for raw in lines {
             let visible = win_text(raw)?
@@ -274,7 +366,7 @@ fn Book.stamp(mut d: Book, a: std.json.Value, op: str) -> std.json.Value needs {
             line += size * 1.2
         }
         code.push("Q\n")
-        d.overlay(page, code, flag(a, "under", false))?
+        d.overlay(page, d.wrap_layer(page, layer, code)?, flag(a, "under", false))?
     }
     if stamp { loose.object([("stamped", jn(pages.len()))]) }
     else { loose.object([("page", jn(pages[0]+1)), ("rect", r.json())]) }
@@ -288,38 +380,96 @@ fn point_data(v: std.json.Value) -> (f64, f64) fails { tool_core.Error } {
     (x, y)
 }
 
-fn shape_code(v: std.json.Value, g: Geometry) -> str fails { tool_core.Error } {
+fn Book.shape_code(mut d: Book, page: u64, v: std.json.Value, g: Geometry, default_layer: u64) -> str fails { tool_core.Error } {
     let op = required(v, "kind")?
+    if args_present(v, "radius") && op != "rect" && op != "rectangle" {
+        fail tool_core.error("'radius' only applies to rect shapes.")
+    }
+    let layer = if args_present(v, "layer") { d.lookup_layer(required(v, "layer")?)? } else { default_layer }
     let fill = color(v, "fill", drawing.BLACK)?
     let pen = color(v, "stroke", drawing.BLACK)?
     let filled = args_present(v, "fill")
     let edged = args_present(v, "stroke") || !filled
     let thick = decimal(std.f64.clamp(scalar(v, "width", 1.0), 0.1, 1000.0))
-    let code = "q ${g.pdf.code()}${pdf_color(fill)} rg ${pdf_color(pen)} RG $thick w\n"
+    let cap_code = if args_present(v, "cap") {
+        match std.text.lower(required(v, "cap")?.trim()) {
+            "butt" => "0 J\n",
+            "round" => "1 J\n",
+            "square" => "2 J\n",
+            _ => fail tool_core.error("cap must be butt, round, or square."),
+        }
+    } else { "" }
+    let join_code = if args_present(v, "join") {
+        match std.text.lower(required(v, "join")?.trim()) {
+            "miter" => "0 j\n",
+            "round" => "1 j\n",
+            "bevel" => "2 j\n",
+            _ => fail tool_core.error("join must be miter, round, or bevel."),
+        }
+    } else { "" }
+    let has_dash = args_present(v, "dash")
+    let has_phase = args_present(v, "dash_phase")
+    if has_phase && !has_dash { fail tool_core.error("'dash_phase' requires 'dash'.") }
+    let dash_code = ""
+    if has_dash {
+        let dash = parse_dash(v)?
+        let phase = if has_phase {
+            let p = scalar(v, "dash_phase", -1.0)
+            if p < 0.0 || p > 10000.0 { fail tool_core.error("Invalid dash_phase.") }
+            p
+        } else { 0.0 }
+        let out = ""
+        for i in 0..dash.len() {
+            if i > 0 { out.push(" ") }
+            out.push(decimal(dash[i]))
+        }
+        dash_code = "[$out] ${decimal(phase)} d\n"
+    }
+    let clip_code = ""
     if args_present(v, "clip_rect") {
         let clip = rectangle(v, "clip_rect")?
-        code.push("${decimal(clip.x0)} ${decimal(clip.y0)} ${decimal(clip.w())} ${decimal(clip.h())} re W n\n")
+        clip_code = "${decimal(clip.x0)} ${decimal(clip.y0)} ${decimal(clip.w())} ${decimal(clip.h())} re W n\n"
     }
+    let geom = ""
+    let bounds: Option<Box> = .None
     match op {
         "line" => {
             let a = numbers(v, "from", 2)?
             let b = numbers(v, "to", 2)?
-            code.push("${decimal(a[0])} ${decimal(a[1])} m ${decimal(b[0])} ${decimal(b[1])} l\n")
+            bounds = grow_box(grow_box(bounds, a[0], a[1]), b[0], b[1])
+            geom.push("${decimal(a[0])} ${decimal(a[1])} m ${decimal(b[0])} ${decimal(b[1])} l\n")
         },
         "rect" | "rectangle" | "ellipse" | "circle" => {
             let r = rectangle(v, "rect")?
             let (x, y, w, h) = (r.x0, r.y0, r.w(), r.h())
+            bounds = .Some(r)
             if op == "rect" || op == "rectangle" {
-                code.push("${decimal(x)} ${decimal(y)} ${decimal(w)} ${decimal(h)} re\n")
+                let rad = std.f64.clamp(scalar(v, "radius", 0.0), 0.0, std.f64.min(w, h) * 0.5)
+                if rad > 0.0 {
+                    let x1 = x + w
+                    let y1 = y + h
+                    let k = rad * 0.5522847498
+                    geom.push("${decimal(x + rad)} ${decimal(y)} m ")
+                    geom.push("${decimal(x1 - rad)} ${decimal(y)} l ")
+                    geom.push("${decimal(x1 - rad + k)} ${decimal(y)} ${decimal(x1)} ${decimal(y + rad - k)} ${decimal(x1)} ${decimal(y + rad)} c ")
+                    geom.push("${decimal(x1)} ${decimal(y1 - rad)} l ")
+                    geom.push("${decimal(x1)} ${decimal(y1 - rad + k)} ${decimal(x1 - rad + k)} ${decimal(y1)} ${decimal(x1 - rad)} ${decimal(y1)} c ")
+                    geom.push("${decimal(x + rad)} ${decimal(y1)} l ")
+                    geom.push("${decimal(x + rad - k)} ${decimal(y1)} ${decimal(x)} ${decimal(y1 - rad + k)} ${decimal(x)} ${decimal(y1 - rad)} c ")
+                    geom.push("${decimal(x)} ${decimal(y + rad)} l ")
+                    geom.push("${decimal(x)} ${decimal(y + rad - k)} ${decimal(x + rad - k)} ${decimal(y)} ${decimal(x + rad)} ${decimal(y)} c h\n")
+                } else {
+                    geom.push("${decimal(x)} ${decimal(y)} ${decimal(w)} ${decimal(h)} re\n")
+                }
             } else {
                 let (cx, cy) = (x + 0.5 * w, y + 0.5 * h)
                 for i in 0..48 {
                     let angle = i.to_f64() * 0.1308996939
                     let (px, py) = (cx + 0.5 * w * std.f64.cos(angle), cy + 0.5 * h * std.f64.sin(angle))
-                    code.push("${decimal(px)} ${decimal(py)} ")
-                    code.push(if i == 0 { "m " } else { "l " })
+                    geom.push("${decimal(px)} ${decimal(py)} ")
+                    geom.push(if i == 0 { "m " } else { "l " })
                 }
-                code.push("h\n")
+                geom.push("h\n")
             }
         },
         "polygon" | "polyline" => {
@@ -328,11 +478,12 @@ fn shape_code(v: std.json.Value, g: Geometry) -> str fails { tool_core.Error } {
             let first = true
             for pair in points {
                 let (x, y) = point_data(pair)?
-                code.push("${decimal(x)} ${decimal(y)} ")
-                code.push(if first { "m " } else { "l " })
+                bounds = grow_box(bounds, x, y)
+                geom.push("${decimal(x)} ${decimal(y)} ")
+                geom.push(if first { "m " } else { "l " })
                 first = false
             }
-            if op == "polygon" { code.push("h\n") }
+            if op == "polygon" { geom.push("h\n") }
         },
         "path" => {
             let parts = required(v, "path")?.replace(",", " ").split(" ")
@@ -344,29 +495,46 @@ fn shape_code(v: std.json.Value, g: Geometry) -> str fails { tool_core.Error } {
                 if cmd.is_empty() { continue }
                 let n: u64 = match cmd { "m" | "l" => 2, "c" => 6, "z" => 0, _ => fail tool_core.error("A path uses M, L, C or Z.") }
                 if pos + n > parts.len() { fail tool_core.error("Incomplete path segment.") }
+                let vals: Vec<f64> = []
                 for i in pos..pos + n {
                     let x = std.num.parse_f64(parts[i]) ?? 1e20
                     if !drawing.is_finite(x) || std.f64.abs(x) > 1e6 { fail tool_core.error("Invalid path operand.") }
-                    code.push("${decimal(x)} ")
+                    vals.push(x)
+                    geom.push("${decimal(x)} ")
+                }
+                let j: u64 = 0
+                while j + 1 < vals.len() {
+                    bounds = grow_box(bounds, vals[j], vals[j + 1])
+                    j += 2
                 }
                 pos += n
-                code.push(if cmd == "z" { "h " } else { "$cmd " })
+                geom.push(if cmd == "z" { "h " } else { "$cmd " })
             }
         },
         _ => fail tool_core.error("Unknown drawing kind '$op'."),
     }
+    let angle = scalar(v, "rotate", 0.0)
+    let rot_code = if angle != 0.0 && bounds is .Some(b) {
+        rotate_matrix(angle, (b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5).code()
+    } else { "" }
+    let base_alpha = std.f64.clamp(scalar(v, "opacity", 1.0), 0.0, 1.0)
+    let fill_alpha = base_alpha * std.f64.clamp(scalar(v, "fill_opacity", 1.0), 0.0, 1.0)
+    let stroke_alpha = base_alpha * std.f64.clamp(scalar(v, "stroke_opacity", 1.0), 0.0, 1.0)
+    let gs = d.alpha_state(page, fill_alpha, stroke_alpha)?
+    let code = "q ${g.pdf.code()}$clip_code$rot_code$gs${pdf_color(fill)} rg ${pdf_color(pen)} RG $thick w\n$cap_code$join_code$dash_code$geom"
     code.push(if filled && edged { " B Q\n" } else if filled { " f Q\n" } else { " S Q\n" })
-    code
+    d.wrap_layer(page, layer, code)?
 }
 
 fn Book.draw(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
     let i = d.page(a)?
     let page = d.pages[i]
     let g = d.geometry(page)?
+    let default_layer = d.layer_arg(a)?
     let one: Vec<std.json.Value> = if args_present(a, "shapes") { require_list(a, "shapes", 200)? } else { [a.clone()] }
     let code = ""
     for shape in one {
-        code.push(shape_code(shape, g)?)
+        code.push(d.shape_code(page, shape, g, default_layer)?)
         if code.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
     }
     d.overlay(page, code, flag(a, "under", false))?

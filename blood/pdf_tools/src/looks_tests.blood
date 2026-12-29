@@ -68,3 +68,75 @@ test "filling a form leaves the look of its fields alone" {
     assert code.contains("0.2 0.4 1 rg") && code.contains("0.6 0.6 0.6 RG") && code.contains("0 0 1 rg") && code.contains("/F1 9 Tf") && code.contains("${win_text("Hello")?} Tj")
     assert d.tag(box, "AS") == "Yes" && d.look_code(box, "Yes")? == drawn
 }
+
+test "add_image handles rotate, opacity and layer and rejects unsupported flags" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Img")?)?
+        let _ = d.layers("add_layer", example_args(r#"{"name":"art"}"#))?
+        let files = Inputs {}
+        let pic = drawing.Picture { width: 2, height: 1, rgba: [1, 2, 3, 255, 4, 5, 6, 255] }
+        files.files.insert("logo.png", png(pic)?)
+        assert (try d.content("add_image", example_args(r#"{"page":1,"rect":[10,10,30,20],"path":"logo.png","src_page":1}"#), files)).is_err()
+        assert (try d.content("add_image", example_args(r#"{"page":1,"rect":[10,10,30,20],"path":"logo.png","locked":true}"#), files)).is_err()
+        assert (try d.content("add_image", example_args(r#"{"page":1,"rect":[10,10,30,20],"path":"logo.png","static":true}"#), files)).is_err()
+        assert (try d.content("add_image", example_args(r#"{"page":1,"rect":[10,10,30,20],"path":"logo.png","layer":"missing"}"#), files)).is_err()
+        let _ = d.content("add_image", example_args(r#"{"page":1,"rect":[10,10,30,20],"path":"logo.png","rotate":90,"opacity":0.5,"layer":"art"}"#), files)?
+        let back = open_pdf(d.write()?)?
+        let page = back.pages[0]
+        let code = std.text.from_utf8_lossy(back.contents(page)?)
+        assert code.contains("/OC /") && code.contains(" BDC\n") && code.contains("EMC\n") && code.contains(" gs\n")
+        let res = back.inherited(page, "Resources")?
+        let states = back.dict_values(back.get(res, "ExtGState"))
+        assert states.len() == 1 && back.at(states[0], "ca", 1.0) == 0.5
+        assert back.dict_values(back.get(res, "Properties")).len() == 1
+        let s = back.scene(page)?
+        assert s.images.len() == 1 && s.images[0].matrix.b != 0.0
+    }
+}
+
+test "stamp expands placeholders, selects standard fonts and assigns layers" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Base")?)?
+        let files = Inputs {}
+        let _ = d.page_ops("duplicate", example_args(r#"{"pages":"1"}"#), files)?
+        let _ = d.layers("add_layer", example_args(r#"{"name":"wm"}"#))?
+        assert (try d.content("stamp", example_args(r#"{"text":"Bad","font":"Symbol"}"#), files)).is_err()
+        assert (try d.content("stamp", example_args(r#"{"text":"Bad","layer":"missing"}"#), files)).is_err()
+        let _ = d.content("stamp", example_args(r#"{"file":"dir/report.pdf","text":"P{page}/{pages} {file}","font":"Times-Bold","font_size":10,"layer":"wm"}"#), files)?
+        let _ = d.content("add_text", example_args(r#"{"page":1,"at":[10,10],"text":"{page}","font":"Courier","font_size":8}"#), files)?
+        let back = open_pdf(d.write()?)?
+        let t1 = back.page_text(back.pages[0])?
+        let t2 = back.page_text(back.pages[1])?
+        assert t1.contains("P1/2 report.pdf") && t1.contains("{page}")
+        assert t2.contains("P2/2 report.pdf")
+        let res = back.inherited(back.pages[0], "Resources")?
+        let fonts = [back.tag(f, "BaseFont") for f in back.dict_values(back.get(res, "Font"))]
+        assert fonts.contains("Times-Bold") && fonts.contains("Courier")
+        let code = std.text.from_utf8_lossy(back.contents(back.pages[0])?)
+        assert code.contains("/OC /") && code.contains(" BDC\n") && code.contains("EMC\n")
+    }
+}
+
+test "draw applies radius, dash, cap, join, opacities, rotate and layer" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Draw")?)?
+        let files = Inputs {}
+        let _ = d.layers("add_layer", example_args(r#"{"name":"shapes"}"#))?
+        assert (try d.content("draw", example_args(r#"{"page":1,"kind":"line","from":[1,1],"to":[9,9],"radius":2}"#), files)).is_err()
+        assert (try d.content("draw", example_args(r#"{"page":1,"kind":"line","from":[1,1],"to":[9,9],"dash_phase":1}"#), files)).is_err()
+        assert (try d.content("draw", example_args(r#"{"page":1,"kind":"line","from":[1,1],"to":[9,9],"cap":"flat"}"#), files)).is_err()
+        assert (try d.content("draw", example_args(r#"{"page":1,"kind":"line","from":[1,1],"to":[9,9],"join":"sharp"}"#), files)).is_err()
+        let _ = d.content("draw", example_args(r##"{"page":1,"layer":"shapes","shapes":[{"kind":"rect","rect":[10,10,50,30],"radius":4,"fill":"#ff0000","stroke":"#000000","dash":"4,2","dash_phase":1,"cap":"round","join":"bevel","opacity":0.5,"fill_opacity":0.5,"stroke_opacity":0.8,"rotate":30}]}"##), files)?
+        let back = open_pdf(d.write()?)?
+        let page = back.pages[0]
+        let code = std.text.from_utf8_lossy(back.contents(page)?)
+        assert code.contains(" c ") && code.contains("[4 2] 1 d\n") && code.contains("1 J\n") && code.contains("2 j\n")
+        assert code.contains(" gs\n") && code.contains("/OC /") && code.contains(" BDC\n") && code.contains("EMC\n")
+        let res = back.inherited(page, "Resources")?
+        let states = back.dict_values(back.get(res, "ExtGState"))
+        assert states.len() == 1
+        assert std.f64.abs(back.at(states[0], "ca", 0.0) - 0.25) < 0.001
+        assert std.f64.abs(back.at(states[0], "CA", 0.0) - 0.4) < 0.001
+        assert back.dict_values(back.get(res, "Properties")).len() == 1
+    }
+}

@@ -28,13 +28,35 @@ fn Book.resource(mut d: Book, page: u64, kind: str, item: u64) -> str fails { to
     key
 }
 
-fn Book.standard_font(mut d: Book, page: u64) -> str fails { tool_core.Error } {
+fn standard_font_name(name: str) -> Option<str> {
+    match std.text.lower(name.trim()) {
+        "helvetica" => .Some("Helvetica"),
+        "helvetica-bold" => .Some("Helvetica-Bold"),
+        "helvetica-oblique" => .Some("Helvetica-Oblique"),
+        "helvetica-boldoblique" => .Some("Helvetica-BoldOblique"),
+        "times-roman" => .Some("Times-Roman"),
+        "times-bold" => .Some("Times-Bold"),
+        "times-italic" => .Some("Times-Italic"),
+        "times-bolditalic" => .Some("Times-BoldItalic"),
+        "courier" => .Some("Courier"),
+        "courier-bold" => .Some("Courier-Bold"),
+        "courier-oblique" => .Some("Courier-Oblique"),
+        "courier-boldoblique" => .Some("Courier-BoldOblique"),
+        _ => .None,
+    }
+}
+
+fn Book.standard_font_named(mut d: Book, page: u64, base: str) -> str fails { tool_core.Error } {
     let font = d.link()
     d.put_name(font, "Type", "Font")
     d.put_name(font, "Subtype", "Type1")
-    d.put_name(font, "BaseFont", "Helvetica")
+    d.put_name(font, "BaseFont", base)
     d.put_name(font, "Encoding", "WinAnsiEncoding")
     d.resource(page, "Font", font)?
+}
+
+fn Book.standard_font(mut d: Book, page: u64) -> str fails { tool_core.Error } {
+    d.standard_font_named(page, "Helvetica")?
 }
 
 /// PDF strings in dictionaries can be Unicode. A string shown with WinAnsi must use

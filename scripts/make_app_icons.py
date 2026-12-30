@@ -209,9 +209,14 @@ def icon_composer() -> None:
         "agent": f'<path d="M{m.right - 2 * r} {m.bottom}a{r} {r} 0 0 0 {2 * r} 0z"/>',
     }
     light, dark = apple(LIGHT), apple(DARK)
+    # The clear and tinted styles keep only how bright a part is, on dark ground, where the dark desk would vanish.
+    tinted = {"person": 0.62, "desk": 1.0, "agent": 0.78}
 
     def fills(name: str) -> list[dict[str, object]]:
-        return [{"value": light[name]}, {"appearance": "dark", "value": dark[name]}]
+        found: list[dict[str, object]] = [{"value": light[name]}, {"appearance": "dark", "value": dark[name]}]
+        if name in tinted:
+            found.append({"appearance": "tinted", "value": {"solid": f"extended-gray:{tinted[name]:.5f},1.00000"}})
+        return found
 
     (folder / "Assets").mkdir(parents=True, exist_ok=True)
     layers = []

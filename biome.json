@@ -20,6 +20,7 @@
       "!!skills",
       "!!src/generated",
       "!!.rune-pin.json",
+      "!!**/*.icon",
       "!!crates/cowork-protocol/src/ws_jsonrpc_schema.json",
       "!!crates/*/tests/fixtures/interop",
       "!!crates/cowork-harness/tests/fixtures/conversation_import_parity",

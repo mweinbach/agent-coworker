@@ -27,6 +27,12 @@
               "value": {
                 "solid": "srgb:0.22745,0.54902,0.60784,1.00000"
               }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-gray:0.62000,1.00000"
+              }
             }
           ],
           "glass": true,
@@ -45,6 +51,12 @@
               "value": {
                 "solid": "srgb:0.96471,0.92549,0.87843,1.00000"
               }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-gray:1.00000,1.00000"
+              }
             }
           ],
           "glass": true,
@@ -62,6 +74,12 @@
               "appearance": "dark",
               "value": {
                 "solid": "srgb:0.87843,0.62745,0.43922,1.00000"
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-gray:0.78000,1.00000"
               }
             }
           ],

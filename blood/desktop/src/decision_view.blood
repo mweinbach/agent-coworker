@@ -151,12 +151,9 @@ priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32
     if d.sent { receipt(mut v,p); return }
     let ready = s.can_answer(d)
     let last = d.step+1 == count
-    let look = v.style(ui.Style {
-        bg: .Some(p.soft), radius: 8.0, color: .Some(if s.answer.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
-        pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
-    })
+    let spec = field_style(mut v,p,s.answer.value == "")
     if ask.secret { secret_field(s,mut v,p,SECRET_ANSWER,"Password",room,if ready { .Some(.Answer(d.ticket,if last { .Send } else { .Next })) } else { .None }) }
-    else { v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field) }
+    else { v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,spec,answer_field) }
     if ready { v.on_key(.Enter,ui.Mods {},.Answer(d.ticket,if last { .Send } else { .Next })) }
     v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         if d.step > 0 { action(mut v,p,"back","Back",.Muted,.Answer(d.ticket,.Back),.Small) }

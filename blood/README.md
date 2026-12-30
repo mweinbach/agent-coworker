@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `html`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `walk`, `watch`, `yaml` and `zip` packages from the same Blood release in `pkg/` (in a single archive pass, cached under `${XDG_CACHE_HOME:-$HOME/.cache}/cowork-blood/pkg-v<ver>`). It also runs `config_core/embed.sh`, `prompts/embed.sh`, `builtin_files/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh` in parallel, skipping unchanged outputs. Re-running `update.sh` skips the installer when `blood update --check` is already current, and skips re-downloading `pkg/` when the version matches. Pass `--no-toolchain` to keep the currently installed compiler without updating `~/.blood/default`, or `--force` to refresh everything. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `html`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `walk`, `watch`, `yaml` and `zip` packages from the same Blood release in `pkg/` (in a single archive pass, cached under `${XDG_CACHE_HOME:-$HOME/.cache}/cowork-blood/pkg-v<ver>`). It also runs `config_core/embed.sh`, `prompts/embed.sh`, `builtin_files/embed.sh`, `drawing_fonts/embed.sh` and `desktop_kit/embed.sh` in parallel, skipping unchanged outputs. Re-running `update.sh` skips the installer when `blood update --check` is already current, and skips re-downloading `pkg/` when the version matches. Pass `--no-toolchain` to keep the currently installed compiler without updating `~/.blood/default`, or `--force` to refresh everything. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 In a fresh git worktree (especially when other agents share `~/.blood`), run `blood/bootstrap-worktree.sh` instead: it copies `pkg/`, `vendor/`, `package.lock`, and the generated embedded files from the primary checkout via APFS clonefile/reflink without touching `~/.blood/default`, and falls back to `update.sh --no-toolchain` if the primary checkout is not populated yet.
 
@@ -30,7 +30,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 
 Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory and concurrent `blood test` processes contend on `~/.cache/blood/v1` (slower than sequential). `./check.sh test --shard 2/8` runs the second of eight parts. CI runs the parts side by side (eight on Linux, five on macOS), passing `--skip-tag manual` so opt-in tests that require a prebuilt sidecar binary, `COWORK_WRITE_INTEROP_FIXTURE=1`, or local host fonts are skipped explicitly instead of returning early as passes. Parts are packed by measured compile time in `test_costs.txt` (test-file line count stacked `server/` with other long compiles into a 29-minute part while another part finished in 8 minutes). Do not pass a package folder (`blood test <pkg>/`), `src/lib.blood`, or `--all-reaching` during focused runs: Blood then compiles every reverse-dep of that package (use `./check.sh test --pkg <pkg>` instead).
 
-`.blood/` is the compiler's legacy local store; Blood 0.0.28 stores its workspace and object cache under `BLOOD_CACHE_DIR` (when set) or `${XDG_CACHE_HOME:-~/.cache}/blood`. When running `blood` under an isolated `HOME` (such as `env -i HOME=...`), forward `BLOOD_CACHE_DIR` (if set) and `XDG_CACHE_HOME` so it reuses the shared cache instead of compiling cold. `blood build` defaults to `--release` while `blood test` defaults to `--dev`; pass `--dev` to local smoke builds to reuse the test object cache, and pass `--failed` or `-x` while iterating on failing tests. `vendor/`, `pkg/`, `config_core/src/bundled.blood`, `prompts/src/bundled.blood`, `builtin_files/src/bundled.blood`, `drawing_fonts/src/noto_sans.blood`, and `desktop/src/inter.blood` come from `update.sh`. Git ignores all of them. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
+`.blood/` is the compiler's legacy local store; Blood 0.0.28 stores its workspace and object cache under `BLOOD_CACHE_DIR` (when set) or `${XDG_CACHE_HOME:-~/.cache}/blood`. When running `blood` under an isolated `HOME` (such as `env -i HOME=...`), forward `BLOOD_CACHE_DIR` (if set) and `XDG_CACHE_HOME` so it reuses the shared cache instead of compiling cold. `blood build` defaults to `--release` while `blood test` defaults to `--dev`; pass `--dev` to local smoke builds to reuse the test object cache, and pass `--failed` or `-x` while iterating on failing tests. `vendor/`, `pkg/`, `config_core/src/bundled.blood`, `prompts/src/bundled.blood`, `builtin_files/src/bundled.blood`, `drawing_fonts/src/noto_sans.blood`, and `desktop_kit/src/inter.blood` come from `update.sh`. Git ignores all of them. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 
 ## Packages
 
@@ -155,6 +155,8 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `server/` | `server` | `crates/cowork-server/` | Harness, approved tool and provider programs, browser RPC, workspaces and paired-device events |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
 | `native_shell/` | `native_shell` | `crates/cowork-desktop/` | Files dropped on a window, where a window is, the menu bar of macOS, the tray icon, and files and pictures on the Linux clipboard. `ui` has none of these. AppKit on macOS, Win32 on Windows, XCB and D-Bus on Linux, where both are optional |
+| [`desktop_kit/`](desktop_kit/README.md) | `desktop_kit` | `crates/cowork-desktop/src/views/base/` | Shared UI kit: theme tokens, typography, Lucide icons and reusable controls used by both the desktop and the UI gallery |
+| `cowork-ui-gallery/` | `cowork-ui-gallery` | New | Runnable gallery of every shared desktop element: `blood run cowork-ui-gallery` |
 | `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |
 | `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
 | `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |
@@ -332,6 +334,18 @@ Use `thread/hydrate` with `includeTurns: true` to read a snapshot, turns and `jo
 
 The journal replays the resolution of a decision. A second client can answer only after it has subscribed to that thread and received the still-open request. The first answer settles it. A question waits until somebody answers it or stops the turn, also when nobody is connected. Questions of a subagent are declined when the socket that started them is gone. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 1000, usually 100). These changes persist in the separate home.
 
+## Try the UI gallery
+
+From `blood/`, run the shared UI kit in its own window:
+
+```sh
+blood run cowork-ui-gallery
+blood run cowork-ui-gallery -- --list-pages
+blood run cowork-ui-gallery -- --page controls --theme light --snap /tmp/gallery.png
+```
+
+The gallery depends only on `desktop_kit`, not on the desktop app. It shows every shared button, field, toggle, badge, notice, setting row, navigation row, activity indicator, icon and paint token from the same controls the desktop uses. Edit `desktop_kit/src/controls.blood` or `desktop_kit/src/theme.blood` and the gallery and desktop both pick up the change.
+
 ## Try the Blood desktop
 
 For hot reload of the Blood desktop and Blood server together, run `bun run dev` from the repository root (see [Hot reload](desktop/README.md#hot-reload-bun-run-dev); `bun run dev:rust` switches back to the Rust desktop).
@@ -388,7 +402,7 @@ config_core/embed.sh
 
 `drawing_fonts/embed.sh` writes Noto Sans into `drawing_fonts/src/noto_sans.blood` in the same way. The fonts come from the crate `ttf-noto-sans`, and the script checks them. A new checkout needs it once.
 
-`desktop/embed.sh` writes the interface's font, Inter, from `desktop/fonts` into `desktop/src/inter.blood`. Run it once in a new checkout, and again after you change a font.
+`desktop_kit/embed.sh` writes the interface's font, Inter, from `desktop_kit/fonts` into `desktop_kit/src/inter.blood`. Run it once in a new checkout, and again after you change a font.
 
 ## Change the protocol
 

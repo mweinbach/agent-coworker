@@ -3,9 +3,6 @@
 /// a cell for each. A step opens in place to its command, change or data.
 namespace desktop
 
-/// The size of these lines.
-fn Paint.trace(p: Paint, ink: ui.Color) -> Type { Type { height: 22.0, ink } }
-
 /// The words of one line: what was done, to what, how it went and how many lines changed.
 struct TraceLine { verb: str, object: str = "", after: str = "", status: str = "", added: u64 = 0, removed: u64 = 0 }
 
@@ -41,39 +38,6 @@ priv fn trace_words(mut v: ui.View<Msg>, p: Paint, line: TraceLine, room: f32) {
 }
 
 priv fn words(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { caption(mut v,key,text,ink,15.0,0,false) }
-
-/// The three dots of a turn that works. They take turns to light up and swell a little, like those of someone typing in Messages.
-fn working_dots(mut v: ui.View<Msg>, p: Paint) {
-    let (turn,wheel,wide) = (2.0944f32,60.0f32,4.6f32)
-    let rest = ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.35), caps: ui.CAP_ROUND }
-    // The light is on the rim of a wheel that turns behind the dots, too big to see it move. Two arcs that meet head to
-    // head, each with a fading tail, make it come and go softly. A third of a turn lies between two dots.
-    let light = ui.canvas.StrokeStyle { width: 8.0, ink: p.accent, tail_feather_px: 1.5*wheel*turn, drift: .Spin { rad_per_s: 3.0*turn/1.2 } }
-    let round = v.style(ui.Style { corners: .Circle, clip_children: true })
-    v.row("dots",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, gap: 1.8 }) { mut v =>
-        v.decorative()
-        for i in 0..3 {
-            v.stack("dot-$i",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: wide }, style: round }) { mut v =>
-                v.canvas_static("light",ui.Size { w: wide, h: wide }) { mut c =>
-                    let mid = wide/2.0
-                    c.line(ui.canvas.Pt.new(mid,mid),ui.canvas.Pt.new(mid+0.01,mid),rest)
-                    let at = -turn*i.to_f32()
-                    let hub = ui.canvas.Pt.new(mid,mid+wheel)
-                    c.arc(hub,wheel,at-turn,at,light)
-                    c.arc(hub,wheel,at+turn,at,light)
-                }
-            }
-        }
-    }
-}
-
-/// Before the first step or word of an answer.
-fn working_row(mut v: ui.View<Msg>, p: Paint, about: str) {
-    v.row("working",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
-        working_dots(mut v,p)
-        words(mut v,"word",about,p.dim)
-    }
-}
 
 /// The group that starts in row `head`, `width` wide.
 fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32) {
@@ -246,22 +210,6 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
         if !d.patch.is_empty() { change_view(mut v,p,d,step.state == .Done,step.split,s.row_number(at),wide) }
         if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
         else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(s.row_number(at)))) } }
-    }
-}
-
-/// A small button without a face, flush with the text above it.
-fn quiet_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.dim), hover_color: .Some(p.text), font: font(12.5,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
-    v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
-}
-
-/// A soft button of 26 points, with an icon when `icon` names one.
-fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, icon: str, label: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.edge_strong), pressed_bg: .Some(p.pressed), radius: 6.0 })
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
-        v.on_click(move msg)
-        if icon != "" { symbol(mut v,"icon",icon,12.0,p.text) }
-        caption(mut v,"label",label,p.text,12.5,1,false)
     }
 }
 

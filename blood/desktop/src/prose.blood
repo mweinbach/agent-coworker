@@ -19,10 +19,6 @@ struct Span {
     script: u8 = 0,
 }
 
-/// What a word is, for its colour.
-@derive(Copy,Eq)
-enum Tint { None, Code(TextInk), Dim, Faint, Accent, Good, Warning, Bad, Info }
-
 @derive(Copy, Eq)
 enum Kind { Text, Heading, Item, Check, Code, Quote, Rule, Table, Gen, Diff, Image, Math }
 

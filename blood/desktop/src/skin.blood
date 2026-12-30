@@ -1,0 +1,21 @@
+/// Desktop's adapter from its state and Input enum to the shared `desktop_kit` controls.
+namespace desktop
+
+/// The colours that the user chose, mixed for the window's page.
+fn State.paint(s: State) -> Paint {
+    let p = Paint.theme(Appearance { dark: s.dark, accent: s.accent, contrast: s.is_stark(), lively: s.pages.options.lively })
+    // A small window has no sidebar to stand out from: its page is dark and its bar light.
+    if s.mode is .Quick | .Thread { let page = if s.dark || s.is_stark() { p.well } else { color(0xf5f4f1) }; p.well = p.bg; p.bg = page }
+    p.on(p.bg)
+}
+
+/// A single-line field bound to the desktop Input that owns its text.
+fn field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, f: ui.TextField, input: Input) {
+    let spec = field_style(mut v,p,f.value == "")
+    v.field(key,label,f.value,spec) { move value => .Text { input, value: move value } }
+}
+
+/// A field with a magnifier.
+fn search_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, f: ui.TextField, input: Input) {
+    search_text(mut v,p,key,hint,f.value) { move value => .Text { input, value: move value } }
+}

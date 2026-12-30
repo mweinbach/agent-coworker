@@ -140,13 +140,13 @@ priv fn LivePages.dress(mut l: LivePages, window: u64, p: Paint) needs { native_
     let look = "${p.dark} ${p.shade.id()} ${p.contrast} ${hex(p.bg)}"
     if l.look == look { return }
     l.look = move look
-    l.theme = p.page_theme()
+    l.theme = page_theme(p)
     l.background = hex(p.bg)
     for one in l.all { if one.open { native_shell.System.dress_page(window,one.slot.to_u64(),l.theme,l.background) } }
 }
 
 /// The names that pages know the colours by, see `HTML_RENDER_THEME_GUIDE`.
-fn Paint.page_theme(p: Paint) -> str {
+fn page_theme(p: Paint) -> str {
     let share: f32 = if p.dark { 0.16 } else { 0.10 }
     let on_solid = if p.dark { p.bg } else { p.on_strong }
     let ink_share: f32 = if p.dark { 0.60 } else { 0.55 }

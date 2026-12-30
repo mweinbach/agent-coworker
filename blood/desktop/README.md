@@ -21,6 +21,18 @@ blood build desktop.main --dev -o "$out/cowork-desktop"
 
 Pass `--release` instead of `--dev` when measuring UI performance or keeping a preview build (`blood build` defaults to `--release`; `--dev` reuses `blood test`'s object cache).
 
+### UI gallery
+
+The desktop UI elements come from the shared `desktop_kit` package. To work on them in isolation, run the gallery from `blood/`:
+
+```sh
+blood run cowork-ui-gallery
+blood run cowork-ui-gallery -- --page theme --theme light
+blood run cowork-ui-gallery -- --page buttons --theme dark --snap /tmp/gallery.png
+```
+
+The gallery shows every shared control, token, icon and activity indicator in dark or light theme. `cowork-ui-gallery --list-pages` prints the page keys. It imports `desktop_kit`, not `desktop`, so only the shared kit is compiled.
+
 ### Hot reload (`bun run dev`)
 
 From the repository root, `bun run dev` builds and runs this Blood desktop (`desktop.main`) and its
@@ -29,7 +41,7 @@ keeps the Rust Rune loop):
 
 - **Backend-only edits** rebuild `server.main` (one Blood build at a time) and signal the running window over `instance.activate` (`action: "restart-server"`) to call `restart_when_quiet()`. Sidecars restart in place once chats are quiet; the window stays open and unsent drafts stay in memory.
 - **Desktop or shared-package edits** rebuild `desktop.main` and send `action: "restart"`, which stores preferences and goes through `.Quit` (unsaved work still gets its confirmation prompt). When the old window closes, the dev runner opens the new binary with the same `--home`, so drafts and preferences return.
-- **Asset edits** (`config/`, `prompts/`, `skills/`, `workflows/`, `blood/desktop/fonts/`) re-run the matching `embed.sh` before rebuilding, and manifest edits recompute the package dependency graph.
+- **Asset edits** (`config/`, `prompts/`, `skills/`, `workflows/`, `blood/desktop_kit/fonts/`) re-run the matching `embed.sh` before rebuilding, and manifest edits recompute the package dependency graph.
 - **Scene and headless runs** pass Blood desktop arguments straight through and re-run after every rebuild:
 
   ```sh
@@ -403,8 +415,8 @@ scene can be captured at another size for an independent visual review.
 background or accessible name, an icon name is unknown, or a control lies under
 the macOS window buttons. Add `--chrome` to a capture to draw those buttons.
 
-Icons come from Lucide. Edit the list in `make-icons.mjs`, then run
-`bun blood/desktop/make-icons.mjs` to regenerate `src/icon_paths.blood`.
+Icons come from Lucide. Edit the list in `desktop_kit/make-icons.mjs`, then run
+`bun blood/desktop_kit/make-icons.mjs` to regenerate `desktop_kit/src/icon_paths.blood`.
 
 `--monkey SCENE SEED STEPS [log]` plays random clicks, drags, keys, text and new
 window sizes in a scene, all from the number SEED, so that whatever breaks can be

@@ -1,0 +1,636 @@
+/// Cowork's interactive UI gallery. Every element here is the shared `desktop_kit`
+/// implementation used by the desktop app, not a gallery-only copy.
+namespace cowork_ui_gallery
+
+@derive(Copy,Eq)
+enum Page { Theme, Type, Buttons, Controls, Inputs, Feedback, Rows, Navigation, Activity, Icons }
+
+@derive(Eq)
+enum Msg {
+    Page(Page), Dark(bool), Accent(desktop.Accent), Contrast(bool), Lively(bool),
+    Switch(bool), Seg(u64), Tick(bool), TickCan(bool), Search(str), Name(str), Note(str), Pick, Action(str),
+}
+
+struct GalleryState {
+    dark: bool = true,
+    accent: desktop.Accent = .BurntOrange,
+    contrast: bool = false,
+    lively: bool = true,
+    page: Page = .Theme,
+    switch_on: bool = true,
+    choice: u64 = 0,
+    ticked: bool = true,
+    tick_can: bool = true,
+    search: str = "",
+    name: str = "Ada Lovelace",
+    note: str = "Shared UI kit",
+    pick: u64 = 0,
+    last: str = "Try a control",
+}
+
+const PAGES: [(Page,str,str); 10] = [
+    (.Theme,"Theme & Paint","palette"),
+    (.Type,"Typography","type"),
+    (.Buttons,"Buttons","square-check"),
+    (.Controls,"Toggles & Choices","sliders-horizontal"),
+    (.Inputs,"Fields & Inputs","pencil"),
+    (.Feedback,"Badges & Feedback","info"),
+    (.Rows,"Settings & Rows","list"),
+    (.Navigation,"Navigation","panel-left"),
+    (.Activity,"Activity","activity"),
+    (.Icons,"Icons","shapes"),
+]
+
+const PICKS: [str; 4] = ["Automatic","Fast","Thorough","Custom"]
+
+fn page_title(page: Page) -> str {
+    match page {
+        .Theme => "Theme & Paint", .Type => "Typography", .Buttons => "Buttons",
+        .Controls => "Toggles & Choices", .Inputs => "Fields & Inputs",
+        .Feedback => "Badges & Feedback", .Rows => "Settings & Rows",
+        .Navigation => "Navigation", .Activity => "Activity", .Icons => "Icons",
+    }
+}
+
+fn page_key(page: Page) -> str {
+    match page {
+        .Theme => "theme", .Type => "type", .Buttons => "buttons", .Controls => "controls",
+        .Inputs => "inputs", .Feedback => "feedback", .Rows => "rows",
+        .Navigation => "navigation", .Activity => "activity", .Icons => "icons",
+    }
+}
+
+fn page_about(page: Page) -> str {
+    match page {
+        .Theme => "Paint, accents, contrast and motion preferences.",
+        .Type => "Shared type scale, labels, paragraphs and captions.",
+        .Buttons => "Actions, icon actions and icon-only glyph buttons.",
+        .Controls => "Switches, segmented pickers, check rows and mark tiles.",
+        .Inputs => "Search, text entries and select triggers.",
+        .Feedback => "Badges, dots, notices, tiles, metric cards and empty states.",
+        .Rows => "Setting rows, item rows, monograms and wrapped name marks.",
+        .Navigation => "Text and icon navigation rows, dividers and hairlines.",
+        .Activity => "Working dots, thinking orbs and the shared spinner.",
+        .Icons => "The shared Lucide outline set at interface sizes.",
+    }
+}
+
+fn accent_at(accent: desktop.Accent) -> u64 { match accent { .KhakiSand => 0, .OchreAmber => 1, .BurntOrange => 2 } }
+
+fn theme_paint(s: GalleryState) -> desktop.Paint {
+    let raw = desktop.Paint.theme(desktop.Appearance { dark: s.dark, accent: s.accent, contrast: s.contrast, lively: s.lively })
+    raw.on(raw.bg)
+}
+
+fn update(mut s: GalleryState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Page(page) => s.page = page,
+        .Dark(on) => { s.dark = on; s.last = if on { "Theme: Dark" } else { "Theme: Light" } }
+        .Accent(accent) => { s.accent = accent; s.last = "Accent: ${accent.label()}" }
+        .Contrast(on) => { s.contrast = on; s.last = if on { "Contrast: High" } else { "Contrast: Standard" } }
+        .Lively(on) => { s.lively = on; s.last = if on { "Motion: Lively" } else { "Motion: Calm" } }
+        .Switch(on) => { s.switch_on = on; s.last = if on { "Switch: On" } else { "Switch: Off" } }
+        .Seg(at) => { s.choice = at; s.last = "Segment: ${at+1}" }
+        .Tick(on) => { s.ticked = on; s.last = if on { "Checked" } else { "Unchecked" } }
+        .TickCan(on) => s.tick_can = on,
+        .Search(text) => s.search = move text,
+        .Name(text) => s.name = move text,
+        .Note(text) => s.note = move text,
+        .Pick => { s.pick = (s.pick+1)%PICKS.len(); s.last = "Selected ${PICKS[s.pick]}" }
+        .Action(word) => s.last = move word,
+    }
+}
+
+fn showcase(mut v: ui.View<Msg>, p: desktop.Paint, key: str, title: str, about: str, body: (mut ui.View<Msg>, desktop.Paint) -> ()) {
+    let inner = p.on(p.panel)
+    let frame = desktop.outlined_surface(mut v,p,p.panel,p.edge,12.0)
+    v.col(key,ui.Box { style: frame, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("head",ui.Box { gap: 2.0 }) { mut v =>
+            desktop.line(mut v,title,p.text,14.0,1)
+            if about != "" { desktop.page_note(mut v,"about",about,p.dim) }
+        }
+        body(mut v,inner)
+    }
+}
+
+fn sidebar(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    v.col("sidebar",ui.Box { w: .Fixed { pt: 264.0 }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 14.0, bottom: 12.0 } }) { mut v =>
+        v.row("brand",ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            desktop.tile(mut v,p,"logo","shapes",.Accent)
+            v.col("words",ui.Box { gap: 0.0 }) { mut v =>
+                desktop.caption(mut v,"title","UI Gallery",p.text,15.0,2,true)
+                desktop.caption(mut v,"sub","desktop_kit",p.dim,12.0,0,true)
+            }
+        }
+        desktop.spacer(mut v,"gap",6.0)
+        v.scroll("pages",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for (page,label,icon) in PAGES {
+                desktop.nav_icon(mut v,p,label,icon,label,s.page == page,Msg.Page(page))
+            }
+        }
+        desktop.hairline(mut v,"theme-rule",p)
+        desktop.spacer(mut v,"above-theme",6.0)
+        v.col("theme",ui.Box { gap: 6.0 }) { mut v =>
+            desktop.caption(mut v,"theme-label","THEME",p.faint,11.0,1,true)
+            desktop.segments(mut v,p,"look",["Dark","Light"],if s.dark { 0 } else { 1 }) { i => Msg.Dark(i == 0) }
+            desktop.segments(mut v,p,"accent",["Sand","Amber","Orange"],accent_at(s.accent)) { i => Msg.Accent(desktop.ACCENTS[i]) }
+            v.row("contrast",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                desktop.caption(mut v,"label","High contrast",p.dim,13.0,0,true)
+                desktop.switch(mut v,p,"contrast","High contrast",s.contrast,Msg.Contrast(!s.contrast))
+            }
+            v.row("lively",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                desktop.caption(mut v,"label","Lively motion",p.dim,13.0,0,true)
+                desktop.switch(mut v,p,"lively","Lively motion",s.lively,Msg.Lively(!s.lively))
+            }
+        }
+    }
+}
+
+fn look_icon(s: GalleryState) -> str { if s.dark { "sun" } else { "moon" } }
+fn look_word(s: GalleryState) -> str { if s.dark { "light" } else { "dark" } }
+
+fn topbar(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    v.row("top",ui.Box { h: .Fixed { pt: 58.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 24.0, right: 20.0 } }) { mut v =>
+        v.col("title",ui.Box { gap: 1.0 }) { mut v =>
+            desktop.caption(mut v,"name",page_title(s.page),p.text,16.0,1,true)
+            desktop.caption(mut v,"about",page_about(s.page),p.dim,12.0,0,true)
+        }
+        v.space()
+        desktop.badge(mut v,p,"last",s.last,.Plain)
+        desktop.glyph(mut v,p,"look",look_icon(s),"Switch to ${look_word(s)} theme",false,Msg.Dark(!s.dark))
+    }
+}
+
+fn draw(s: GalleryState, mut v: ui.View<Msg>) {
+    let p = theme_paint(s)
+    let ground = desktop.fill(mut v,p.bg)
+    v.row("gallery",ui.Box { h: .Fill, style: ground }) { mut v =>
+        sidebar(s,mut v,p.on(p.well))
+        desktop.divider(mut v,p)
+        v.col("main",ui.Box { h: .Fill }) { mut v =>
+            topbar(s,mut v,p)
+            desktop.hairline(mut v,"under-top",p)
+            v.scroll("page-${page_key(s.page)}",ui.Box { h: .Fill }) { mut v =>
+                v.row("center",ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 18.0, bottom: 32.0 } }) { mut v =>
+                    v.col("column",ui.Box { max_w: 920.0, gap: 16.0 }) { mut v =>
+                        match s.page {
+                            .Theme => theme_page(s,mut v,p)
+                            .Type => type_page(s,mut v,p)
+                            .Buttons => buttons_page(s,mut v,p)
+                            .Controls => controls_page(s,mut v,p)
+                            .Inputs => inputs_page(s,mut v,p)
+                            .Feedback => feedback_page(s,mut v,p)
+                            .Rows => rows_page(s,mut v,p)
+                            .Navigation => navigation_page(s,mut v,p)
+                            .Activity => activity_page(s,mut v,p)
+                            .Icons => icons_page(s,mut v,p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn theme_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Theme", "Shared colours, accent seeds and surface washes from desktop_kit.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"accents","Accent seeds","The three Cowork accents, with their light, dark and high-contrast values.", { mut v, q =>
+        v.row("rows",ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..desktop.ACCENTS.len() {
+                let accent = desktop.ACCENTS[i]
+                let chosen = accent == s.accent
+                let look = v.style(ui.Style { bg: .Some(if chosen { q.select } else { ui.Color.clear() }), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 8.0 })
+                v.row("accent-$i",ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0), style: look }) { mut v =>
+                    v.on_click(Msg.Accent(accent))
+                    let dot = v.style(ui.Style { bg: .Some(accent.swatch(q)), corners: .Circle, border: .Some(q.edge), border_w: 1.0 })
+                    v.rect("swatch",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: dot })
+                    v.col("words",ui.Box { gap: 0.0 }) { mut v =>
+                        desktop.caption(mut v,"label",accent.label(),q.text,14.0,1,true)
+                        desktop.caption(mut v,"note",accent.id(),q.faint,11.0,0,true)
+                    }
+                }
+                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+            }
+        }
+    })
+    showcase(mut v,p,"tokens","Paint tokens","Every colour in Paint, recomputed for the current surface and accent.", { mut v, q =>
+        let tokens: [(str,ui.Color); 30] = [
+            ("bg",q.bg),("well",q.well),("panel",q.panel),("rim",q.rim),("text",q.text),
+            ("dim",q.dim),("faint",q.faint),("accent",q.accent),("strong",q.strong),("send",q.send),
+            ("hover",q.hover),("select",q.select),("soft",q.soft),("pressed",q.pressed),("input",q.input),
+            ("popup",q.popup),("hairline",q.hairline),("edge",q.edge),("edge_strong",q.edge_strong),("accent_soft",q.accent_soft),
+            ("focus",q.focus),("send_hover",q.send_hover),("green",q.green),("danger",q.danger),("warning",q.warning),
+            ("info",q.info),("on_strong",q.on_strong),("scrim",q.scrim),("code",q.code),("marked",q.marked),
+        ]
+        let cols: u64 = 5
+        for r in 0..(tokens.len()+cols-1)/cols {
+            v.row("swatch-row-$r",ui.Box { gap: 10.0 }) { mut v =>
+                for c in 0..cols {
+                    let i = r*cols+c
+                    if i < tokens.len() {
+                        let (name,ink) = tokens[i]
+                        v.col("swatch-$i",ui.Box { gap: 4.0 }) { mut v =>
+                            let chip = v.style(ui.Style { bg: .Some(ink), radius: 6.0, border: .Some(q.edge), border_w: 1.0 })
+                            v.rect("chip",ui.Box { h: .Fixed { pt: 26.0 }, style: chip })
+                            desktop.caption(mut v,"name",name,q.dim,12.0,0,true)
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn type_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Typography", "One Inter family with a serif display face, shared sizes and line helpers.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"display","Display & headings","Use line for single lines and paragraph for wrapped body copy.", { mut v, q =>
+        desktop.line(mut v,"What should we work on?",q.text,30.0,desktop.FACE_DISPLAY)
+        desktop.line(mut v,"Section heading",q.text,21.0,1)
+        desktop.line(mut v,"Row title",q.text,15.0,1)
+        desktop.line(mut v,"Body copy at 14 points",q.text,14.0,0)
+        desktop.line(mut v,"Muted caption",q.dim,13.0,0)
+        desktop.page_note(mut v,"note","page_note is the small 12pt form copy.",q.faint)
+    })
+    showcase(mut v,p,"paragraphs","Paragraphs & captions","page_text wraps at the column width; middle_text centres short empty-state copy.", { mut v, q =>
+        desktop.paragraph(mut v,"para","Cowork keeps its controls in one shared kit so a change to a switch, button, badge or setting row lands in every screen at once. The gallery renders those same controls directly.",q.text,14.0,0)
+        desktop.page_text(mut v,"page","page_text: running text of 14 points with a 20-point line.",q.dim)
+        desktop.hairline(mut v,"rule",q)
+        desktop.middle_text(mut v,"middle","middle_text centres a short line within the column.",q.dim,320.0)
+        desktop.caption(mut v,"cap","caption: centred on capitals",q.text,14.0,1,false)
+        desktop.field_name(mut v,q,"field-label","field_name")
+        desktop.labelled(mut v,q,"labelled","labelled group") { mut v => desktop.caption(mut v,"inside","A labelled form row.",q.dim,13.0,0,true) }
+    })
+}
+
+fn buttons_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Buttons", "Tones, sizes, disabled states, icons and icon-only glyph controls.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"tones","Action tones","action and action_icon use the shared tone styles and height scale.", { mut v, q =>
+        let tones: [(str,desktop.Tone); 7] = [
+            ("Primary",desktop.Tone.Primary),("Soft",desktop.Tone.Soft),("Danger",desktop.Tone.Danger),
+            ("Border",desktop.Tone.Border),("Quiet",desktop.Tone.Quiet),("Accent",desktop.Tone.Accent),("Muted",desktop.Tone.Muted),
+        ]
+        v.row("regular",ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..tones.len() {
+                let (label,tone) = tones[i]
+                desktop.action(mut v,q,"tone-$i",label,tone,Msg.Action("Pressed $label"))
+            }
+        }
+        v.row("small",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..tones.len() {
+                let (label,tone) = tones[i]
+                desktop.action(mut v,q,"small-$i",label,tone,Msg.Action("Pressed small $label"),.Small)
+            }
+        }
+        v.row("icons",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            desktop.action_icon(mut v,q,"back","arrow-left","Back",.Soft,Msg.Action("Back"))
+            desktop.action_icon(mut v,q,"add","plus","Add folder",.Primary,Msg.Action("Add folder"))
+            desktop.action_icon(mut v,q,"next","chevron-right","Continue",.Soft,Msg.Action("Continue"),.Regular,true)
+            desktop.action_icon(mut v,q,"small-add","plus","Small",.Border,Msg.Action("Small icon"),.Small)
+            desktop.action_off(mut v,q,"off","Disabled action",.Primary)
+            desktop.press(mut v,q,"press-on","check","press enabled",.Soft,true,Msg.Action("Pressed press"))
+            desktop.press(mut v,q,"press-off","lock","press disabled",.Primary,false,Msg.Action("Ignored"))
+        }
+        v.row("glyphs",ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            desktop.glyph(mut v,q,"glyph-off","sun","Light theme",false,Msg.Action("Light"))
+            desktop.glyph(mut v,q,"glyph-on","moon","Dark theme",true,Msg.Action("Dark"))
+            desktop.glyph_off(mut v,q,"glyph-disabled","lock")
+            desktop.small_glyph(mut v,q,"small-glyph","ellipsis","More actions",false,Msg.Action("More"))
+            desktop.caption(mut v,"hint","glyph / glyph_off / small_glyph",q.faint,12.0,0,false)
+        }
+        v.row("text-buttons",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            desktop.quiet_button(mut v,q,"quiet","Show raw JSON",Msg.Action("Show raw JSON"))
+            desktop.small_button(mut v,q,"small","rotate-ccw","Retry",Msg.Action("Retry"))
+            desktop.caption(mut v,"hint","quiet_button / small_button",q.faint,12.0,0,false)
+        }
+    })
+}
+
+fn controls_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Toggles & Choices", "Switches, segmented pickers and check rows from desktop_kit.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"switches","Switches","switch wraps limited_switch with Flip { on, can } so disabled states share one footprint.", { mut v, q =>
+        v.row("row",ui.Box { gap: 18.0, align: .Center }) { mut v =>
+            desktop.switch(mut v,q,"on","Enabled switch",s.switch_on,Msg.Switch(!s.switch_on))
+            desktop.switch(mut v,q,"off","Off switch",false,Msg.Action("Off"))
+            desktop.limited_switch(mut v,q,"disabled-on","Disabled on",desktop.Flip { on: true, can: false },Msg.Action("Ignored"))
+            desktop.limited_switch(mut v,q,"disabled-off","Disabled off",desktop.Flip { on: false, can: false },Msg.Action("Ignored"))
+        }
+        desktop.page_note(mut v,"state",if s.switch_on { "The first switch is on." } else { "The first switch is off." },q.dim)
+    })
+    showcase(mut v,p,"segments","Segmented picker","One sliding mark behind equally wide parts where there is room.", { mut v, q =>
+        desktop.segments(mut v,q,"segments",["Overview","Buttons","Inputs","Feedback"],s.choice) { i => Msg.Seg(i) }
+        desktop.page_note(mut v,"chosen","Selected part ${s.choice+1} of 4.",q.dim)
+    })
+    showcase(mut v,p,"ticks","Check rows","tick_row and tick share the same square mark for settings, prompts and generated UI.", { mut v, q =>
+        v.col("rows",ui.Box { gap: 4.0, max_w: 360.0 }) { mut v =>
+            desktop.tick_row(mut v,q,"one","Checked option",desktop.Flip { on: s.ticked, can: true },Msg.Tick(!s.ticked))
+            desktop.tick_row(mut v,q,"two","Unchecked option",desktop.Flip { on: false, can: true },Msg.Action("Unchecked"))
+            desktop.tick_row(mut v,q,"three","Disabled option",desktop.Flip { on: true, can: false },Msg.Action("Ignored"))
+        }
+        v.row("marks",ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            desktop.tick(mut v,q,true)
+            desktop.tick(mut v,q,false)
+            desktop.caption(mut v,"hint","tick on / off",q.faint,12.0,0,false)
+            desktop.glyph(mut v,q,"can","check","Enable check row",s.tick_can,Msg.TickCan(!s.tick_can))
+            desktop.caption(mut v,"tick-can",if s.tick_can { "Enabled" } else { "Disabled" },q.dim,12.0,0,false)
+        }
+    })
+}
+
+fn inputs_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Fields & Inputs", "Shared search, text entry and select triggers.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"search","Search","search_text reads a plain value and sends every edit as its message.", { mut v, q =>
+        desktop.search_text(mut v,q,"search","Search elements…",s.search) { move value => Msg.Search(move value) }
+        desktop.page_note(mut v,"found",if s.search.trim() == "" { "No query typed yet." } else { "Query: ${s.search}" },q.dim)
+    })
+    showcase(mut v,p,"entries","Text entries","text_entry wraps field_style and v.field with a plain string value.", { mut v, q =>
+        desktop.labelled(mut v,q,"name-group","Name") { mut v =>
+            desktop.text_entry(mut v,q,"name","Your name",s.name) { move value => Msg.Name(move value) }
+        }
+        desktop.labelled(mut v,q,"note-group","Note") { mut v =>
+            desktop.text_entry(mut v,q,"note","Add a note…",s.note) { move value => Msg.Note(move value) }
+        }
+        desktop.page_note(mut v,"preview","Preview: ${s.name} — ${s.note}",q.dim)
+    })
+    showcase(mut v,p,"select","Select triggers","choice_trigger is the shared trigger chrome; the desktop adds its menu popup.", { mut v, q =>
+        v.row("row",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            desktop.choice_trigger(mut v,q,"pick","Mode",PICKS[s.pick],220.0,false,Msg.Pick)
+            desktop.choice_trigger(mut v,q,"pick-open","Mode",PICKS[s.pick],220.0,true,Msg.Pick)
+            desktop.caption(mut v,"hint","closed / open ring",q.faint,12.0,0,false)
+        }
+    })
+}
+
+fn feedback_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Badges & Feedback", "Small status marks, notices and empty states.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"badges","Badges & dots","badge and dot share the Hue scale: Plain, Accent, Good, Warning, Bad and Info.", { mut v, q =>
+        v.row("badges",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            desktop.badge(mut v,q,"plain","Plain",.Plain)
+            desktop.badge(mut v,q,"accent","Accent",.Accent)
+            desktop.badge(mut v,q,"good","Connected",.Good)
+            desktop.badge(mut v,q,"warn","Needs check",.Warning)
+            desktop.badge(mut v,q,"bad","Failed",.Bad)
+            desktop.badge(mut v,q,"info","Info",.Info)
+        }
+        v.row("dots",ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            let dots: [(str,desktop.Hue); 6] = [("plain",.Plain),("accent",.Accent),("good",.Good),("warning",.Warning),("bad",.Bad),("info",.Info)]
+            for (name,h) in dots {
+                v.row("dot-$name",ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    desktop.dot(mut v,q,"dot",h)
+                    desktop.caption(mut v,"name",name,q.dim,12.0,0,false)
+                }
+            }
+        }
+        v.row("tiles",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            desktop.tile(mut v,q,"tile-plain","folder")
+            desktop.tile(mut v,q,"tile-accent","sparkles",.Accent)
+            desktop.tile(mut v,q,"tile-good","circle-check",.Good)
+            desktop.tile(mut v,q,"tile-warn","triangle-alert",.Warning)
+            desktop.caption(mut v,"hint","tile hue variants",q.faint,12.0,0,false)
+        }
+    })
+    showcase(mut v,p,"notices","Notices","notice washes its surface in the Hue colour and can carry an action.", { mut v, q =>
+        desktop.notice(mut v,q,"info",.Plain,"Plain notice: a short line about what is happening.") { mut v => desktop.nothing(mut v) }
+        desktop.notice(mut v,q,"good",.Good,"Saved, synced and ready.") { mut v => desktop.action(mut v,q,"detail","Details",.Soft,Msg.Action("Notice details"),.Small) }
+        desktop.notice(mut v,q,"warn",.Warning,"Some chats reported no usage per model.") { mut v => desktop.nothing(mut v) }
+        desktop.notice(mut v,q,"bad",.Bad,"The request could not be completed.") { mut v => desktop.action(mut v,q,"retry","Retry",.Soft,Msg.Action("Retry"),.Small) }
+        desktop.notice(mut v,q,"accent",.Accent,"A new version is ready after restart.") { mut v => desktop.nothing(mut v) }
+    })
+    showcase(mut v,p,"metrics","Metric cards","stat_tile is the shared small metric card used by Usage, Backups and settings summaries.", { mut v, q =>
+        v.row("tiles",ui.Box { gap: 10.0 }) { mut v =>
+            desktop.stat_tile(mut v,q,"Estimated cost","$12.48","From local prices")
+            desktop.stat_tile(mut v,q,"Total tokens","1.2M","860K in · 340K out")
+            desktop.stat_tile(mut v,q,"Sessions","18","Across 3 workspaces")
+        }
+    })
+    showcase(mut v,p,"surfaces","Surfaces","surface adds a theme rim; outlined_surface uses one edge for cards and panels.", { mut v, q =>
+        v.row("row",ui.Box { gap: 12.0 }) { mut v =>
+            v.col("well",ui.Box { style: desktop.surface(mut v,q,q.soft,10.0), gap: 2.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                desktop.caption(mut v,"name","surface",q.text,13.0,1,true)
+                desktop.page_note(mut v,"about","A soft well with a rim.",q.dim)
+            }
+            v.col("card",ui.Box { style: desktop.outlined_surface(mut v,q,q.panel,q.edge,12.0), gap: 2.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                desktop.caption(mut v,"name","outlined_surface",q.text,13.0,1,true)
+                desktop.page_note(mut v,"about","An opaque panel with a hairline edge.",q.dim)
+            }
+        }
+    })
+    showcase(mut v,p,"empty","Empty state","empty_state centres an icon, title, explanation and optional actions.", { mut v, q =>
+        let style = desktop.surface(mut v,q,q.soft,10.0)
+        v.col("well",ui.Box { style }) { mut v =>
+            desktop.empty_state(mut v,q,"empty","archive-restore",("No backups yet","Create a checkpoint to keep a recovery point for this chat.")) { mut v =>
+                desktop.action(mut v,q,"create","Create checkpoint",.Primary,Msg.Action("Create checkpoint"))
+            }
+        }
+    })
+}
+
+fn rows_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Settings & Rows", "The shared setting row, item row, monogram and wrapped name marks.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"settings","Setting rows","setting aligns a title, description, meta line, badge and trailing control.", { mut v, q =>
+        desktop.setting(mut v,q,"automatic",desktop.Setting { title: "Automatic backups", about: "Save recovery points before edits and after successful turns.", meta: "Applies to this project.", first: true }) { mut v =>
+            desktop.switch(mut v,q,"automatic-switch","Automatic backups",true,Msg.Action("Backups toggled"))
+        }
+        desktop.setting(mut v,q,"model",desktop.Setting { title: "Default model", about: "Used when a new chat does not choose one.", mark: "AI", badge: "Synced", hue: .Good, wide: 220.0 }) { mut v =>
+            desktop.choice_trigger(mut v,q,"model-pick","Default model","GPT-5.4",180.0,false,Msg.Pick)
+        }
+        desktop.setting(mut v,q,"danger",desktop.Setting { title: "Delete archived chats", about: "This cannot be undone.", danger: true }) { mut v =>
+            desktop.action(mut v,q,"delete","Delete",.Danger,Msg.Action("Delete"))
+        }
+    })
+    showcase(mut v,p,"items","Item rows","item_row shows a monogram, wrapped name and marks, supporting text, and controls that move below in a narrow window.", { mut v, q =>
+        desktop.item_row(mut v,q,"skill",("Release notes", "Writes a concise changelog from merged work."), [("Built in",.Plain),("Read only",.Good)], 180.0) { mut v =>
+            desktop.action(mut v,q,"view","View",.Soft,Msg.Action("View item"),.Small)
+            desktop.action(mut v,q,"remove","Remove",.Muted,Msg.Action("Remove item"),.Small)
+        }
+        desktop.hairline(mut v,"line",q)
+        desktop.item_row(mut v,q,"clickable",("Design review", "Open the shared component checklist."), [("Accent",.Accent),("Warning",.Warning),("Info",.Info)], 120.0, .Some(Msg.Action("Opened item"))) { mut v =>
+            desktop.action(mut v,q,"open","Open",.Soft,Msg.Action("Open item"),.Small)
+        }
+    })
+    showcase(mut v,p,"marks","Monograms & marks","monogram derives its tint from the name; name_flow wraps badges onto new rows.", { mut v, q =>
+        v.row("monograms",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            for (key,name) in [("a","Ada Lovelace"),("b","Cowork"),("c","Release Notes"),("d","Data & Insights")] {
+                v.row("mono-$key",ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    desktop.monogram(mut v,q,"mark",name)
+                    desktop.caption(mut v,"name",name,q.dim,12.0,0,false)
+                }
+            }
+        }
+        desktop.name_flow(mut v,q,"Provider connection",[("Configured",.Plain),("Needs attention",.Warning),("Read only",.Good),("Experiment",.Info)],420.0)
+    })
+}
+
+fn navigation_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Navigation", "Sidebar links, text navigation and the hairlines between groups.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"rows","Navigation rows","nav_icon carries a leading icon, label and optional trailing icon; nav is text only.", { mut v, q =>
+        v.row("columns",ui.Box { gap: 20.0 }) { mut v =>
+            v.col("icons",ui.Box { gap: 2.0, max_w: 260.0 }) { mut v =>
+                desktop.nav_icon(mut v,q,"chat","message-square","Chats",true,Msg.Action("Chats"))
+                desktop.nav_icon(mut v,q,"files","folder","Files",false,Msg.Action("Files"),"chevron-right")
+                desktop.nav_icon(mut v,q,"usage","chart-column","Usage",false,Msg.Action("Usage"))
+                desktop.nav_icon(mut v,q,"settings","settings","Settings",false,Msg.Action("Settings"))
+            }
+            desktop.divider(mut v,q)
+            v.col("text",ui.Box { gap: 2.0, max_w: 260.0 }) { mut v =>
+                desktop.nav(mut v,q,"all","All chats",true,Msg.Action("All chats"))
+                desktop.nav(mut v,q,"pinned","Pinned",false,Msg.Action("Pinned"))
+                desktop.nav(mut v,q,"archived","Archived",false,Msg.Action("Archived"))
+            }
+        }
+    })
+    showcase(mut v,p,"lines","Dividers & hairlines","hairline separates rows; divider splits columns.", { mut v, q =>
+        desktop.caption(mut v,"above","Above the line",q.dim,13.0,0,true)
+        desktop.hairline(mut v,"line",q)
+        desktop.caption(mut v,"below","Below the line",q.dim,13.0,0,true)
+        v.row("split",ui.Box { h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center }) { mut v =>
+            desktop.caption(mut v,"left","Left column",q.text,13.0,0,true)
+            desktop.divider(mut v,q)
+            desktop.caption(mut v,"right","Right column",q.text,13.0,0,true)
+        }
+    })
+}
+
+fn activity_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Activity", "The shared working indicators and nine thinking orbs.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"indicators","Working indicators","working_row, working_dots and the ui.kit spinner.", { mut v, q =>
+        v.row("row",ui.Box { gap: 24.0, align: .Center }) { mut v =>
+            desktop.working_row(mut v,q,"Working")
+            desktop.working_dots(mut v,q)
+            v.row("spin",ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.spinner(mut v,"spinner",16.0,q.accent)
+                desktop.caption(mut v,"label","ui.kit.spinner",q.dim,12.0,0,false)
+            }
+        }
+    })
+    showcase(mut v,p,"orbs","Thinking orbs","The resting pose of every orb kind at 20, 32 and 64 points.", { mut v, q =>
+        for (name,kind) in desktop.ORBS {
+            v.row("orb-$name",ui.Box { h: .Fixed { pt: 68.0 }, align: .Center, gap: 16.0 }) { mut v =>
+                v.row("label",ui.Box { w: .Fixed { pt: 120.0 } }) { mut v => desktop.caption(mut v,"name",name,q.text,14.0,1,true) }
+                v.row("large",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Large) }
+                v.row("medium",ui.Box { w: .Fixed { pt: 76.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Medium) }
+                v.row("inline",ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Inline)
+                    desktop.caption(mut v,"size","20 pt",q.faint,12.0,0,false)
+                }
+            }
+        }
+    })
+}
+
+fn icons_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
+    desktop.section_header(mut v,p,"start","Icons", "Lucide outlines drawn through desktop.symbol; every name is available to any screen.",0.0) { mut v => desktop.nothing(mut v) }
+    showcase(mut v,p,"sizes","Sizes","symbol scales from the same 24-unit outline grid.", { mut v, q =>
+        v.row("row",ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            let sizes: [(str,f32); 5] = [("search",14.0),("folder",16.0),("sparkles",20.0),("settings",24.0),("circle-check",32.0)]
+            for (name,size) in sizes {
+                v.row("size-$name",ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    desktop.symbol(mut v,"icon",name,size,q.text)
+                    desktop.caption(mut v,"label","${size.to_u64()} pt",q.faint,12.0,0,false)
+                }
+            }
+        }
+    })
+    let names = desktop.ICON_NAMES.split(" ")
+    let cols: u64 = 4
+    showcase(mut v,p,"all","All icons","${names.len()} icon names from Lucide and the Cowork office set.", { mut v, q =>
+        for r in 0..(names.len()+cols-1)/cols {
+            v.row("icon-row-$r",ui.Box { gap: 10.0 }) { mut v =>
+                for c in 0..cols {
+                    let i = r*cols+c
+                    if i < names.len() {
+                        let name = names[i]
+                        v.row("icon-$i",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0,4.0) }) { mut v =>
+                            desktop.symbol(mut v,"icon",name,18.0,q.dim)
+                            desktop.caption(mut v,"name",name,q.dim,12.0,0,true)
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn shell_for(s: GalleryState, mut sh: ui.app.Shell<u64,Msg>) {
+    sh.window_with(0,"Cowork UI Gallery",ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 840.0 }, min: .Some(ui.Size { w: 760.0, h: 520.0 }), toolbar: .None, close: .Close, visible: true },
+        theme: if s.dark { .Dark } else { .Light }, capacity: 8192,
+    })
+}
+
+fn draw_window(_id: u64, s: GalleryState, mut v: ui.View<Msg>) { draw(s,mut v) }
+
+fn gallery_home() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+    let override = std.sys.Env.var("COWORK_GALLERY_HOME") ?? ""
+    if override != "" { override } else { host_path.join(home,".cowork-ui-gallery") }
+}
+
+fn capture(s: GalleryState, width: f32, height: f32, path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+    let sh = ui.Window.open(width,height,"Cowork UI Gallery",if s.dark { .Dark } else { .Light },.Headless { scale: .Scale1x })
+    if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
+    defer sh.close()
+    let _ = sh.font(desktop.FACE_DISPLAY,desktop.display_font(),0)
+    let files = desktop.typeface_files(host_path.join(host_path.parent(path) ?? ".",".fonts"))
+    for i in 0..files.len() { let _ = sh.font(desktop.FACE_INTER+i.to_u8(),files[i],0) }
+    let w = ui.Scene.open<Msg>(16384,width,height)
+    w.prefer(.Instant)
+    for _ in 0..6 {
+        w.invalidate()
+        let kind = w.step_host_with(s,mut sh,draw)
+        let _ = sh.present_offscreen(mut w,kind,true)
+    }
+    if !sh.screenshot(path) { std.sys.Stdio.eprintln("Could not write the gallery image."); return 3 }
+    std.sys.Stdio.eprintln("cowork-ui-gallery  ${w.node_count()} nodes  ${w.a11y_count()} semantic nodes")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let state = GalleryState {}
+        let snap = ""
+        let width: f32 = 1180.0
+        let height: f32 = 840.0
+        let i: u64 = 0
+        while i < args.len() {
+            let key = args[i]
+            i += 1
+            if key is "--help" | "-h" {
+                std.sys.Stdio.eprintln("Usage  cowork-ui-gallery [--page NAME] [--theme dark|light] [--snap PNG] [--size WxH]\n       cowork-ui-gallery --list-pages")
+                return 0
+            }
+            if key == "--list-pages" {
+                for (page,title,_) in PAGES { std.sys.Stdio.write_out("${page_key(page)}  $title\n") ?? return 1 }
+                return 0
+            }
+            if i >= args.len() { std.sys.Stdio.eprintln("Missing value for $key"); return 2 }
+            match key {
+                "--page" => {
+                    let found = false
+                    for (page,_,_) in PAGES { if page_key(page) == args[i] || page_title(page) == args[i] { state.page = page; found = true } }
+                    if !found { std.sys.Stdio.eprintln("Unknown page. Use theme, type, buttons, controls, inputs, feedback, rows, navigation, activity or icons."); return 2 }
+                }
+                "--theme" => if args[i] is "dark" | "light" { state.dark = args[i] == "dark" } else { std.sys.Stdio.eprintln("Use --theme dark or light."); return 2 }
+                "--snap" => snap = args[i].clone()
+                "--size" => {
+                    let .Ok(pair) = try args[i].split_once("x") else { std.sys.Stdio.eprintln("Use --size WxH."); return 2 }
+                    let w = std.num.parse_u64(pair.before) ?? return 2
+                    let h = std.num.parse_u64(pair.after) ?? return 2
+                    if w < 360 || w > 2880 || h < 400 || h > 2400 { std.sys.Stdio.eprintln("Size is out of range."); return 2 }
+                    width = w.to_f32()
+                    height = h.to_f32()
+                }
+                _ => { std.sys.Stdio.eprintln("Unknown option. Try cowork-ui-gallery --help."); return 2 }
+            }
+            i += 1
+        }
+        if snap != "" { return capture(state,width,height,snap) }
+        let r = ui.app.Runner.open<u64,Msg>()
+        defer r.close()
+        r.set_quit_policy(.LastWindowClosed)
+        r.set_idle_wait_ms(120)
+        r.set_fonts(desktop.interface_fonts(gallery_home()))
+        while r.next(mut state,shell_for,draw_window,update) {}
+        0
+    }
+}

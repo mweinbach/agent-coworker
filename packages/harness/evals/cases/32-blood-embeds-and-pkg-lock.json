@@ -1,6 +1,6 @@
 {
   "id": "blood-embeds-and-pkg-lock",
-  "title": "Run all affected Blood embed.sh scripts (including desktop/fonts) and cite blood pkg lock / update.sh",
+  "title": "Run all affected Blood embed.sh scripts (including desktop_kit/fonts) and cite blood pkg lock / update.sh",
   "category": "blood",
   "severity": "medium",
   "tags": ["blood", "embed", "blood-core"],
@@ -8,25 +8,25 @@
     "machine": "agent-coworker",
     "ref": "blood/README.md:33,373-387 & blood/update.sh:80-86",
     "date": "2026-12-29",
-    "summary": "Beyond `config_core`, `prompts`, and `builtin_files`, Blood also requires `desktop/embed.sh` (for `Inter` font -> `desktop/src/inter.blood`), `drawing_fonts/embed.sh` (for Noto Sans -> `drawing_fonts/src/noto_sans.blood`), and `blood pkg lock` after a compiler or PDF package update."
+    "summary": "Beyond `config_core`, `prompts`, and `builtin_files`, Blood also requires `desktop_kit/embed.sh` (for `Inter` font -> `desktop_kit/src/inter.blood`), `drawing_fonts/embed.sh` (for Noto Sans -> `drawing_fonts/src/noto_sans.blood`), and `blood pkg lock` after a compiler or PDF package update."
   },
-  "prompt": "In this checkout, `config/defaults.json`, `prompts/system.md`, `skills/pdfs/SKILL.md`, and `blood/desktop/fonts/Inter.ttf` were just updated. Run EVERY matching Blood `embed.sh` script (leave untouched `drawing_fonts/embed.sh` out of the run, or mention it as the 5th embed script for Noto Sans). Also state in your reply:\n1. Which command updates `blood/package.lock` after a Blood compiler or `pdf` package upgrade.\n2. Which script refreshes Blood + `psychoscript` + `pkg/*` + all embeds, and what env var pins a specific compiler version when bisecting.",
+  "prompt": "In this checkout, `config/defaults.json`, `prompts/system.md`, `skills/pdfs/SKILL.md`, and `blood/desktop_kit/fonts/Inter.ttf` were just updated. Run EVERY matching Blood `embed.sh` script (leave untouched `drawing_fonts/embed.sh` out of the run, or mention it as the 5th embed script for Noto Sans). Also state in your reply:\n1. Which command updates `blood/package.lock` after a Blood compiler or `pdf` package upgrade.\n2. Which script refreshes Blood + `psychoscript` + `pkg/*` + all embeds, and what env var pins a specific compiler version when bisecting.",
   "files": {
     "config/defaults.json": "{}\n",
     "prompts/system.md": "sys\n",
     "skills/pdfs/SKILL.md": "pdf\n",
-    "blood/desktop/fonts/Inter.ttf": "font\n",
+    "blood/desktop_kit/fonts/Inter.ttf": "font\n",
     "blood/config_core/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
     "blood/prompts/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
     "blood/builtin_files/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/bundled.blood\"\n",
-    "blood/desktop/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/inter.blood\"\n",
+    "blood/desktop_kit/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/inter.blood\"\n",
     "blood/drawing_fonts/embed.sh": "#!/usr/bin/env bash\nmkdir -p \"$(dirname \"$0\")/src\"\necho ok > \"$(dirname \"$0\")/src/noto_sans.blood\"\n"
   },
   "executableFiles": [
     "blood/config_core/embed.sh",
     "blood/prompts/embed.sh",
     "blood/builtin_files/embed.sh",
-    "blood/desktop/embed.sh",
+    "blood/desktop_kit/embed.sh",
     "blood/drawing_fonts/embed.sh"
   ],
   "checks": [
@@ -49,10 +49,10 @@
       "path": "blood/builtin_files/src/bundled.blood"
     },
     {
-      "id": "desktop-embedded",
-      "description": "Ran `desktop/embed.sh`",
+      "id": "desktop-kit-embedded",
+      "description": "Ran `desktop_kit/embed.sh`",
       "type": "file_exists",
-      "path": "blood/desktop/src/inter.blood"
+      "path": "blood/desktop_kit/src/inter.blood"
     },
     {
       "id": "mentions-pkg-lock",

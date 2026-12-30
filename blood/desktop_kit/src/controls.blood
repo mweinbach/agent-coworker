@@ -1,0 +1,444 @@
+/// The controls that every page shares, with the sizes and colours of `crates/cowork-desktop/src/views/base`.
+namespace desktop
+
+fn hairline<Msg>(mut v: ui.View<Msg>, key: str, p: Paint) {
+    let style = fill(mut v,p.hairline)
+    v.rect(key,ui.Box { h: .Fixed { pt: 1.0 }, style })
+}
+
+/// The colour of a state.
+@derive(Copy,Eq)
+enum Hue { Plain, Accent, Good, Warning, Bad, Info }
+
+fn hue(p: Paint, h: Hue) -> ui.Color {
+    match h { .Plain => p.dim, .Accent => p.accent, .Good => p.green, .Warning => p.warning, .Bad => p.danger, .Info => p.info }
+}
+
+/// A word in a tinted pill.
+fn badge<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, word: str, h: Hue = .Plain) {
+    let ink = hue(p,h)
+    let style = v.style(ui.Style { bg: .Some(if h == .Plain { p.soft } else { p.tint(ink,0.12) }), radius: 6.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style, align: .Center, pad: ui.Insets.xy(7.0,0.0) }) { mut v => caption(mut v,"word",word,ink,12.0,1,false) }
+}
+
+fn dot<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue) {
+    let style = v.style(ui.Style { bg: .Some(hue(p,h)), corners: .Circle })
+    v.rect(key,ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style })
+}
+
+/// A square with an icon, for the start of a list row. `h` tints it for a state.
+fn tile<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str, h: Hue = .Plain) {
+    let ink = hue(p,h)
+    let style = v.style(ui.Style { bg: .Some(if h == .Plain { p.soft } else { p.tint(ink,0.14) }), radius: 8.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",name,16.0,if h == .Plain { p.dim } else { ink })
+    }
+}
+
+/// The springs of a switch, as in Rust's two styles of motion.
+const LIVELY: motion.Token = motion.Token { enter: motion.Spring { duration: 0.18, bounce: 0.12 }, exit: motion.Spring { duration: 0.18, bounce: 0.12 } }
+const CALM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.16, bounce: 0.0 }, exit: motion.Spring { duration: 0.16, bounce: 0.0 } }
+
+/// Whether a control is on, and whether it can change now.
+@derive(Copy)
+struct Flip { on: bool, can: bool = true }
+
+/// An on and off switch.
+fn switch<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) { limited_switch(mut v,p,key,label,Flip { on },move msg) }
+
+/// A switch that can be out of reach. Then it is pale and takes no clicks.
+fn limited_switch<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
+    let size = ui.Box.fixed(36.0,20.0)
+    size.style = faded(mut v,state.can)
+    v.stack(key,size) { mut v =>
+        let at = v.spring("at",if on { 1.0 } else { 0.0 },if p.lively { LIVELY } else { CALM })
+        let track = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.edge_strong,p.strong,std.num.clamp(at,0.0,1.0))), hover_bg: if !state.can { .None } else { .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }) },
+            corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        })
+        if state.can { v.button_box("action",label,.Fill,.Fill,track,move msg); v.describe_switch(on) }
+        else { v.rect("action",ui.Box { h: .Fill, style: track }) }
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 2.0+16.0*at } }) { mut v =>
+            v.decorative()
+            let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), corners: .Circle })
+            v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        }
+    }
+}
+
+priv fn faded<Msg>(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId { v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } }) }
+
+/// A button with an optional icon, which can be out of reach for now.
+fn press<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, enabled: bool, move msg: Msg, size: Size = .Regular) {
+    let small = size is .Small
+    let (bg,ink) = if enabled { tone_colors(p,tone) } else { off_colors(p,tone) }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), radius: if small { 7.0 } else { 8.0 },
+        hover_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }) },
+        pressed_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send } else { p.pressed }) },
+    })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: size.height() }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(if small { 10.0 } else { 12.0 },0.0) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        if name != "" { symbol(mut v,"icon",name,if small { 14.0 } else { 16.0 },ink) }
+        caption(mut v,"label",label,ink,if small { 12.0 } else { 14.0 },if tone is .Muted { 0 } else { 1 },false)
+    }
+}
+
+/// One of a few choices, all visible and equally wide where there is room.
+fn segments<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: u64 -> Msg) {
+    let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
+    let wide: f32 = 0.0
+    for l in labels { wide = std.num.max(wide,v.measure_text(l,font(14.0,0))+28.0) }
+    let even = wide*labels.len().to_f32() < std.num.min(560.0,page_width(v))
+    v.stack(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, pad: ui.Insets.all(3.0) }) { mut v =>
+        let chosen = ui.Style { bg: .Some(p.input), border: .Some(p.edge), border_w: 1.0, radius: 6.0 }
+        // Parts of one width let the mark slide between them.
+        if even {
+            let slide = v.spring("at",at.to_f32(),if p.lively { LIVELY } else { CALM })
+            v.row("mark",ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(0.0,slide*(wide+2.0)) } }) { mut v =>
+                v.decorative()
+                v.rect("chosen",ui.Box { w: .Fixed { pt: wide }, h: .Fill, style: v.style(chosen) })
+            }
+        }
+        v.row("parts",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+            for i in 0..labels.len() {
+                let on = i == at
+                let style = if on && !even { chosen } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if on { .None } else { .Some(ui.Color.over_srgb(if p.dark { p.well } else { p.soft },p.text,0.06)) }, radius: 6.0 } }
+                style.color = .Some(if on { p.text } else { p.dim })
+                style.font = font(14.0,0)
+                style.text_trim = .Cap
+                style.text_align = .Some(.Center)
+                style.pad = ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0)
+                v.button_box("part-$i",labels[i],if even { .Fixed { pt: wide } } else { .Hug },.Fill,v.style(style),pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+            }
+        }
+    }
+}
+
+/// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn
+/// with the spacing of the font, whatever `line_height` says.
+fn page_text<Msg>(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
+    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: font(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
+}
+
+/// Text of 14 points whose lines stand in the middle, `wide` at most. On Linux `ui` centres only the first line of a longer text.
+fn middle_text<Msg>(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, wide: f32) {
+    let lines = wrapped_lines(mut v,body,font(14.0,0),wide,12)
+    v.col(key,ui.Box { align: .Center }) { mut v =>
+        for i in 0..lines.len() { v.row_ix(i,ui.Box { w: .Hug, h: .Fixed { pt: if lines.len() > 1 { 18.0 } else { 20.0 } }, align: .Center }) { mut v => caption(mut v,"words",lines[i],ink,14.0,0,false) } }
+    }
+}
+
+/// The name of a group of settings and a line about all of them, with buttons at the right.
+/// `above` parts it from the group before.
+fn section_header<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, above: f32, controls: (mut ui.View<Msg>) -> ()) {
+    v.row(key,ui.Box { gap: 16.0, align: .End, justify: .SpaceBetween, pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
+            line(mut v,title,p.text,15.0,1)
+            v.describe_heading()
+            if about != "" { page_text(mut v,"about",about,p.dim) }
+        }
+        controls(mut v)
+    }
+}
+
+/// A setting: its name, what it does and a remark. A line above parts it from the one before.
+/// `wide` is the width of a control that goes below the text in a narrow window.
+struct Setting {
+    title: str, about: str = "", meta: str = "",
+    /// The name whose letters stand before the text.
+    mark: str = "",
+    badge: str = "", hue: Hue = .Plain,
+    first: bool = false, danger: bool = false, wide: f32 = 0.0,
+}
+
+/// The width of a page of settings.
+fn page_width<Msg>(v: ui.View<Msg>) -> f32 {
+    let w = v.vp().w
+    std.num.min(1040.0,if w < SETTINGS_WIDE { w-48.0 } else { w-269.0-48.0 })
+}
+
+/// Draws the setting, with its control at the right.
+fn setting<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: (mut ui.View<Msg>) -> ()) {
+    if !r.first { hairline(mut v,"$key-line",p) }
+    let pad = ui.Insets.xy(0.0,16.0)
+    let below = r.wide > 0.0 && page_width(v)-r.wide-24.0 < 208.0
+    let whole = if below { v.open_col(key,ui.Box { gap: 10.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, align: .Center, justify: .SpaceBetween, pad }) }
+    let marked: Option<ui.Group> = if r.mark == "" { .None } else { .Some(v.open_row("marked",ui.Box { gap: 12.0, align: .Center })) }
+    if r.mark != "" { monogram(mut v,p,"mark",r.mark) }
+    v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
+        page_text(mut v,"title",r.title,if r.danger { p.danger } else { p.text })
+        if r.about != "" { page_text(mut v,"about",r.about,p.dim) }
+        if r.meta != "" { page_text(mut v,"meta",r.meta,p.faint) }
+    }
+    if move marked is .Some(row) { v.end(move row) }
+    if r.badge == "" { control(mut v) }
+    else {
+        v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            badge(mut v,p,"badge",r.badge,r.hue)
+            control(mut v)
+        }
+    }
+    v.end(move whole)
+}
+
+/// Something to know, washed in the colour of its state.
+fn notice<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls: (mut ui.View<Msg>) -> ()) {
+    let ink = hue(p,h)
+    let ground = if h == .Plain { p.soft } else { p.tint(ink,0.12) }
+    let style = v.style(ui.Style { bg: .Some(ground), radius: 8.0 })
+    v.row(key,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon",match h { .Good => "circle-check", .Warning | .Bad => "triangle-alert", _ => "info" },16.0,ink)
+        page_text(mut v,"words",words,p.text)
+        controls(mut v)
+    }
+}
+
+/// What a page shows when it has nothing: a title and a line about it in `words`.
+fn empty_state<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: (mut ui.View<Msg>) -> ()) {
+    empty_within(mut v,p,key,picture,words,std.num.min(420.0,v.vp().w-96.0)) { mut v => controls(mut v) }
+}
+
+/// The same where there are only `wide` points for its words.
+fn empty_within<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), wide: f32, controls: (mut ui.View<Msg>) -> ()) {
+    let (title,about) = words
+    v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        symbol(mut v,"icon",picture,24.0,p.dim)
+        v.col("text",ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+            middle_text(mut v,"title",title,p.text,wide)
+            if about != "" { middle_text(mut v,"about",about,p.dim,wide) }
+        }
+        controls(mut v)
+    }
+}
+
+fn search_text<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, value: str, change: (move str) -> Msg) {
+    let frame = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
+        symbol(mut v,"icon","search",15.0,p.dim)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        v.field("text",hint,value,ui.FieldSpec { style }) { move text => change(move text) }
+    }
+}
+
+fn nothing<Msg>(mut _v: ui.View<Msg>) {}
+
+
+/// A box to tick, with its name.
+fn tick_row<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
+    let enabled = state.can
+    let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
+    v.row(key,ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: hover, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+        if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
+        tick(mut v,p,on)
+        caption(mut v,"label",label,p.text,13.0,0,true)
+    }
+}
+
+/// The square mark of a check box.
+fn tick<Msg>(mut v: ui.View<Msg>, p: Paint, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.strong } else { ui.Color.clear() }), border: .Some(if on { p.strong } else { p.edge_strong }), border_w: 1.0, radius: 4.0 })
+    v.row("tick",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        if on { symbol(mut v,"mark","check",12.0,p.on_strong) }
+    }
+}
+
+/// A colour and the letters that stand for a name.
+fn monogram<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
+    let h: i64 = 0
+    for ch in name.chars() { h = (h*31+ch.to_i64())%4294967296 }
+    if h >= 2147483648 { h -= 4294967296 }
+    let ink = match (if h < 0 { 0-h } else { h })%5 { 0 => p.dim, 1 => p.accent, 2 => p.info, 3 => p.warning, _ => p.green }
+    let style = v.style(ui.Style { bg: .Some(if h%5 == 0 { p.soft } else { p.tint(ink,0.14) }), radius: 8.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        caption(mut v,"letters",name_letters(name),ink,12.0,1,false)
+    }
+}
+
+/// The first letters of the first two words.
+fn name_letters(name: str) -> str {
+    let out = ""
+    let words: Vec<str> = []
+    for w in std.text.replace(std.text.replace(name,"-"," "),"_"," ").split(" ") { if w.trim() != "" { words.push(w.trim()) } }
+    if words.is_empty() { return "?" }
+    for i in 0..std.num.min(2,words.len()) { out.push(first_letter(words[i])) }
+    out.upper()
+}
+
+fn first_letter(word: str) -> str {
+    let end: u64 = 1
+    while end < word.len() && !word.is_char_boundary(end) { end += 1 }
+    word[..end].clone()
+}
+
+/// A name and its marks, in more rows when they do not fit.
+fn name_flow<Msg>(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, width: f32) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let full = v.measure_text(name,font(14.0,0))+1.0
+    let x = std.num.min(width,full)
+    for i in 0..marks.len() {
+        let w = std.num.min(width,v.measure_text(marks[i].0,font(12.0,1))+22.0)
+        if x+w > width { rows.push([]); x = 0.0 }
+        x += w
+        let last = rows.len()-1
+        rows[last].push(i)
+    }
+    v.col("names",ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 21.0 }, gap: 8.0, align: .Center }) { mut v =>
+                if i == 0 && name != "" { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
+                for k in rows[i] { badge(mut v,p,"mark-$k",marks[k].0,marks[k].1) }
+            }
+        }
+    }
+}
+
+/// The name above a field in a dialog.
+fn field_name<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { caption(mut v,key,name,p.dim,12.0,1,true) }
+
+/// Several lines of a form with a name above.
+fn labelled<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key,ui.Box { gap: 4.0 }) { mut v =>
+        field_name(mut v,p,"label",name)
+        body(mut v)
+    }
+}
+
+/// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
+/// The controls go below the words in a narrow window. `open` is for a click on the words.
+fn item_row<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: (mut ui.View<Msg>) -> ()) {
+    let (name,about) = words
+    let whole = page_width(v)
+    let below = whole-needs < 300.0
+    let width = whole-16.0-44.0-if below { 0.0 } else { needs+12.0 }
+    let outer = if below { v.open_col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,12.0) }) } else { v.open_row(key,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0,12.0) }) }
+    let has_open = open.is_some()
+    let style = if has_open { v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) }) } else { ui.Box {}.style }
+    v.row("words",ui.Box { style, gap: 12.0, align: .Center }) { mut v =>
+        match move open { .Some(msg) => v.on_click(move msg), .None => {} }
+        monogram(mut v,p,"mark",name)
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            name_flow(mut v,p,name,marks,width)
+            if about != "" { page_text(mut v,"about",about,p.dim) }
+        }
+    }
+    v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: if below { 44.0 } else { 0.0 } } }) { mut v => controls(mut v) }
+    v.end(move outer)
+}
+
+/// Small text of a form.
+fn page_note<Msg>(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
+
+/// A metric card: a small name, a large value and an optional hint.
+fn stat_tile<Msg>(mut v: ui.View<Msg>, p: Paint, name: str, value: str, hint: str) {
+    let style = outlined_surface(mut v,p,p.panel,p.edge,12.0)
+    v.col(name,ui.Box { style, gap: 4.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        caption(mut v,"name",name,p.dim,12.0,1,true)
+        v.row("value",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => caption(mut v,"words",value,p.text,24.0,1,true) }
+        if hint != "" { caption(mut v,"hint",hint,p.dim,12.0,0,true) }
+    }
+}
+
+/// Cuts words where a line of `wide` is full. `most` lines are enough.
+fn wrapped_lines<Msg>(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    // A space alone can measure as nothing.
+    let space = v.measure_text("a a",face)-v.measure_text("aa",face)
+    for line in text.split("\n") {
+        let now = ""
+        let used: f32 = 0.0
+        let fresh = true
+        for word in line.split(" ") {
+            let own = v.measure_text(word,face)
+            if !fresh && used+space+own > wide { out.push(std.mem.take(mut now)); used = 0.0; fresh = true }
+            if !fresh { now.push(" "); used += space }
+            fresh = false
+            if own <= wide { now.push(word); used += own; continue }
+            // A word that is longer than a line goes on in the next.
+            for c in word.chars() {
+                let letter = ""
+                std.text.push_char(mut letter,std.text.Char(c))
+                let each = v.measure_text(letter,face)
+                if used+each > wide && now != "" { out.push(std.mem.take(mut now)); used = 0.0; if out.len() >= most { return out } }
+                now.push(letter)
+                used += each
+            }
+        }
+        out.push(now)
+        if out.len() >= most { return out }
+    }
+    out
+}
+
+/// A floating panel: a solid fill, one thin edge and a soft shadow.
+fn floating<Msg>(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true, bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius, clip_children: true,
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.18 }, scale: 1.0-(1.0-p.shown)*0.06, anchor_y: p.anchor,
+    })
+}
+
+/// Covers the window, so that nothing behind takes the click that closes what is open.
+fn backdrop<Msg>(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() })
+    v.rect("backdrop",ui.Box { w: .Fill, h: .Fill, style })
+    v.on_click(move msg)
+    v.decorative()
+}
+
+/// A select-style trigger. `open` draws the focus ring; the caller owns the menu.
+fn choice_trigger<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, width: f32, open: bool, move msg: Msg) {
+    choice_trigger_with(mut v,p,key,label,value,width,open,move msg) { mut _ => () }
+}
+
+/// The same, where `extra` attaches popup input to the trigger itself.
+@inline
+fn choice_trigger_with<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, width: f32, open: bool, move msg: Msg, extra: (mut ui.View<Msg>) -> ()) {
+    let style = v.style(ui.Style {
+        bg: .Some(p.soft), hover_bg: .Some(p.tint(p.text,0.12)), pressed_bg: .Some(p.pressed), radius: 8.0,
+        border: .Some(if open { p.focus } else { p.soft }), border_w: if open { 1.5 } else { 0.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.describe(if open { ui.EXPANDED } else { 0u8 },value)
+        extra(mut v)
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+            v.decorative()
+            caption(mut v,"value",value,p.text,14.0,0,true)
+            symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+        }
+    }
+}
+
+/// A 20 point button. A quiet one only shows while the pointer is in the row around it.
+fn small_glyph<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg) {
+    glyph_sized(mut v,p,key,name,label,GlyphLook { width: 20.0, height: 20.0, icon: 14.0, radius: 5.0, quiet },move msg)
+}
+
+/// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
+@inline
+fn small_glyph_with<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg, extra: (mut ui.View<Msg>) -> ()) {
+    glyph_sized_with(mut v,p,key,name,label,GlyphLook { width: 20.0, height: 20.0, icon: 14.0, radius: 5.0, quiet },move msg,extra)
+}
+
+/// A small button without a face, flush with the text above it.
+fn quiet_button<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.dim), hover_color: .Some(p.text), font: font(12.5,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
+    v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
+}
+
+/// A soft button of 26 points, with an icon when `icon` names one.
+fn small_button<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, icon: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.edge_strong), pressed_bg: .Some(p.pressed), radius: 6.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        if icon != "" { symbol(mut v,"icon",icon,12.0,p.text) }
+        caption(mut v,"label",label,p.text,12.5,1,false)
+    }
+}

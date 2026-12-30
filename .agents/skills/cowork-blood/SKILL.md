@@ -47,7 +47,7 @@ Blood cannot embed files at compile time; gitignored generated files must be reg
 - `prompts/*` -> `blood/prompts/embed.sh` (`prompts/src/bundled.blood`)
 - `skills/*` or `workflows/*` -> `blood/builtin_files/embed.sh` (`builtin_files/src/bundled.blood`)
 - Noto Sans font / fresh checkout -> `blood/drawing_fonts/embed.sh` (`drawing_fonts/src/noto_sans.blood`)
-- `blood/desktop/fonts/*` (Inter) / fresh checkout -> `blood/desktop/embed.sh` (`desktop/src/inter.blood`)
+- `blood/desktop_kit/fonts/*` (Inter) / fresh checkout -> `blood/desktop_kit/embed.sh` (`desktop_kit/src/inter.blood`)
 
 ## 4. Packages, Protocol (`wire.Json`), & Rust-Blood Parity
 

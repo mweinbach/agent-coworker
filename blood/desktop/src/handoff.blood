@@ -85,7 +85,7 @@ fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, width: f32, open: Msg
     for r in h.rows { if r.name == "" { full = false } }
     v.col("handoff",ui.Box { style, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
         v.row("head",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            hue_tile(mut v,q,"tile","file-text",.Accent)
+            tile(mut v,q,"tile","file-text",.Accent)
             v.col("words",ui.Box { gap: 2.0 }) { mut v =>
                 passage(mut v,"kind","Agent handoff",Type { size: 12.0, height: 16.0, ink: q.dim })
                 passage(mut v,"title",if h.title == "" { "Untitled handoff" } else { h.title.clone() },Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text })

@@ -31,17 +31,3 @@ fn tinted(source: str, language: str) -> Vec<Vec<Span>> {
     }
     rows
 }
-
-fn Paint.tinted(p: Paint, t: Tint) -> ui.Color {
-    match t {
-        .None => p.text
-        .Code(ink) => p.text_ink(ink)
-        .Dim => p.dim
-        .Faint => p.faint
-        .Accent => p.accent
-        .Good => p.green
-        .Warning => p.warning
-        .Bad => p.danger
-        .Info => p.info
-    }
-}

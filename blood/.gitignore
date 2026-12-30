@@ -15,8 +15,8 @@ prompts/src/bundled.blood
 prompts/src/.bundled.blood.sha256
 drawing_fonts/src/noto_sans.blood
 drawing_fonts/src/.noto_sans.blood.sha256
-desktop/src/inter.blood
-desktop/src/.inter.blood.sha256
+desktop_kit/src/inter.blood
+desktop_kit/src/.inter.blood.sha256
 *.o
 *.a
 *.so

@@ -1,0 +1,36 @@
+/// Activity indicators shared by the chat, scene runner and gallery.
+namespace desktop
+
+/// The three dots of a turn that works. They take turns to light up and swell a little, like those of someone typing in Messages.
+fn working_dots<Msg>(mut v: ui.View<Msg>, p: Paint) {
+    let (turn,wheel,wide) = (2.0944f32,60.0f32,4.6f32)
+    let rest = ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.35), caps: ui.CAP_ROUND }
+    // The light is on the rim of a wheel that turns behind the dots, too big to see it move. Two arcs that meet head to
+    // head, each with a fading tail, make it come and go softly. A third of a turn lies between two dots.
+    let light = ui.canvas.StrokeStyle { width: 8.0, ink: p.accent, tail_feather_px: 1.5*wheel*turn, drift: .Spin { rad_per_s: 3.0*turn/1.2 } }
+    let round = v.style(ui.Style { corners: .Circle, clip_children: true })
+    v.row("dots",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, gap: 1.8 }) { mut v =>
+        v.decorative()
+        for i in 0..3 {
+            v.stack("dot-$i",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: wide }, style: round }) { mut v =>
+                v.canvas_static("light",ui.Size { w: wide, h: wide }) { mut c =>
+                    let mid = wide/2.0
+                    c.line(ui.canvas.Pt.new(mid,mid),ui.canvas.Pt.new(mid+0.01,mid),rest)
+                    let at = -turn*i.to_f32()
+                    let hub = ui.canvas.Pt.new(mid,mid+wheel)
+                    c.arc(hub,wheel,at-turn,at,light)
+                    c.arc(hub,wheel,at+turn,at,light)
+                }
+            }
+        }
+    }
+}
+
+/// Before the first step or word of an answer.
+fn working_row<Msg>(mut v: ui.View<Msg>, p: Paint, about: str) {
+    v.row("working",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        working_dots(mut v,p)
+        caption(mut v,"word",about,p.dim,15.0,0,false)
+    }
+}
+

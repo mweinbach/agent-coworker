@@ -247,7 +247,7 @@ pid_ps=$!
 stage_pkgs &
 pid_pkg=$!
 embed_pids=()
-for script in config_core/embed.sh prompts/embed.sh builtin_files/embed.sh drawing_fonts/embed.sh desktop/embed.sh; do
+for script in config_core/embed.sh prompts/embed.sh builtin_files/embed.sh drawing_fonts/embed.sh desktop_kit/embed.sh; do
   if [ "$force" -eq 1 ]; then
     COWORK_EMBED_FORCE=1 "$script" &
   else

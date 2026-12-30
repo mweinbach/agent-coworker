@@ -116,12 +116,7 @@ fn switch_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
     let handler = n.on(["onChange","onToggle"])
     let label = n.option_label("Toggle")
     v.row("switch",ui.Box { gap: 8.0, align: .Center, min_h: 24.0 }) { mut v =>
-        if handler != "" { switch(mut v,p,"control",label,on,b.does(handler,.Bool { value: !on })) } else {
-            let track = v.style(ui.Style { bg: .Some(if on { p.strong } else { p.edge_strong }), corners: .Capsule, opacity: 0.5 })
-            v.row("track",ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: track, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0,0.0) }) { mut v =>
-                v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(color(0xffffff)), corners: .Circle }) })
-            }
-        }
+        limited_switch(mut v,p,"control",label,Flip { on, can: handler != "" && !n.flag("disabled") },b.does(handler,.Bool { value: !on }))
         set_text(mut v,"label",label,p.plain_text(if n.flag("disabled") { p.dim } else { p.text }),width-44.0)
     }
 }
@@ -406,12 +401,9 @@ fn input_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
 fn text_field(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, words: (str,str), handler: str, enter: str) {
     let (hint,name) = words
     let text = b.text(n)
-    let style = v.style(ui.Style {
-        bg: .Some(p.input), radius: 8.0, color: .Some(if text == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
-        border: .Some(p.edge), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
-    })
+    let spec = field_style(mut v,p,text == "")
     let was = n.word(n.text_prop())
-    v.field("text",if hint == "" { name } else { hint },text,ui.FieldSpec { style }) { move value =>
+    v.field("text",if hint == "" { name } else { hint },text,spec) { move value =>
         .Chat(.Live(.Type { block: b.key.clone(), field: TypedText { field: n.field(), text: move value, was: was.clone() }, handler: handler.clone() }))
     }
     if enter != "" { v.on_key(.Enter,ui.Mods {},b.does(enter,loose.text(text))) }

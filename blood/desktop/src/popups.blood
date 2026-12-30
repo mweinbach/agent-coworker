@@ -173,14 +173,6 @@ fn popup_place(at: ui.Rect, size: ui.Size, window: ui.Size, right: bool) -> ui.R
         size.w,h)
 }
 
-/// A floating panel: a solid fill, one thin edge and a soft shadow.
-fn floating(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
-    v.style(ui.Style {
-        overlay: true, bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius, clip_children: true,
-        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.18 }, scale: 1.0-(1.0-p.shown)*0.06, anchor_y: p.anchor,
-    })
-}
-
 /// The panel of a message at the bottom. It rises into its place, and leaves alone when others stay.
 fn rising(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
     let own = floating(mut v,p)
@@ -188,20 +180,9 @@ fn rising(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
     v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(if p.lively { LIVELY.enter } else { CALM.enter }), ..style })
 }
 
-/// The shade behind a card that is on its way.
-fn Paint.veil(p: Paint) -> ui.Color { p.scrim.with_alpha(p.scrim.a*std.num.clamp(p.shown,0.0,1.0)) }
-
 /// The style of what a card stands in: the card gets solid on its way.
 /// It is never quite clear, because the library gives no focus to a field that cannot be seen, and forgets that it was asked.
 fn coming(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId { if p.shown >= 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: std.num.clamp(p.shown,0.01,1.0) }) } }
-
-/// Covers the window, so that nothing behind takes the click that closes what is open.
-fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() })
-    v.rect("backdrop",ui.Box { w: .Fill, h: .Fill, style })
-    v.on_click(move msg)
-    v.decorative()
-}
 
 /// What only follows the pointer or ends a press. The press may have just opened a menu, so the menu stays.
 fn Msg.only_follows(msg: Msg) -> bool {
@@ -408,18 +389,9 @@ fn menu_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, lab
 /// A square button with an icon that opens any popup. The button itself takes the press, so this is part of it.
 @inline
 fn glyph_popup(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, open: bool, make: ui.Rect -> Popup) {
-    let style = v.style(ui.Style {
-        bg: .Some(if open { p.select } else { ui.Color.clear() }), hover_bg: .Some(if open { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
-    })
-    v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
-        v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
+    glyph_sized_with(mut v,p,key,name,label,GlyphLook { on: open },.Popup(.Close)) { mut v =>
         v.describe(if open { ui.EXPANDED } else { 0u8 },"")
         opens_popup(mut v) { at => make(at) }
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.decorative()
-            symbol(mut v,"icon",name,16.0,if open { p.text } else { p.dim })
-        }
     }
 }
 
@@ -438,19 +410,8 @@ fn choice_box_in_chat(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: 
 @inline
 priv fn choice_control(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, in_chat: bool, items: () -> Vec<MenuItem>) {
     let open = s.popup.key == key
-    let style = v.style(ui.Style {
-        bg: .Some(p.soft), hover_bg: .Some(p.tint(p.text,0.12)), pressed_bg: .Some(p.pressed), radius: 8.0,
-        border: .Some(if open { p.focus } else { p.soft }), border_w: if open { 1.5 } else { 0.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
-    })
-    v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
-        v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
-        v.describe(if open { ui.EXPANDED } else { 0u8 },value)
+    choice_trigger_with(mut v,p,key,label,value,width,open,.Popup(.Close)) { mut v =>
         popup_control(mut v,in_chat) { at => Popup { key: key.clone(), at, items: items(), width: at.w } }
-        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
-            v.decorative()
-            caption(mut v,"value",value,p.text,14.0,0,true)
-            symbol(mut v,"arrow","chevron-down",14.0,p.dim)
-        }
     }
 }
 

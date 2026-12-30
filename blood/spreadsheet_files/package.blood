@@ -4,9 +4,9 @@
 Package {
     name: "spreadsheet_files"
     src: "src"
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_text" }
         Dep { name: "office_files" }

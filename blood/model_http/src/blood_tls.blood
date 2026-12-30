@@ -8,14 +8,14 @@ struct Roots { store: Option<tls.TrustStore> = .None, read_at: u64 = 0 }
 priv const ROOTS_LAST_NS: u64 = 600_000_000_000
 
 fn blood_open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline, roots: std.sync.Mutex<Roots>) -> TlsLink
-    needs { std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { inference.CallError } {
+    needs { std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { inference.CallError } {
     let fd = dial(url, proxies, deadline)?
     let _ = keep_alive(fd)
     let stream = shake_hands(move fd, url.host, roots, deadline.at_ns) catch { e => fail tls_failure(e, deadline) }
     TlsLink { side: .Blood { stream } }
 }
 
-fn blood_read(mut stream: tls.io.Stream, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn blood_read(mut stream: tls.io.Stream, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { Stop } {
     loop {
         let (after, flow) = stream.read(mut into)
         stream = after
@@ -29,7 +29,7 @@ fn blood_read(mut stream: tls.io.Stream, mut into: std.bytes.Bytes, until: Optio
     }
 }
 
-fn blood_write(mut stream: tls.io.Stream, data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn blood_write(mut stream: tls.io.Stream, data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { Stop } {
     let sent: u64 = 0
     while sent < data.len || stream.wants_write() {
         let (after, flow) = stream.write(data[sent..])
@@ -47,7 +47,7 @@ fn blood_write(mut stream: tls.io.Stream, data: [u8], until: u64) needs { std.sy
 fn forget_roots(move roots: std.sync.Mutex<Roots>) { let _ = std.sync.Mutex.into_inner(move roots) }
 
 priv fn shake_hands(move fd: std.os.Fd, host: str, roots: std.sync.Mutex<Roots>, until: u64) -> tls.io.Stream
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Stop } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Stop } {
     let ready = try client_setup(host, roots)
     let (config, seed) = match ready {
         .Ok(r) => r
@@ -56,7 +56,7 @@ priv fn shake_hands(move fd: std.os.Fd, host: str, roots: std.sync.Mutex<Roots>,
             fail e
         }
     }
-    let hands = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+    let hands = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall()) catch { e => fail tls_stop(e) }
     loop {
         // This closes the connection when it fails.
         let step = hands.advance() catch { e => {

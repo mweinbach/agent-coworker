@@ -45,7 +45,7 @@ fn style_number(name: str, start: str) -> Option<u64> {
 }
 
 pub fn slicer_colors(style: Option<str>, theme: sheet_model.Theme) -> SlicerColors {
-    let name = style ?? ""
+    let name = (style ?? "").clone()
     while name.starts_with("Time") { name = "${name[4..name.len()]}" }
     let dark = style_number(name, "SlicerStyleDark")
     let number = style_number(name, "SlicerStyleLight") ?? dark ?? 1

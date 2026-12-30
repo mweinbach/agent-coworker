@@ -21,7 +21,7 @@ priv fn request_fixture(mut link: tls.io.Stream) -> (str, std.json.Value) needs 
     }
 }
 
-fn https_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>,
+fn https_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.Server>, token: std.Redacted<str>,
     chain: [u8], issuer: [u8; 32], start_step: u64, end_step: u64) needs { FixtureIo } fails { mobile_relay.Fault } {
     // Each response closes, requiring the same validated authority on the next dial.
     for i in start_step..end_step {

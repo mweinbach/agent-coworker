@@ -8,7 +8,7 @@ priv struct Issued {
 }
 
 fn issued_listener(home: str, reg: mobile_relay.Registration) -> Issued
-    needs { mobile_relay.Registry, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.tasks.Tasks, std.sys.TlsRoots }
+    needs { mobile_relay.Registry, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.tasks.Tasks, std.sys.TlsRoots, tls.Tls }
     fails { mobile_relay.Fault } {
     let roots = tls.TrustStore.system() catch { _ => fail .Invalid }
     let pending = mobile_tls.Pending.new(reg.hostname) catch { _ => fail .Invalid }

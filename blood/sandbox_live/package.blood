@@ -9,7 +9,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "runtime_core" }
         Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

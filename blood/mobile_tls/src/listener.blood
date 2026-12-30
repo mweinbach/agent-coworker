@@ -17,7 +17,7 @@ pub struct Pins {
 /// serve has returned, then call close once. A request or a stream never owns the signing key.
 pub struct Listener {
     priv socket: std.os.Fd,
-    priv server: std.sync.Mutex<tls.TlsServer>,
+    priv server: std.sync.Mutex<tls.Server>,
     priv issued_port: Option<u16> = .None,
     pub pins: Pins,
     pub port: u16,
@@ -25,23 +25,23 @@ pub struct Listener {
 
 /// Bind to IPv4 loopback. Zero requests the last successful port, then an ephemeral port.
 pub fn Listener.open(root: str, port: u16, rotate: bool = false) -> Listener
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net } fails { Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, tls.Tls } fails { Error } {
     Listener.open_at(root, "127.0.0.1", port, rotate)?
 }
 
 /// Only the explicit startup host selects the interface. No discovery, DNS or wildcard fallback.
 pub fn Listener.open_at(root: str, host: str, port: u16, rotate: bool = false) -> Listener
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net } fails { Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, tls.Tls } fails { Error } {
     let ip = std.sys.IpAddr.parse(if host == "localhost" { "127.0.0.1" } else { host }) catch { _ => fail .InvalidHost }
     let dir = private_store(root)?
     let lock = lock_store(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let (fd, at) = listen_at(ip, preferred_port(dir, port)?)?
     errdefer std.sys.Net.close_quiet(move fd)
-    let creds = load_identity(dir, rotate, std.sys.Clock.wall())?
-    errdefer creds.close()
+    let (server, pins) = load_identity(dir, rotate, std.sys.Clock.wall())?.serve()?
+    errdefer tls.Tls.close_server(move server)
     remember_port(dir, at)?
-    attach(move fd, at, move creds, .None)
+    attach(move fd, at, move server, move pins, .None)
 }
 
 /// Only a verified, in-memory identity and an explicit IPv4 loopback bind can
@@ -49,15 +49,15 @@ pub fn Listener.open_at(root: str, host: str, port: u16, rotate: bool = false) -
 /// The named identity has no fallback for mismatched SNI. Blood selects the
 /// sole identity for absent SNI, so clients must still verify the DNS name and pins.
 pub fn Listener.open_with_identity(root: str, host: str, port: u16, move id: Identity) -> Listener
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, tls.Tls } fails { Error } {
     if host != "127.0.0.1" { id.close(); fail .InvalidHost }
-    let creds = id.take(std.sys.Clock.wall())?
-    errdefer creds.close()
+    let (server, pins) = id.take(std.sys.Clock.wall())?.serve()?
+    errdefer tls.Tls.close_server(move server)
     let ip = std.sys.IpAddr.parse(host) catch { _ => fail .InvalidHost }
     // Check the owner's home without reading or writing the direct PEM or saved port.
     let _ = private_store(root)?
     let (fd, at) = listen_at(ip, port)?
-    attach(move fd, at, move creds, .Some(at))
+    attach(move fd, at, move server, move pins, .Some(at))
 }
 
 /// Use the bound port captured at construction. A direct listener is never eligible.
@@ -72,9 +72,14 @@ priv fn listen_at(ip: std.sys.IpAddr, preferred: u16) -> (std.os.Fd, u16)
     (move fd, at)
 }
 
-priv fn attach(move fd: std.os.Fd, at: u16, move creds: Credentials, issued_port: Option<u16>) -> Listener {
-    let Credentials { server, pins } = move creds
+priv fn attach(move fd: std.os.Fd, at: u16, move server: tls.Server, move pins: Pins, issued_port: Option<u16>) -> Listener {
     Listener { socket: move fd, server: std.sync.Mutex.new(move server), pins, port: at, issued_port }
+}
+
+priv fn Credentials.serve(move creds: Credentials) -> (tls.Server, Pins) needs { tls.Tls } fails { Error } {
+    let Credentials { config, pins } = move creds
+    let server = tls.Tls.open_server(move config) catch { _ => fail .Identity }
+    (move server, pins)
 }
 
 priv fn bind(ip: std.sys.IpAddr, preferred: u16) -> std.os.Fd needs { std.sys.Net } fails { Error } {
@@ -88,10 +93,10 @@ priv fn bind(ip: std.sys.IpAddr, preferred: u16) -> std.os.Fd needs { std.sys.Ne
 }
 
 /// Call after joining serve. Consumes both owned handles, including the TLS signing key.
-pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, tls.Tls } {
     let Listener { socket, server, .. } = move l
     std.sys.Net.close_quiet(move socket)
-    std.sync.Mutex.into_inner(move server).close()
+    tls.Tls.close_server(std.sync.Mutex.into_inner(move server))
 }
 
 /// One phone holds one of these for as long as it listens for events. Anyone on the network can hold others for some
@@ -121,7 +126,7 @@ pub fn Listener.serve(l: Listener, each: (mut Connection, Request) -> ())
     }
 }
 
-/// TlsServer is linear. Hold the lock for one non-blocking accept and creating a handshake
+/// tls.Server is linear. Hold the lock for one non-blocking accept and creating a handshake
 /// handle, never for peer I/O. Each handle then owns its own share of the TLS configuration.
 fn Listener.next(l: Listener) -> Option<tls.io.Handshake> needs { Socket, std.sys.Random } {
     while !std.tasks.scope_cancelled() {
@@ -134,7 +139,7 @@ fn Listener.next(l: Listener) -> Option<tls.io.Handshake> needs { Socket, std.sy
                     std.sys.Net.close_quiet(move fd)
                     fail std.sys.io(.Invalid, "random")
                 }
-                tls.io.Handshake.server_manual(server, move fd, seed)
+                tls.io.Handshake.server_manual(server, move fd, seed) catch { _ => fail std.sys.io(.Invalid, "tls") }
             }
         }
         match move accepted {

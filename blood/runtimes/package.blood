@@ -7,7 +7,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }

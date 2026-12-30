@@ -95,7 +95,7 @@ priv fn asked_for(requests: Vec<str>) -> Vec<str> {
 /// One read after the other, each with its own question. None is for [[saved_models]].
 priv fn reads(l: Lab, server: str, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
     needs {
-        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     } {
     let made: Option<ModelSources> = try l.sources(server)
     assert made.is_some()
@@ -214,7 +214,7 @@ test "a provider that fails keeps its last list and says why" {
 /// Reads without a server.
 priv fn provide_none(l: Lab, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
     needs {
-        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     } { reads(l, "http://127.0.0.1:1", questions) }
 
 test "a slow provider doesn't hold up the others, and only the wanted one is asked" {
@@ -480,7 +480,7 @@ test "learns how much Google's models think, and tells the next step" {
             ("/google/v1beta/models?", json_answer(entries)), ("/google/v1beta/models/gemini-9-pro ", json_answer(r#"{"name":"models/gemini-9-pro","supportedThinkingLevels":["LOW","HIGH"]}"#)),
             ("/google/v1beta/models/gemini-9-old ", answer_of("404 No", [])),
         ]
-        let (_, requests) = served(routes) { server => provide { model_http.SystemTls, model_http.KeptConnections } { learn_google(l, server) } }?
+        let (_, requests) = provide { model_http.SystemTls, model_http.KeptConnections } { served(routes) { server => learn_google(l, server) }? }
         // The list, and each model, one of them twice.
         assert requests.len() == 4
         let file = "${tmp.path()}/.cowork/cache/models/google-reasoning.json"

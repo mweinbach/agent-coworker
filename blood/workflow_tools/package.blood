@@ -7,7 +7,7 @@ Package {
         Dep { name: "host_path" }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process], allow_ffi: true }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "js_compile" }
         Dep { name: "js_vm", caps: [.Clock, .Fs] }

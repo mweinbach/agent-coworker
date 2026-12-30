@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep { name: "host_path" }
         Dep { name: "client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "loose" }
         Dep { name: "protocol" }

@@ -3,9 +3,9 @@
 Package {
     name: "mcp_files"
     src: "src"
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "loose" }
         Dep { name: "mcp_core" }

@@ -4,10 +4,10 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Process, .Random, .Stdio]
     deps: [
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "loose" }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
     ]
-    test_deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+    test_deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }]
     test_caps: [.Env]
 }

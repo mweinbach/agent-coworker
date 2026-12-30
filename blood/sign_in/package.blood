@@ -10,7 +10,7 @@ Package {
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "anthropic_messages", caps: [.Clock, .Random] }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "loose" }
         Dep { name: "protocol" }

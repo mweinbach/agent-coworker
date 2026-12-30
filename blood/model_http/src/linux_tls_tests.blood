@@ -9,14 +9,14 @@ priv layer LinuxWithRoot(at: i64): Tls needs { AppleTlsSys, std.os.Libc, std.sys
         let root = TestRoot { der: std.text.from_hex(APPLE_ROOT) ?? [], at }
         TlsLink.linux(LinuxLink.open(url, proxies, deadline, .Some(root))?)
     }
-    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { link_read(mut link, mut into, until)? }
-    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { link_write(mut link, data, until)? }
-    fn close(move link: TlsLink) { link_close(move link) }
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { provide { tls.Disabled } { link_read(mut link, mut into, until)? } }
+    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { provide { tls.Disabled } { link_write(mut link, data, until)? } }
+    fn close(move link: TlsLink) { provide { tls.Disabled } { link_close(move link) } }
 }
 
 /// Answers from the server, what the proxy was asked and the number of requests on this connection.
 priv fn ask_linux(host: str, at: i64, through_proxy: bool, lines: Vec<Line>, body: str, times: u64) -> (Vec<str>, Vec<str>, Vec<u64>)
-    needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    needs { AppleTlsSys, tls.Tls, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -25,18 +25,18 @@ priv fn ask_linux(host: str, at: i64, through_proxy: bool, lines: Vec<Line>, bod
         ("https://${host}/", proxy, ["HTTP/1.1 200 Connection established\r\n\r\n"])
     } else { ("https://${host}:${port}/", ProxySettings.none(), []) }
     scope {
-        let server = fork { try serve_apple(listener, says, lines) }
+        let server = fork { serve_apple(listener, says, lines) }
         let answers: Vec<str> = []
         provide { LinuxWithRoot(at), KeptConnections } {
             for _ in 0..times { answers.push(ask_with(Post { url: url.clone(), body: body.clone(), headers_timeout_ms: 5_000, proxies: proxies.clone() })) }
         }
-        let (asked, counts) = server.join_ok()?
+        let (asked, counts) = server.join_ok()
         (answers, asked, counts)
     }
 }
 
 test "OpenSSL uses one CONNECT tunnel for several streamed requests" {
-    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !(std.os.target() is .Linux) { return }
         let long = "0123456789".repeat(150_000)
         let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${long.len() + 8}\r\n\r\ndata: ${long}\n\n"
@@ -48,7 +48,7 @@ test "OpenSSL uses one CONNECT tunnel for several streamed requests" {
 }
 
 test "OpenSSL checks the origin's name and certificate dates" {
-    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !(std.os.target() is .Linux) { return }
         for (host, at, proxy, why) in [
             ("127.0.0.1", VALID_AT, false, "it is for another name"),
@@ -64,27 +64,27 @@ test "OpenSSL checks the origin's name and certificate dates" {
 }
 
 test "Linux SystemTls refuses the test issuer without retrying" {
-    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !(std.os.target() is .Linux) { return }
         let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         scope {
-            let server = fork { try serve_apple(listener, [], [Line { answers: [SHORT] }]) }
+            let server = fork { serve_apple(listener, [], [Line { answers: [SHORT] }]) }
             provide { SystemTls, KeptConnections } {
                 match (try EventStream.open(Post { url: "https://localhost:${port}/", body: "{}", headers_timeout_ms: 5_000 })) {
                     .Ok(s) => { s.close(); assert false }
                     .Err(e) => assert e.message.contains("certificate isn't valid") && !e.can_retry()
                 }
             }
-            let (_, counts) = server.join_ok()?
+            let (_, counts) = server.join_ok()
             assert counts == [0]
         }
     }
 }
 
 test "OpenSSL accepts a clean end and reports a cut-off stream" {
-    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !(std.os.target() is .Linux) { return }
         let (answers, _, counts) = ask_linux("localhost", VALID_AT, false, [Line { answers: [ENDLESS] }, Line { answers: [ENDLESS], cut: true }], "{}", 2)?
         assert answers == ["a", "SSE stream decode error: HTTP transport error: the server closed the connection"]

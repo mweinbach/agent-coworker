@@ -5,7 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "host_path" }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "loose" }
         Dep { name: "wire" }
     ]

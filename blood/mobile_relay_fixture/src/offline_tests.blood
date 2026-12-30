@@ -25,7 +25,7 @@ priv fn fixture_grant(port: u16, token: std.Redacted<str>) -> mobile_relay.Regis
     provide { LocalGrant(token) } { mobile_relay.register(mobile_relay.Owner.loopback(port, "offline", PHONE_NAME)?)? }
 }
 
-priv fn fixture_attach(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>, ok: bool)
+priv fn fixture_attach(socket: std.os.Fd, identity: std.sync.Mutex<tls.Server>, token: std.Redacted<str>, ok: bool)
     needs { FixtureIo } fails { mobile_relay.Fault } {
     let incoming = std.bytes.Bytes.new()
     defer incoming.zeroize()
@@ -37,7 +37,7 @@ priv fn fixture_attach(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer
 }
 
 test "verified WSS upgrades, sends its grant only after upgrade and awaits attach before returning" {
-    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("cowork-mobile-wss")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let signing = seed()?
@@ -51,7 +51,7 @@ test "verified WSS upgrades, sends its grant only after upgrade and awaits attac
         std.sys.Net.set_nonblocking(socket, true)?
         let port = std.sys.Net.local_port(socket)?
         let server = std.sync.Mutex.new(fixture_server(root.view_of(), signing)?)
-        defer std.sync.Mutex.into_inner(move server).close()
+        defer tls.Tls.close_server(std.sync.Mutex.into_inner(move server))
         let token = disposable()?
         let reg = fixture_grant(port, token)?
         provide { TestRoots(root.clone()), model_http.BloodTls } {
@@ -112,13 +112,13 @@ priv fn do_https(owner: mobile_relay.Owner, trust: tls.TrustStore) needs { mobil
 }
 
 test "HTTPS adapter submits only the CSR, trusts a disposable issuer, authenticates deletion and refuses a redirect" {
-    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let signing = seed()?
         defer std.crypto.Wipe.wipe_in_place(mut signing)
         let root = authority(signing)?
         let trust = trusted(root.view_of())?
         let server = std.sync.Mutex.new(fixture_server(root.view_of(), signing)?)
-        defer std.sync.Mutex.into_inner(move server).close()
+        defer tls.Tls.close_server(std.sync.Mutex.into_inner(move server))
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
@@ -138,7 +138,7 @@ test "HTTPS adapter submits only the CSR, trusts a disposable issuer, authentica
 }
 
 test "standalone transaction includes offline enrollment, attachment, pairing and shutdown" {
-    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         assert (try exercise()).is_ok()
     }
 }
@@ -149,7 +149,7 @@ priv fn probe(reg: mobile_relay.Registration, cert: mobile_relay.Certificate, ph
     session.close()
 }
 
-priv fn no_protocol_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>) needs { FixtureIo } fails { mobile_relay.Fault } {
+priv fn no_protocol_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.Server>) needs { FixtureIo } fails { mobile_relay.Fault } {
     let stream = peer(socket, server)?
     defer stream.close()
     upgrade_fixture(mut stream, "")?
@@ -158,7 +158,7 @@ priv fn no_protocol_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsSer
     if !((try receive_fixture(mut stream, mut drain)) is .Err(.Closed)) || !drain.is_empty() { fail .Rejected }
 }
 
-priv fn tls_peer_refused(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>) needs { FixtureIo } fails { mobile_relay.Fault } {
+priv fn tls_peer_refused(socket: std.os.Fd, server: std.sync.Mutex<tls.Server>) needs { FixtureIo } fails { mobile_relay.Fault } {
     match move (try peer(socket, server)) {
         .Err(.Transport) | .Err(.Closed) => {}
         .Ok(link) => { link.close(); fail .Invalid }

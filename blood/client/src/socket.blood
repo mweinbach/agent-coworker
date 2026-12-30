@@ -12,7 +12,7 @@ fn Worker.communicate(w: Worker, o: Options, peer: Endpoint, owner: Option<str> 
         allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000,
         client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE },
     }
-    provide { http.LiteralLookup } {
+    provide { http.LiteralLookup, tls.Disabled } {
         let socket = http.WsConn.connect_with_roots(peer.ws, authenticated(peer), .Some(protocol.WEBSOCKET_SUBPROTOCOL), config, tls.TrustStore.new()) catch { _ => fail problem("Could not open the local Cowork WebSocket.") }
         defer socket.close(http.WsClose.normal(), 200)
         if socket.protocol_cloned() != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { fail problem("The server selected an incompatible WebSocket protocol.") }
@@ -24,11 +24,11 @@ fn Worker.communicate(w: Worker, o: Options, peer: Endpoint, owner: Option<str> 
 
 priv fn stalled() -> Error { problem("Cowork client fell behind the incoming stream. Reconnect and reload the thread.") }
 
-priv fn write_frame(mut socket: http.WsConn, raw: str) needs { Socket } fails { Error } {
+priv fn write_frame(mut socket: http.WsConn, raw: str) needs { Socket, tls.Tls } fails { Error } {
     socket.send_text(raw,http.read_deadline(std.sys.Clock.now(),5_000)) catch { _ => fail problem("Could not send a frame to cowork-server.") }
 }
 
-priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) -> bool needs { Socket } fails { Error } {
+priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) -> bool needs { Socket, tls.Tls } fails { Error } {
     let info = loose.object([("name",loose.text(o.name)),("version",loose.text(o.version))])
     let caps = loose.object([("experimentalApi",loose.flag(false)),("toolRetryLineage",loose.flag(true))])
     let hello = loose.object([("clientInfo",info),("capabilities",caps)])
@@ -53,7 +53,7 @@ priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) -> bool
 }
 
 /// Reads at most one event. No frame is restarted after a partial read or a timeout.
-priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket } fails { Error } {
+priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket, tls.Tls } fails { Error } {
     let next = socket.next_event(http.read_deadline(std.sys.Clock.now(), 15)) catch {
         http.WsConnError.Transport(.Timeout { .. }) => return .None
         _ => fail problem("Lost the WebSocket connection to cowork-server.")
@@ -66,7 +66,7 @@ priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket } fail
     }
 }
 
-priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint, owner: Option<str> -> Option<str>) needs { Socket, http.HostLookup } fails { Error } {
+priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint, owner: Option<str> -> Option<str>) needs { Socket, tls.Tls, http.HostLookup } fails { Error } {
     // Projects that the server has not answered about yet.
     let asked: Vec<str> = []
     while !w.stopped() {

@@ -2,7 +2,7 @@
 /// anchor is freshly generated in memory, and all reads check cancellation and a deadline.
 namespace mobile_relay_fixture
 
-bundle FixtureIo = { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random }
+bundle FixtureIo = { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, tls.Tls }
 
 fn readable(fd: std.os.BorrowedFd, writing: bool) needs { std.sys.Clock, std.sys.Poll } fails { mobile_relay.Fault } {
     let poll = std.sys.Poll.open() catch { _ => fail .Transport }
@@ -13,12 +13,13 @@ fn readable(fd: std.os.BorrowedFd, writing: bool) needs { std.sys.Clock, std.sys
     if !((try http.poll.wait_until(mut poll, mut events, .Some(std.sys.Clock.now() + 5_000_000_000))) is .Ok(.Ready)) { fail .Timeout }
 }
 
-fn peer(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer>) -> tls.io.Stream needs { FixtureIo } fails { mobile_relay.Fault } {
+fn peer(socket: std.os.Fd, identity: std.sync.Mutex<tls.Server>) -> tls.io.Stream needs { FixtureIo } fails { mobile_relay.Fault } {
     let entropy = seed()?
     defer std.crypto.Wipe.wipe_in_place(mut entropy)
     readable(socket.borrow(), false)?
     let fd = std.sys.Net.accept_nonblocking(socket) catch { _ => fail .Transport }
-    let hs = identity.with { mut srv => tls.io.Handshake.server_manual(srv, move fd, entropy) }
+    let opened = identity.with { mut srv => try tls.io.Handshake.server_manual(srv, move fd, entropy) }
+    let .Ok(hs) = move opened else { fail .Transport }
     loop (current: tls.io.Handshake = hs) {
         let state = current.advance() catch { _ => fail .Transport }
         match move state {

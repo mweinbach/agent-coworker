@@ -1,7 +1,7 @@
 namespace mobile_tls
 
 test "listener remembers the private port, falls back on collision and isolates homes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let home = std.r#test.TempDir.with_prefix("mobile-tls-ports")?
         defer std.r#test.TempDir.close_quiet(move home)
         let l = Listener.open_at(home.path(), "localhost", 0)?
@@ -30,7 +30,7 @@ test "listener remembers the private port, falls back on collision and isolates 
 }
 
 test "stored port needs a known version and a valid u16" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let t = std.r#test.TempDir.with_prefix("mobile-tls-config")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = private_store(t.path())?
@@ -52,7 +52,7 @@ test "stored port needs a known version and a valid u16" {
     }
 }
 
-priv fn refused(home: str, rotate: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
+priv fn refused(home: str, rotate: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, tls.Tls } {
     match move (try Listener.open(home, 0, rotate)) {
         .Ok(l) => { l.close(); false }
         .Err(e) => e == .InvalidHome || e == .Storage
@@ -61,7 +61,7 @@ priv fn refused(home: str, rotate: bool) -> bool needs { std.sys.Fs, std.sys.Ran
 
 test "a development home refuses aliases, redirected files and unsafe key modes before any rotation" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("mobile-tls-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("dev")?
@@ -94,7 +94,7 @@ test "a development home refuses aliases, redirected files and unsafe key modes 
 }
 
 test "the store refuses large and nonregular files and cleans its own temporary files on failure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let t = std.r#test.TempDir.with_prefix("mobile-tls-bounds")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = private_store(t.path())?

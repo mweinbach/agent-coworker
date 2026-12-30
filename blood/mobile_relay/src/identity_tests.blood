@@ -36,13 +36,13 @@ fn authority(key: [u8; 32]) -> Vec<u8> needs { std.sys.Clock } fails { Fault } {
     tls.cert_ca_p256(tls.CertAuthority { common_name: "Disposable fixture CA", key, serial: [1; 16], validity: validity() }) catch { _ => fail .Invalid }
 }
 
-fn fixture_server(root: [u8], signing: [u8; 32]) -> tls.TlsServer needs { std.sys.Clock, std.sys.Random } fails { Fault } {
+fn fixture_server(root: [u8], signing: [u8; 32]) -> tls.Server needs { std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault } {
     let other = seed()?
     defer std.crypto.Wipe.wipe_in_place(mut other)
     let der = tls.cert_leaf_p256("127.0.0.1", validity(), root, signing, other, [3; 16]) catch { _ => fail .Invalid }
     let key = tls.ServerKey.p256(other) catch { _ => fail .Invalid }
     let identity = tls.ServerIdentity { chain: [der], key, names: [] }
-    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }) catch { _ => fail .Invalid }
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }) catch { _ => fail .Invalid }
 }
 
 /// Stock TLS takes the subject's private scalar for issuance. Instead, substitute only
@@ -97,7 +97,7 @@ fn issued_identity(root: [u8], signing: [u8; 32]) -> (Certificate, mobile_tls.Id
 }
 
 test "in-memory issued identity binds mobile listener pins and a private ephemeral port" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-relay-id")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let signing = seed()?
@@ -111,6 +111,6 @@ test "in-memory issued identity binds mobile listener pins and a private ephemer
         assert std.enc.hex_32(std.crypto.sha256(der[0].view_of())) == listener.pins.cert_sha256
         assert !std.sys.Fs.exists(temp.join("mobile-pairing/tls-key.pem")?)?
         let server = fixture_server(root.view_of(), signing)?
-        server.close()
+        tls.Tls.close_server(move server)
     }
 }

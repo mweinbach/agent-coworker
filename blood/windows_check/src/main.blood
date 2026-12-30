@@ -161,7 +161,7 @@ priv fn check_mcp(env: std.sys.EnvMap)
 }
 
 priv fn check_agent_programs() needs {
-    model_http.AppleTlsSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
+    model_http.AppleTlsSys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.tasks.Tasks
 } {
     let .Ok(ours) = try std.sys.EnvMap.from([("A", "1")]) else { return }

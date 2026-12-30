@@ -81,8 +81,8 @@ priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, b
     }
     // Never share the application's previous connection for this name. BloodTls uses these
     // services for the socket as well as the TLS handshake, on macOS too.
-    if is_proxied { return provide { model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? } }
-    provide { Pinned(bare(url.host), checked), model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? }
+    if is_proxied { return provide { tls.Unaudited, model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? } }
+    provide { Pinned(bare(url.host), checked), tls.Unaudited, model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? }
 }
 
 priv fn ask_for(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, ask: model_http.Ask, until: u64) -> Received

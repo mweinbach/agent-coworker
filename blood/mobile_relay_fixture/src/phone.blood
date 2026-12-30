@@ -115,7 +115,7 @@ priv fn admission(mut link: tls.io.Stream, mut ws: std.bytes.Bytes) needs { Fixt
     for i in 0..MAX_PHONES { ctrl(mut link, "{\"type\":\"reset\",\"conn\":${i}}")? }
 }
 
-fn mock_relay(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>,
+fn mock_relay(socket: std.os.Fd, server: std.sync.Mutex<tls.Server>, token: std.Redacted<str>,
     roots: tls.TrustStore, paired: std.sync.Channel<PairedFixture>, requested: std.sync.Channel<bool>, finished: std.sync.Channel<bool>) needs { FixtureIo } fails { mobile_relay.Fault } {
     let link = peer(socket, server)?
     defer link.close()
@@ -183,7 +183,7 @@ fn mobile_endpoint(l: mobile_tls.Listener) -> mobile_pair.Endpoint {
 }
 
 fn dispatch_phone(mut c: mobile_tls.Connection, req: mobile_tls.Request, service: mobile_pair.Service)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, tls.Tls } {
     let token = mobile_pair.bearer(req.header("authorization") ?? "")
     let id = req.header("x-cowork-mobile-device-id") ?? ""
     let result = if req.path != "/events" { mobile_pair.Reply { status: 404, body: "" } }

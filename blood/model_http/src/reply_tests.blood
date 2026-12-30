@@ -13,7 +13,7 @@ priv fn fetched(plays: Vec<Play>, ask: Ask, most: u64) -> (Result<Fetched, infer
     scope {
         let server = fork { serve(listener, plays) }
         let got: Result<Fetched, inference.CallError> = .Err(inference.CallError.aborted())
-        provide { BloodTls, KeptConnections } { got = try fetch(there, most) }
+        provide { tls.Unaudited, BloodTls, KeptConnections } { got = try fetch(there, most) }
         (got, server.join_ok())
     }
 }

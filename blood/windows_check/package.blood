@@ -66,7 +66,7 @@ Package {
         Dep { name: "presentations" }
         Dep { name: "macro_forms" }
         Dep { name: "sheet_macros" }
-        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "js_compile" }
@@ -78,12 +78,12 @@ Package {
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "codex_app_server", caps: [.Clock, .Random] }
         Dep { name: "config_core" }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "mcp_core" }
-        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "runtime_core" }

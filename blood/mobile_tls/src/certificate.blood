@@ -102,11 +102,12 @@ fn tagged(tag: u8, body: [u8]) -> Vec<u8> fails { Error } {
     out.into_vec()
 }
 
-struct Credentials { server: tls.TlsServer, pins: Pins }
+/// A checked configuration with its signing key. [[Listener]] opens the server with it.
+struct Credentials { config: tls.ServerConfig, pins: Pins }
 
 fn Credentials.close(move creds: Credentials) {
-    let Credentials { server, .. } = move creds
-    server.close()
+    let Credentials { config, .. } = move creds
+    config.wipe()
 }
 
 /// tls checks both the private key and its correspondence to the certificate. Require one
@@ -119,10 +120,9 @@ fn from_pem(cert: [u8], key: [u8], now: std.time.Timestamp) -> Credentials fails
 }
 
 fn credentials(move id: tls.ServerIdentity, move pins: Pins, fallback: Option<u64>) -> Credentials fails { Error } {
-    let server = tls.TlsServer.from_config(tls.ServerConfig {
-        identities: [id], fallback, alpn: ["http/1.1"]
-    }) catch { _ => fail .Identity }
-    Credentials { server, pins }
+    let creds = Credentials { config: tls.ServerConfig { identities: [id], fallback, alpn: ["http/1.1"] }, pins }
+    creds.config.validate() catch { _ => { creds.close(); fail .Identity } }
+    creds
 }
 
 fn load_identity(dir: str, rotate: bool, now: std.time.Timestamp) -> Credentials

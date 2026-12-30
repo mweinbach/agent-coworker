@@ -12,18 +12,18 @@ priv layer FixtureRoots: std.sys.TlsRoots {
     }
 }
 
-priv fn fixture_tls(listener: std.os.Fd) -> str needs { std.sys.Net } fails { tls.ServerConfigError } {
+priv fn fixture_tls(listener: std.os.Fd) -> str needs { std.sys.Net, tls.Tls } {
     let seed = std.text.from_hex(LEAF_KEY) ?? []
     if seed.len() != 32 { return "" }
     let key: [u8; 32] = [0; 32]
     for i in 0..32 { key[i] = seed[i] }
-    let server = tls.TlsServer.from_config(tls.ServerConfig {
+    let server = tls.Tls.open_server(tls.ServerConfig {
         identities: [tls.ServerIdentity { chain: [std.text.from_hex(LEAF) ?? []], key: tls.ServerKey.ed25519(key), names: ["example.test"] }],
         fallback: .Some(0), alpn: ["http/1.1"],
-    })?
-    defer server.close()
+    }) ?? { return "" }
+    defer tls.Tls.close_server(move server)
     let fd = std.sys.Net.accept(listener) ?? { return "" }
-    let hello = tls.io.Handshake.server_manual(server, move fd, [7; 32])
+    let hello = tls.io.Handshake.server_manual(server, move fd, [7; 32]) ?? { return "" }
     let stream = loop {
         let step = hello.advance() ?? { return "" }
         match move step {
@@ -46,7 +46,7 @@ priv fn fixture_tls(listener: std.os.Fd) -> str needs { std.sys.Net } fails { tl
 }
 
 test "TLS over the pinned address verifies the original certificate name before sending any HTTP" {
-    provide { TestHost, Session(config.ToolApiKeys {}) } {
+    provide { TestHost, tls.Unaudited, Session(config.ToolApiKeys {}) } {
         let ctx = online()
         for name in ["example.test", "different.test"] {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -54,7 +54,7 @@ test "TLS over the pinned address verifies the original certificate name before 
             let port = std.sys.Net.local_port(fd)?
             let url = "https://${name}:${port}/pinned"
             let (page, head) = scope {
-                let peer = fork { try fixture_tls(fd) }
+                let peer = fork { fixture_tls(fd) }
                 let answer = provide { std.sys.Dns.Memory, FixtureRoots, ToFixture } {
                     std.sys.DnsTable.set(name, ["8.8.8.8"])
                     try ask_page(ctx, url)
@@ -63,10 +63,10 @@ test "TLS over the pinned address verifies the original certificate name before 
             }
             if name == "example.test" {
                 assert page?.contains("secure")
-                assert head?.contains("Host: example.test:${port}")
+                assert head.contains("Host: example.test:${port}")
             } else {
                 assert page.is_err()
-                assert head? == ""
+                assert head == ""
             }
         }
     }

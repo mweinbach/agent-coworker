@@ -10,7 +10,7 @@ Package {
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "bedrock_converse", caps: [.Clock, .Random] }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "google_interactions", caps: [.Clock, .Random] }
         Dep { name: "inference", caps: [.Clock, .Random] }

@@ -320,14 +320,15 @@ test "the server sends its intermediate, refuses wrong SNI and a numeric client 
         assert (try validate_issued(p, leaf, "", roots, ISSUED_NOW)).is_err()
         assert (try validate_issued(p, leaf, "${chain}${chain}", roots, ISSUED_NOW)).is_err()
         let id = p.finish(leaf, chain, roots, ISSUED_NOW)?
-        let creds = id.take(ISSUED_NOW)?
-        defer creds.close()
-        assert issued_handshake(creds.server, DEVICE, roots)? == 2
-        assert (try issued_handshake(creds.server, "someone.example.test", roots)) is .Err(.InvalidHost)
+        let Credentials { config, .. } = id.take(ISSUED_NOW)?
+        let server = tls.TlsServer.from_config(move config)?
+        defer server.close()
+        assert issued_handshake(server, DEVICE, roots)? == 2
+        assert (try issued_handshake(server, "someone.example.test", roots)) is .Err(.InvalidHost)
         // With no SNI Blood selects identity zero. The client still verifies the
         // address, and a numeric IP can never verify this DNS-only certificate.
-        assert (try issued_handshake(creds.server, "127.0.0.1", roots)) is .Err(.Identity)
-        assert (try issued_handshake(creds.server, DEVICE, tls.TrustStore.new())) is .Err(.Identity)
+        assert (try issued_handshake(server, "127.0.0.1", roots)) is .Err(.Identity)
+        assert (try issued_handshake(server, DEVICE, tls.TrustStore.new())) is .Err(.Identity)
     }
 }
 
@@ -339,7 +340,7 @@ priv layer IssuedClock: std.sys.Clock {
 }
 
 test "only issued IPv4 loopback exposes its actual port and never replaces direct pairing state" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let home = std.r#test.TempDir.with_prefix("cowork-issued-listener")?
         defer std.r#test.TempDir.close_quiet(move home)
         let dir = private_store(home.path())?

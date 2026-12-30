@@ -90,7 +90,7 @@ priv fn widths_text(widths: Vec<Option<f32>>) -> str {
         if i > 0 { out.push(";") }
         let .Some(w) = widths[i] else { continue }
         let number = "$w"
-        out.push(if number.ends_with(".0") { number[0..number.len() - 2] } else { number })
+        out.push(if number.ends_with(".0") { number[0..number.len() - 2] } else { number[..] })
         out.push(" pt")
     }
     out

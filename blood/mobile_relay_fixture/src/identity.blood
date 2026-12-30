@@ -36,13 +36,13 @@ fn authority(key: [u8; 32]) -> Vec<u8> needs { std.sys.Clock } fails { mobile_re
     tls.cert_ca_p256(tls.CertAuthority { common_name: "Disposable fixture CA", key, serial: [1; 16], validity: validity() }) catch { _ => fail .Invalid }
 }
 
-fn fixture_server(root: [u8], signing: [u8; 32]) -> tls.TlsServer needs { std.sys.Clock, std.sys.Random } fails { mobile_relay.Fault } {
+fn fixture_server(root: [u8], signing: [u8; 32]) -> tls.Server needs { std.sys.Clock, std.sys.Random, tls.Tls } fails { mobile_relay.Fault } {
     let other = seed()?
     defer std.crypto.Wipe.wipe_in_place(mut other)
     let der = tls.cert_leaf_p256("127.0.0.1", validity(), root, signing, other, [3; 16]) catch { _ => fail .Invalid }
     let key = tls.ServerKey.p256(other) catch { _ => fail .Invalid }
     let identity = tls.ServerIdentity { chain: [der], key, names: [] }
-    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }) catch { _ => fail .Invalid }
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }) catch { _ => fail .Invalid }
 }
 
 /// Stock TLS takes the subject's private scalar for issuance. Instead, substitute only

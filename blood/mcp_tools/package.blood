@@ -5,14 +5,14 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "google_interactions", caps: [.Clock, .Random] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "mcp_core" }
-        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "model_pictures" }
         Dep { name: "protocol" }

@@ -17,22 +17,23 @@ priv layer AppleWithRoot(at: i64): Tls needs { AppleTlsSys, std.sys.Net, std.sys
     fn open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> TlsLink fails { inference.CallError } {
         TlsLink.apple(AppleLink.open(url, proxies, deadline, .Some(TestRoot { der: std.text.from_hex(APPLE_ROOT) ?? [], at }))?)
     }
-    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { link_read(mut link, mut into, until)? }
-    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { link_write(mut link, data, until)? }
-    fn close(move link: TlsLink) { link_close(move link) }
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { provide { tls.Disabled } { link_read(mut link, mut into, until)? } }
+    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { provide { tls.Disabled } { link_write(mut link, data, until)? } }
+    fn close(move link: TlsLink) { provide { tls.Disabled } { link_close(move link) } }
 }
 
 /// Like `serve_lines`, over TLS. The first things it reads are requests to a proxy, which it answers with
 /// `proxy_says`. Those requests, and the number of the others on each connection.
-fn serve_apple(listener: std.os.Fd, proxy_says: Vec<str>, lines: Vec<Line>) -> (Vec<str>, Vec<u64>) needs { std.sys.Net } fails { tls.ServerConfigError } {
+fn serve_apple(listener: std.os.Fd, proxy_says: Vec<str>, lines: Vec<Line>) -> (Vec<str>, Vec<u64>) needs { std.sys.Net, tls.Tls } {
     let key: [u8; 32] = [0; 32]
     let raw = std.text.from_hex(APPLE_LEAF_KEY) ?? []
     for i in 0..32 { key[i] = raw[i] }
-    let server = tls.TlsServer.from_config(tls.ServerConfig {
-        identities: [tls.ServerIdentity { chain: [std.text.from_hex(APPLE_LEAF) ?? []], key: tls.ServerKey.p256(key)?, names: ["localhost", "example.test"] }],
+    let signing = tls.ServerKey.p256(key) ?? { return ([], []) }
+    let server = tls.Tls.open_server(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(APPLE_LEAF) ?? []], key: signing, names: ["localhost", "example.test"] }],
         fallback: .Some(0), alpn: ["http/1.1"],
-    })?
-    defer server.close()
+    }) ?? { return ([], []) }
+    defer tls.Tls.close_server(move server)
     let (asked, counts): (Vec<str>, Vec<u64>) = ([], [])
     for line in lines {
         let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
@@ -48,7 +49,7 @@ fn serve_apple(listener: std.os.Fd, proxy_says: Vec<str>, lines: Vec<Line>) -> (
 /// Sends `body` `times` times to a server that does what `lines` say, at `https://HOST:PORT/` or through it as
 /// a proxy. The answers, what the proxy was asked, and the number of requests on each connection.
 priv fn ask_apple(host: str, at: i64, proxy_says: Vec<str>, lines: Vec<Line>, body: str, times: u64) -> (Vec<str>, Vec<str>, Vec<u64>)
-    needs { AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    needs { AppleTlsSys, tls.Tls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -56,10 +57,10 @@ priv fn ask_apple(host: str, at: i64, proxy_says: Vec<str>, lines: Vec<Line>, bo
         ("https://${host}/", ProxySettings.from_env(std.sys.EnvMap.from([("HTTPS_PROXY", "http://me:p%3Aw@127.0.0.1:${port}")])?))
     }
     scope {
-        let server = fork { try serve_apple(listener, proxy_says, lines) }
+        let server = fork { serve_apple(listener, proxy_says, lines) }
         let answers: Vec<str> = []
         provide { AppleWithRoot(at), KeptConnections } { for _ in 0..times { answers.push(ask_with(Post { url: url.clone(), body: body.clone(), headers_timeout_ms: 5_000, proxies: proxies.clone() })) } }
-        let (asked, counts) = server.join_ok()?
+        let (asked, counts) = server.join_ok()
         (answers, asked, counts)
     }
 }
@@ -67,7 +68,7 @@ priv fn ask_apple(host: str, at: i64, proxy_says: Vec<str>, lines: Vec<Line>, bo
 priv fn is_mac() -> bool { std.os.target() is .MacOs }
 
 test "Apple's TLS connections are used again" {
-    provide { AppleTlsSys, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !is_mac() { return }
         let (answers, _, counts) = ask_apple("localhost", NOW, [], [Line { answers: [SHORT, chunks("9\r\ndata: b\n\n\r\n0\r\n\r\n"), SHORT] }, Line { answers: [SHORT] }], "{}", 4)?
         assert answers == ["a", "b", "a", "a"]
@@ -76,7 +77,7 @@ test "Apple's TLS connections are used again" {
 }
 
 test "certificates that Apple's TLS refuses" {
-    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !is_mac() { return }
         for (host, at, why) in [
             ("127.0.0.1", NOW, "it is for another name"),
@@ -92,21 +93,21 @@ test "certificates that Apple's TLS refuses" {
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         scope {
-            let server = fork { try serve_apple(listener, [], [Line { answers: [SHORT] }]) }
+            let server = fork { serve_apple(listener, [], [Line { answers: [SHORT] }]) }
             provide { SystemTls, KeptConnections } {
                 match (try EventStream.open(Post { url: "https://localhost:${port}/", body: "{}", headers_timeout_ms: 5_000 })) {
                     .Ok(s) => { s.close(); assert false }
                     .Err(e) => assert e.message == "TLS error: the server's certificate isn't valid: this computer doesn't trust its issuer" && !e.can_retry()
                 }
             }
-            let (_, counts) = server.join_ok()?
+            let (_, counts) = server.join_ok()
             assert counts == [0]
         }
     }
 }
 
 test "a connection of Apple's TLS that is cut off" {
-    provide { AppleTlsSys, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !is_mac() { return }
         let half = chunks("9\r\ndata: a\n\n\r\n")
         let (answers, _, counts) = ask_apple("localhost", NOW, [], [Line { answers: [half], cut: true }, Line { answers: [ENDLESS], cut: true }], "{}", 2)?
@@ -117,7 +118,7 @@ test "a connection of Apple's TLS that is cut off" {
 }
 
 test "long requests and answers through Apple's TLS" {
-    provide { AppleTlsSys, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !is_mac() { return }
         let long = "0123456789".repeat(150_000)
         let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${long.len() + 8}\r\n\r\ndata: ${long}\n\n"
@@ -132,7 +133,7 @@ priv const WANTS: str = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Aut
 priv const GRANTED: str = "HTTP/1.1 200 Connection established\r\n\r\n"
 
 test "Apple's TLS through a proxy" {
-    provide { AppleTlsSys, std.sys.Host, std.tasks.PoolTasks } {
+    provide { AppleTlsSys, std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         if !is_mac() { return }
         let (answers, asked, counts) = ask_apple("example.test", NOW, [GRANTED], [Line { answers: [SHORT, SHORT] }], "{}", 2)?
         assert answers == ["a", "a"] && counts == [2]

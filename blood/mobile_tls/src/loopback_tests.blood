@@ -19,7 +19,7 @@ priv fn connect(port: u16, trust: [u8], advertise: bool = true) -> tls.io.Stream
         std.sys.Net.close_quiet(move fd)
         fail Unexpected {}
     } }
-    let h = tls.io.Handshake.client_manual(cfg, move fd, nonce, std.sys.Clock.wall())
+    let h = tls.io.Handshake.client_manual(cfg, move fd, nonce, std.sys.Clock.wall()) catch { _ => fail Unexpected {} }
     let .Some(stream) = negotiate(move h, deadline(5 * SECOND)) else { fail Unexpected {} }
     let selected: Option<str> = if advertise { .Some("http/1.1") } else { .None }
     if stream.alpn() != selected { stream.close(); fail Unexpected {} }
@@ -63,7 +63,7 @@ fn certificate(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, tls.Serv
 }
 
 test "HTTPS loopback advertises HTTP/1.1, dispatches requests and streams chunked events" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let home = std.r#test.TempDir.with_prefix("cowork-mobile-loop")?
         defer std.r#test.TempDir.close_quiet(move home)
         let l = Listener.open(home.path(), 0)?
@@ -109,7 +109,7 @@ priv fn http_cases(cases: [str]) -> Vec<str> needs { Socket, std.tasks.Tasks, st
 }
 
 test "ambiguous framing and repeated credentials never reach the route" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let line = "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\n"
         let replies = http_cases([
             "${line}Authorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n",
@@ -129,7 +129,7 @@ test "ambiguous framing and repeated credentials never reach the route" {
 }
 
 test "absolute header and body bounds apply to declared sizes and transfer coding before allocation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let prefix = "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\n"
         let results = http_cases([
             "${prefix}Content-Length: 16777217\r\nExpect: 100-continue\r\n\r\n",
@@ -150,7 +150,7 @@ test "absolute header and body bounds apply to declared sizes and transfer codin
 }
 
 test "incremental chunk framing handles fragmented lines, trailers and UTF-8 bodies" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-tls-chunks")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = Listener.open(temp.path(), 0)?
@@ -173,7 +173,7 @@ test "incremental chunk framing handles fragmented lines, trailers and UTF-8 bod
 }
 
 test "connection shut down drains pending handshakes and clients waiting in the request head" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-tls-idle")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = Listener.open(temp.path(), 0)?
@@ -202,7 +202,7 @@ test "connection shut down drains pending handshakes and clients waiting in the 
 }
 
 test "TLS clients pinned to the old leaf fail after forced rotation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("mobile-tls-pin")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = private_store(tmp.path())?
@@ -226,7 +226,7 @@ test "TLS clients pinned to the old leaf fail after forced rotation" {
 }
 
 test "response framing forbids a second answer or a content type split across lines" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-tls-head")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = Listener.open(temp.path(), 0)?
@@ -286,7 +286,7 @@ priv fn first_chunk(port: u16, trust: [u8], gate: std.sync.Latch) -> str needs {
 }
 
 test "SSE delivers before completion, clients without ALPN can negotiate and TLS closes cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("mobile-tls-live")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = Listener.open(tmp.path(), 0)?
@@ -327,7 +327,7 @@ priv fn continue_body(port: u16, trust: [u8]) -> str needs { Socket, std.sys.Ran
 }
 
 test "expect continue sends the interim answer without waiting for a permitted upload" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("mobile-tls-expect")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = Listener.open(tmp.path(), 0)?
@@ -347,7 +347,7 @@ test "expect continue sends the interim answer without waiting for a permitted u
 }
 
 test "cancelling the listener interrupts a stalled streaming writer before its own deadline" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-tls-writer")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = Listener.open(temp.path(), 0)?
@@ -386,7 +386,7 @@ test "cancelling the listener interrupts a stalled streaming writer before its o
 }
 
 test "a multi-record fixed upload is preserved and returning from an SSE route finishes the stream" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let text = std.text.repeat("β", 37 * 1024 + 1)
         let replies = http_cases([
             "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\nContent-Length: ${text.len()}\r\n\r\n$text",
@@ -399,7 +399,7 @@ test "a multi-record fixed upload is preserved and returning from an SSE route f
 }
 
 test "connections that say nothing leave room for a phone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let temp = std.r#test.TempDir.with_prefix("mobile-tls-silent")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = Listener.open(temp.path(), 0)?

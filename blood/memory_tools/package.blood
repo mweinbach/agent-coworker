@@ -5,8 +5,8 @@ Package {
     caps: [.Clock, .Fs, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "host_path" }
-        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }

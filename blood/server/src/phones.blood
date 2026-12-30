@@ -65,8 +65,8 @@ fn host_devices(mut c: model_http.Caller, req: model_http.Asked, l: Listener) ne
     if reply.plain { plain(c,"",reply.status,reply.body) } else { answer(c,"",reply.status,reply.body) }
 }
 
-bundle PhoneIo = { std.sys.Net, std.sys.Clock, std.sys.Poll }
-bundle MobileEffects = { TurnRuntime, Socket, LiveEffects }
+bundle PhoneIo = { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+bundle MobileEffects = { tls.Tls, TurnRuntime, Socket, LiveEffects }
 
 priv fn mobile_tls.Connection.send_reply(mut c: mobile_tls.Connection, reply: mobile_pair.Reply) needs { PhoneIo } {
     let _ = c.answer(reply.status, if reply.plain { PHONE_TEXT } else { PHONE_MIME },reply.body)

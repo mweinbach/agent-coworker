@@ -12,7 +12,7 @@ Package {
         Dep { name: "bring_over", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "builtin_files" }
         Dep { name: "codex_app_server", caps: [.Clock, .Random] }
-        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
         Dep { name: "doc_files" }
         Dep { name: "documents" }
@@ -27,7 +27,7 @@ Package {
         Dep { name: "loose" }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "mcp_core" }
-        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "mobile_relay", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
@@ -48,7 +48,7 @@ Package {
         Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }
-        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "tool_catalog", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }

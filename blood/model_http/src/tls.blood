@@ -21,29 +21,27 @@ fn TlsLink.apple(move link: AppleLink) -> TlsLink { TlsLink { side: .Apple { lin
 fn TlsLink.linux(move link: LinuxLink) -> TlsLink { TlsLink { side: .Linux { link } } }
 
 /// The platform owns certificate verification. Use Apple's Network framework
-/// on macOS, Schannel on Windows and OpenSSL on Linux. Only an unsupported
-/// target may fall back to [[BloodTls]]. Never retry a certificate failure
-/// in another implementation.
-pub layer SystemTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let roots: std.sync.Mutex<Roots> = std.sync.Mutex.new(Roots {})
-    defer forget_roots(move roots)
-
+/// on macOS, Schannel on Windows and OpenSSL on Linux. Other targets are
+/// refused. Never retry a certificate failure in another implementation.
+///
+/// It opens no link of Blood's own TLS, so it answers that service itself and programs needn't provide one.
+pub layer SystemTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     fn open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> TlsLink fails { inference.CallError } {
         if std.os.target() is .MacOs { return TlsLink.apple(AppleLink.open(url, proxies, deadline, .None)?) }
         if std.os.target() is .Windows { return TlsLink { side: .Windows { link: WindowsLink.open(url, proxies, deadline)? } } }
         if std.os.target() is .Linux { return TlsLink.linux(LinuxLink.open(url, proxies, deadline, .None)?) }
-        blood_open(url, proxies, deadline, roots)?
+        fail refused("TLS error: this system has no TLS that Cowork can use")
     }
 
-    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { link_read(mut link, mut into, until)? }
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { provide { tls.Disabled } { link_read(mut link, mut into, until)? } }
 
-    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { link_write(mut link, data, until)? }
+    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { provide { tls.Disabled } { link_write(mut link, data, until)? } }
 
-    fn close(move link: TlsLink) { link_close(move link) }
+    fn close(move link: TlsLink) { provide { tls.Disabled } { link_close(move link) } }
 }
 
 /// Blood's own TLS. It speaks only TLS 1.3, and Blood calls it unaudited.
-pub layer BloodTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer BloodTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let roots: std.sync.Mutex<Roots> = std.sync.Mutex.new(Roots {})
     defer forget_roots(move roots)
 
@@ -56,7 +54,7 @@ pub layer BloodTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.N
     fn close(move link: TlsLink) { link_close(move link) }
 }
 
-fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let TlsLink { side } = move link
     match move side {
         .Blood { stream } => {
@@ -82,7 +80,7 @@ fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -
     }
 }
 
-fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let TlsLink { side } = move link
     match move side {
         .Blood { stream } => {
@@ -108,7 +106,7 @@ fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, st
     }
 }
 
-fn link_close(move link: TlsLink) needs { AppleTlsSys, std.sys.Net } {
+fn link_close(move link: TlsLink) needs { AppleTlsSys, tls.Tls, std.sys.Net } {
     let TlsLink { side } = move link
     match move side {
         .Blood { stream } => { let _ = stream.shutdown_write().close() }

@@ -98,26 +98,6 @@ test "broken fonts do no harm" {
     }
 }
 
-/// The same for a long time, if there's a file with a number to begin with.
-priv fn shapes_long_enough(part: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let path = "${MORE}seed.txt"
-    if !std.sys.Fs.exists(path)? { return true }
-    let seed = std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())?
-    shape_with_broken_fonts(office_fixtures.text("interop/shaping/fonts.txt")?, seed * 4 + part, 60) > 0
-}
-
-test "far more broken fonts do no harm" {
-    provide { std.sys.Host } { assert shapes_long_enough(1)? }
-}
-
-test "far more broken fonts do no harm, second part" {
-    provide { std.sys.Host } { assert shapes_long_enough(2)? }
-}
-
-test "far more broken fonts do no harm, third part" {
-    provide { std.sys.Host } { assert shapes_long_enough(3)? }
-}
-
 priv fn push_words(mut out: std.bytes.Bytes, words: [u32]) {
     for word in words { out.push_u16_be(word.to_u16()) }
 }

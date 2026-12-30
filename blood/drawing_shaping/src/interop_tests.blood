@@ -116,6 +116,7 @@ test "direction, line breaks, graphemes and words are as in Rust" {
     }
 }
 
+@tag("manual")
 test "direction, line breaks, graphemes and words are as in Rust for far more texts" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("${MORE}texts.txt")? { assert wrong_texts(std.sys.Fs.read_text("${MORE}texts.txt")?) == "" }

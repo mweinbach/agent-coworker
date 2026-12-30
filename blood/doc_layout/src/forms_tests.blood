@@ -96,9 +96,9 @@ test "all forms end with any text, handles and size, and no letter is lost" {
             let r = art_room(placed.pages[0])
             assert text == " " || width == 0 || r.w + r.h > 0.0
         }
-        let old = "<w:p><w:r><w:pict><v:shape type=\"#_x0000_t144\" style=\"width:200pt;height:100pt\" fillcolor=\"#aa0000\" stroked=\"f\"><v:textpath string=\"Old\"/></v:shape></w:pict></w:r></w:p>"
-        assert OLD_WARPS[8] == "textArchUp" && art_room(lay(document_of(old, [], [])?)?.pages[0]).w > 50.0
     }
+    let old = "<w:p><w:r><w:pict><v:shape type=\"#_x0000_t144\" style=\"width:200pt;height:100pt\" fillcolor=\"#aa0000\" stroked=\"f\"><v:textpath string=\"Old\"/></v:shape></w:pict></w:r></w:p>"
+    assert OLD_WARPS[8] == "textArchUp" && art_room(lay(document_of(old, [], [])?)?.pages[0]).w > 50.0
 }
 
 test "a line of bent text has its place, and a caret goes with the letters" {

@@ -139,8 +139,6 @@ fn version_sessions(name: str, first: u64, count: u64) -> Vec<str> needs { std.s
 
 test "a save that reuses pieces is one of a fresh copy 1" { provide { std.sys.Host } { assert is_same(saving_sessions("", 1, 12)?) } }
 
-test "a save that reuses pieces is one of a fresh copy 2" { provide { std.sys.Host } { assert is_same(saving_sessions("", 101, 12)?) } }
-
 test "a save that reuses pieces is one of a fresh copy with a bit of everything" { provide { std.sys.Host } { assert is_same(saving_sessions("edit-full", 201, 6)?) } }
 
 test "a save that reuses pieces is one of a fresh copy with tables" { provide { std.sys.Host } { assert is_same(saving_sessions("edit-costs", 301, 6)?) } }

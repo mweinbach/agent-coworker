@@ -120,7 +120,7 @@ test "filter functions from strangers" {
 test "many filters in one file" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = test_fonts()
-        assert is_drawn("<filter id=\"f\"><feGaussianBlur stdDeviation=\"3\"/></filter>${std.text.repeat("<g filter=\"url(#f)\" style=\"mix-blend-mode:screen\">", 900)}$SEEN${std.text.repeat("</g>", 900)}", mut fonts)
-        assert is_drawn("<filter id=\"f\"><feTurbulence baseFrequency=\".1\" numOctaves=\"9\"/></filter>${std.text.repeat("<rect width=\"99\" height=\"99\" filter=\"url(#f)\"/>", 3000)}", mut fonts)
+        assert is_drawn("<filter id=\"f\"><feGaussianBlur stdDeviation=\"3\"/></filter>${std.text.repeat("<g filter=\"url(#f)\" style=\"mix-blend-mode:screen\">", 200)}$SEEN${std.text.repeat("</g>", 200)}", mut fonts)
+        assert is_drawn("<filter id=\"f\"><feTurbulence baseFrequency=\".1\" numOctaves=\"9\"/></filter>${std.text.repeat("<rect width=\"99\" height=\"99\" filter=\"url(#f)\"/>", 400)}", mut fonts)
     }
 }

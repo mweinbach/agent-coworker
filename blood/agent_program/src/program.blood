@@ -39,7 +39,7 @@ priv const LEAVES_NS: u64 = 1_000_000_000
 priv const ASKED_NS: u64 = 500_000_000
 
 /// How long the last words of a program that ended may take to arrive.
-priv const LAST_WORDS_NS: u64 = 250_000_000
+priv const LAST_WORDS_NS: u64 = 1_000_000_000
 
 /// Starts it. It leads a group of processes of its own, so that all it starts ends with it.
 pub fn Program.start(launch: Launch) -> Program needs { std.sys.Process } fails { inference.CallError } {

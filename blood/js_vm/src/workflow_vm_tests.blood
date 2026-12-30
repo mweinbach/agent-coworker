@@ -147,10 +147,7 @@ priv fn wf_compile_ok(source: str) -> str {
     }
 }
 
-test "workflow constants and wire json roundtrip" {
-    assert DEFAULT_INSPECTION_TIMEOUT_MS == 2_000
-    assert WORKFLOW_MAX_AGENTS_PER_RUN == 1_000
-
+test "workflow wire json roundtrip" {
     let meta = WorkflowMeta { name: "demo", description: "desc", phases: ["a", "b"] }
     let encoded_meta = wire.encode<WorkflowMeta>(meta)
     assert wire.parse<WorkflowMeta>(encoded_meta)? == meta

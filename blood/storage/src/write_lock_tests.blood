@@ -60,7 +60,7 @@ test "a lock without an owner is taken over after a few seconds" {
         let tmp = std.r#test.TempDir.with_prefix("storage-ownerless-old")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "locks/session-db-write.lock"))?
-        let lock = WriteLock.acquire(tmp.path(), "test", WriteLockOptions { acquire_timeout_ms: 8_000 })?
+        let lock = WriteLock.acquire(tmp.path(), "test", WriteLockOptions { acquire_timeout_ms: 8_000, stale_ms: 200 })?
         WriteLock.release(move lock)
         assert can_lock(tmp.path())
     }

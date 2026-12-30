@@ -126,11 +126,16 @@ fn cm_runtime(limits: CodeModeLimits, computed: ComputedLimits, source_bytes: u6
 }
 
 /// A stop must reach an infinite bytecode loop, too. Psychoscript polls this clock for its fuel
-/// checks. On cancellation move beyond the maximum deadline, then discard the isolate's outcome.
-priv layer InterruptClock(paused: u64): std.sys.Clock needs { std.sys.Clock, CodeModeDriver } {
+/// checks. On cancellation advance past the maximum deadline on every tick so even a cancel that
+/// arrives before the VM's first `start_ns` read breaks out immediately instead of waiting `slice_ms`.
+priv layer InterruptClock(paused: u64, move ticks: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock, CodeModeDriver } {
     fn now() -> u64 {
         let real = std.sys.Clock.now()
-        if CodeModeDriver.is_cancelled() && real < std.u64.MAX / 2 { return real + 1_000_000_000_000 }
+        if CodeModeDriver.is_cancelled() && real < std.u64.MAX / 2 {
+            let n = ticks.fetch_add(1, .AcqRel) + 1
+            let jump = std.num.min(n, 1_000_000u64) * 1_000_000_000_000
+            return real + jump
+        }
         if real > paused { real - paused } else { 0 }
     }
     ..
@@ -290,7 +295,8 @@ fn cm_drive(
     let vm = cm_runtime(limits, computed, source.len())?
     let owner = state.share()
     provide { ps.NoOs, PauseTool(move owner) } {
-        let out = provide { InterruptClock(d.paused) } { ps.rt_eval_resumable_batch(mut vm, source) }
+        d.budget()?
+        let out = provide { InterruptClock(d.paused, std.sync.Atomic.new(0u64)) } { ps.rt_eval_resumable_batch(mut vm, source) }
         loop {
             d.budget()?
             if !out.ok { fail cm_runtime_error(out.error, limits, computed) }
@@ -299,7 +305,7 @@ fn cm_drive(
             if d.active.is_empty() && d.head == d.queue.len() {
                 let drain = std.sync.Shared.with_mutex<CmHostState, Option<u64>>(state, { mut s => std.mem.take(mut s.drain) })
                 if drain is .Some(id) {
-                    out = provide { InterruptClock(d.paused) } { ps.rt_resume_call(mut vm, id, false, "", "") }
+                    out = provide { InterruptClock(d.paused, std.sync.Atomic.new(0u64)) } { ps.rt_resume_call(mut vm, id, false, "", "") }
                     continue
                 }
                 let parsed = std.json.Value.parse(out.value_json) catch { e => fail .Execution { message: e.format() } }
@@ -314,7 +320,7 @@ fn cm_drive(
             if after > before { d.paused += std.num.min(after - before, elapsed(suspended_at)) }
             let settlement = d.finish(state, reply)?
             d.budget()?
-            out = provide { InterruptClock(d.paused) } { ps.rt_resume_call(mut vm, settlement.id, settlement.rejected, "Error", settlement.json) }
+            out = provide { InterruptClock(d.paused, std.sync.Atomic.new(0u64)) } { ps.rt_resume_call(mut vm, settlement.id, settlement.rejected, "Error", settlement.json) }
         }
     }
 }

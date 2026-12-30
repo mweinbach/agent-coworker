@@ -400,7 +400,7 @@ test "the next turn goes to the same app server" {
             assert texts_in(d.asked("turn/start")[1]) == ["More"]
 
             // Other instructions belong to the thread, so it's loaded again. That also ends the first app server.
-            let .Ok(r2) = two.result else { return }
+            let .Ok(r2) = two.result else { assert two.error() == ""; return }
             let third = next_after(second, r2, "Again")
             let louder = codex.clone()
             louder.version = "1.2.4"

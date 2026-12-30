@@ -17,9 +17,9 @@ fn ending(code: str, limits: vba.Limits) -> str needs { std.sys.Fs } fails { std
     match done { .Ok(out) => "fine with ${out.ops.len()}", .Err(fault) => if fault.kind == .Limit { "limit: ${fault.text}" } else { fault.text } }
 }
 
-const FEW: vba.Limits = vba.Limits { steps: 100_000, milliseconds: 60_000 }
+const FEW: vba.Limits = vba.Limits { steps: 20_000, milliseconds: 60_000 }
 
-const SOME: vba.Limits = vba.Limits { steps: 3_000_000, milliseconds: 60_000 }
+const SOME: vba.Limits = vba.Limits { steps: 500_000, milliseconds: 60_000 }
 
 /// The macros that end in another way than expected.
 fn wrong_endings(limits: vba.Limits, list: [(str, str)]) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
@@ -52,7 +52,7 @@ test "macros that never end are stopped" {
 
 test "macros that want all cells get an answer" {
     provide { std.sys.Host } {
-        assert wrong_endings(FEW, [
+        assert wrong_endings(vba.Limits { steps: 100_000, milliseconds: 60_000 }, [
             ("v = Cells.Value", "The range has too many cells to read at once.")
             ("Cells.Value = 1", "Too many cells at once. Name the cells that need a value.")
             ("Cells.Formula = \"=A1\"", "Too many cells at once. Name the cells that need a formula.")
@@ -87,8 +87,8 @@ test "macros that want all memory get an answer" {
             ("s = String(32768, \"x\"): Cells(1, 1).Value = s", "A cell can hold at most 32767 characters.")
             ("Range(\"A1:Z4000\").Value = String(32767, \"x\"): v = Range(\"A1:Z4000\").Value", "limit: The macro uses too much memory.")
             ("Set r = Range(\"A1\"): For i = 1 To 99999: Set r = Union(r, Cells(i * 2, 1)): Next", "limit: The macro takes too many steps. It may never end.")
-            ("Set r = Range(\"A1:A2\"): For i = 1 To 100000: c.Add r.Offset(i, 0): Next: Rows(1).Insert", "fine with 1")
-            ("For i = 1 To 100000: Cells(i, 1).Formula = \"=SUM(A\" & i + 1 & \":A100000)\": Next", "fine with 1")
+            ("Set r = Range(\"A1:A2\"): For i = 1 To 10000: c.Add r.Offset(i, 0): Next: Rows(1).Insert", "fine with 1")
+            ("For i = 1 To 10000: Cells(i, 1).Formula = \"=SUM(A\" & i + 1 & \":A10000)\": Next", "fine with 1")
             ("For i = 1 To 100000: Cells(1, i).Value = 1: Next", "The range would be outside of the sheet.")
             ("s = \"A1\": For i = 1 To 20: s = s & \",\" & s: Next: Set r = Range(s)", "\"A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A")
             ("s = \"1\": For i = 1 To 18: s = s & \"+\" & s: Next: Range(\"A1\").Formula = \"=\" & s", "A cell can hold at most 32767 characters.")

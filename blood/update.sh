@@ -82,7 +82,7 @@ if [ -n "$windows" ]; then
       exit 1
     fi
   elif [ "$force" -eq 1 ] || [ -z "$cur_ver" ] || { [ -n "${BLOOD_VERSION:-}" ] && [ "$cur_ver" != "$BLOOD_VERSION" ]; } || [ -z "${BLOOD_VERSION:-}" ]; then
-    curl -fsSL --retry 3 -o "$tmp/install.ps1" "$installers/install.ps1"
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$tmp/install.ps1" "$installers/install.ps1"
     powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/install.ps1")" \
       -Version "${BLOOD_VERSION:-latest}" -InstallRoot "$(cygpath -w "$root")"
   fi
@@ -118,7 +118,7 @@ else
     fi
   fi
   if [ "$need_install" -eq 1 ]; then
-    curl -fsSL --retry 3 -o "$tmp/install.sh" "$installers/install.sh"
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$tmp/install.sh" "$installers/install.sh"
     if ! sh "$tmp/install.sh" --root "$root"; then
       [ -z "${BLOOD_VERSION:-}" ] || exit 1
       # Cloud sandboxes refuse the releases API that the installer asks for the latest version. Git tags still work.
@@ -177,7 +177,7 @@ stage_pkgs() {
   fi
 
   # psychoscript's deps.sh stages regex and verify too, but for one fixed Blood version.
-  curl -fsSL --retry 3 -o "$tmp/blood.tar.gz" \
+  curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$tmp/blood.tar.gz" \
     "https://github.com/anomalyco/blood/archive/refs/tags/v$version.tar.gz"
 
   # Extract every required package in a single gzip pass instead of decompressing the archive 15 times.

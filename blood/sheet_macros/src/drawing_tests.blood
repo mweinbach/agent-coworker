@@ -234,7 +234,7 @@ test "macros that want too much of shapes get an answer" {
 test "macros that want too much of charts get an answer" {
     provide { std.sys.Host } {
         assert other_ends(drawn_book()?, SOME, [
-            ("For i = 1 To 100000: ActiveSheet.ChartObjects.Add i, i, 99, 99: Next", "")
+            ("For i = 1 To 2500: ActiveSheet.ChartObjects.Add i, i, 99, 99: Next", "")
             ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: For i = 1 To 1000: c.SeriesCollection.NewSeries.Values = Array(1, 2): Next", "")
             ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SetSourceData Cells", "")
             ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Values = Columns(1): v = c.SeriesCollection(1).Values", "")

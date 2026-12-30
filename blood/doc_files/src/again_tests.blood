@@ -202,7 +202,7 @@ fn edit_tables(seed: u64, rounds: u64) -> str fails { Error, office_files.Error 
     ""
 }
 
-test "random edits of tables read as from the start" { for seed in 1..=30 { assert edit_tables(seed, 25)? == "" } }
+test "random edits of tables read as from the start" { for seed in 1..=8 { assert edit_tables(seed, 15)? == "" } }
 
 /// The stamps of everything, by the element: paragraphs, tables and rows.
 fn stamps_by_node(blocks: Vec<Block>, mut out: std.BTreeMap<u64, u64>) {

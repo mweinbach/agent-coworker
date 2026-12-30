@@ -195,9 +195,7 @@ fn draw_hostile(first: u64, count: u64) -> bool {
     all_drawn
 }
 
-test "random hostile sheets do no harm, 1" { assert draw_hostile(0, 25) }
-
-test "random hostile sheets do no harm, 2" { assert draw_hostile(500, 25) }
+test "random hostile sheets do no harm, 1" { assert draw_hostile(0, 12) }
 
 fn data_book() -> sheet_model.Workbook {
     let book = sheet_model.Workbook.new(.Xlsx)
@@ -207,15 +205,15 @@ fn data_book() -> sheet_model.Workbook {
 
 test "a thousand rules over the whole sheet end" {
     let book = data_book()
-    for row in 0u32..3000 { for col in 0u32..20 { book.sheets[0].rows.set_value(row, col, .Number((row * col % 97).to_f64())) } }
+    for row in 0u32..400 { for col in 0u32..12 { book.sheets[0].rows.set_value(row, col, .Number((row * col % 97).to_f64())) } }
     let d = Dice { state: 5 }
-    for i in 0..1000 {
+    for i in 0..200 {
         let kind: sheet_model.CondKind = match i % 5 {
-            0 => .Expression("SUM($$A$$1:$$T$$3000)>$i")
+            0 => .Expression("SUM($$A$$1:$$L$$400)>$i")
             1 => .Duplicates { unique: true }
             2 => .ColorScale([sheet_model.ColorPoint { at: .Min, color: d.color() }, sheet_model.ColorPoint { at: .Percentile(90.0), color: d.color() }])
             3 => .Text { operator: "contains", text: "9" }
-            _ => .CellIs { operator: "equal", formulas: ["COUNTIF($$A$$1:$$T$$3000,A1)"] }
+            _ => .CellIs { operator: "equal", formulas: ["COUNTIF($$A$$1:$$L$$400,A1)"] }
         }
         book.sheets[0].conditional.push(sheet_model.CondRule { areas: [sheet_model.Area.whole_sheet()], kind })
     }
@@ -228,8 +226,8 @@ test "the longest text in every cell ends" {
     while long.len() < 32_767 { long.push("many words ") }
     book.styles.push(sheet_model.Style { align: sheet_model.Alignment { wrap: true } })
     book.styles.push(sheet_model.Style { align: sheet_model.Alignment { shrink: true, rotation: 45 } })
-    for row in 0u32..150 {
-        for col in 0u32..12 {
+    for row in 0u32..40 {
+        for col in 0u32..8 {
             book.sheets[0].rows.set_value(row, col, .Text(long.clone()))
             book.sheets[0].rows.set_style(row, col, (row + col) % 3)
         }

@@ -68,6 +68,10 @@ struct WorkspaceEntry {
 const MOST_ENTRIES: u64 = 4096
 
 fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<WorkspaceEntry> needs { WorkspaceIo } fails { WorkspaceError } {
+    directory_entries_capped(ctx, path, hidden, MOST_ENTRIES)?
+}
+
+fn directory_entries_capped(ctx: tool_core.Context, path: str, hidden: bool, most: u64) -> Vec<WorkspaceEntry> needs { WorkspaceIo } fails { WorkspaceError } {
     let dir = pin_directory(path)?
     defer std.os.DirFd.close_quiet(move dir)
     let entries: Vec<WorkspaceEntry> = []
@@ -97,7 +101,7 @@ fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<Wor
     let budget: u64 = 1_048_576
     for i in 0..entries.len() {
         let size = entries[i].path.len()+entries[i].name.len()
-        if i == MOST_ENTRIES || size > budget { entries.truncate(i); break }
+        if i == most || size > budget { entries.truncate(i); break }
         budget -= size
     }
     entries

@@ -35,7 +35,7 @@ test "groups in groups end" {
 test "sizes in groups stay finite" {
     let scale = "<a:xfrm rot=\"-99999999999\" flipH=\"1\"><a:off x=\"900000000000\" y=\"-900000000000\"/><a:ext cx=\"900000000000\" cy=\"900000000000\"/><a:chOff x=\"-1\" y=\"0\"/><a:chExt cx=\"1\" cy=\"1\"/></a:xfrm>"
     let tree = xml_of(scale)?
-    let .Some(xfrm) = read_xfrm(root_of(tree)) else { return }
+    let .Some(xfrm) = read_xfrm(root_of(tree)) else { assert false; return }
     let space = Space.root()
     for _ in 0..200 {
         space = space.inside(xfrm)

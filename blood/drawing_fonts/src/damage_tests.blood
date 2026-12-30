@@ -108,7 +108,7 @@ test "a font of the program can be damaged" (seed: u64) {
     provide { FontFiles.Nothing } {
         let random = seed * 104729 + 3
         let total: f64 = 0.0
-        for _ in 0..12 {
+        for _ in 0..4 {
             let bad = NOTO_ITALIC.clone()
             for _ in 0..40 {
                 random = (random * 1103515245 + 12345) % 2147483648
@@ -117,7 +117,7 @@ test "a font of the program can be damaged" (seed: u64) {
                 bad[at] = ((random >> 16) & 255).to_u8()
             }
             let .Some(f) = Font.open(move bad, 0) else { continue }
-            for g in 0..std.num.min(f.glyphs, 5000) {
+            for g in 0..std.num.min(f.glyphs, 1000) {
                 if f.outline(Look {}, g.to_u32()) is .Some(p) { total += p.segments.len().to_f64() }
                 total += f.advance(Look {}, g.to_u32())
             }

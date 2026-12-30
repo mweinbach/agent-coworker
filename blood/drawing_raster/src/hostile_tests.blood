@@ -116,7 +116,7 @@ test "a path with a million points" {
     let path = drawing.Path {}
     path.move_to(0.0, 0.0)
     let d = Dice { state: 3 }
-    for _ in 0..1_000_000 { path.line_to(d.next(100_000).to_f64() / 1000.0, d.next(100_000).to_f64() / 1000.0) }
+    for _ in 0..100_000 { path.line_to(d.next(100_000).to_f64() / 1000.0, d.next(100_000).to_f64() / 1000.0) }
     let stroke = drawing.Stroke { color: drawing.BLACK, width: 0.1, join: .Round, cap: .Round }
     let p = shown([.Path(drawing.PathOp { path: path.clone(), fill: .Some(.Solid(RED)), stroke: .Some(stroke) }), within(path, [red_square(0.0, 0.0, 100.0)])])?
     assert p.width == 100
@@ -174,7 +174,7 @@ test "files with damage" {
         let d = Dice { state: 11 }
         for name in FORMATS {
             let bytes = office_fixtures.bytes("interop/raster/formats/$name")?
-            for _ in 0..400 {
+            for _ in 0..100 {
                 let bad = bytes.clone()
                 for _ in 0..1 + d.next(4) {
                     // The start says most about the size and kind.

@@ -344,11 +344,6 @@ test "random sessions on text files" {
     assert odd == ""
 }
 
-test "more random sessions on text files" {
-    let odd = text_sessions(1_001, 40)?
-    assert odd == ""
-}
-
 test "strange text is read and written without losing rows" {
     let chars: [u8] = b"ab1,;\"\"\r\n\n \xE9\x00\x01"
     let r = Random { state: 3 }

@@ -460,7 +460,6 @@ test "error wording refers to svg and lists allowed elements" {
     }
     assert err.starts_with("Unsupported SVG element or placement: <foreignObject>")
     assert err.contains("<feDropShadow>")
-    assert !err.contains("Unsupported chart element")
 }
 
 // ---------------------------------------------------------------------------

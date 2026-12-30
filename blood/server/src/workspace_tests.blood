@@ -294,10 +294,11 @@ test "a folder with too many entries shows its folders and its first files" {
         let tmp = std.r#test.TempDir.with_prefix("cowork-many")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
-        for i in 0..MOST_ENTRIES+10 { std.sys.write_text("${home.cwd}/${10_000+i}.txt","")? }
+        let most: u64 = 16
+        for i in 0..most + 10 { std.sys.write_text("${home.cwd}/${10_000 + i}.txt", "")? }
         std.sys.Fs.create_dir("${home.cwd}/zoo")?
-        let shown = wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(get_file(home,"list","path=.")?.body)?)?
-        assert shown.len() == MOST_ENTRIES && shown[0].name == "zoo" && shown[1].name == "10000.txt"
+        let shown = directory_entries_capped(workspace_context(home), home.cwd, false, most)?
+        assert shown.len() == most && shown[0].name == "zoo" && shown[1].name == "10000.txt"
     }
 }
 

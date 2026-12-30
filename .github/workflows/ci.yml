@@ -681,8 +681,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.blood == 'true'
     runs-on: ${{ matrix.runner }}
-    # Compiling everything for Windows takes most of this.
-    timeout-minutes: 35
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -715,12 +714,41 @@ jobs:
           blood build protocol_schema.main -o "$RUNNER_TEMP/protocol-schema" --dev
           "$RUNNER_TEMP/protocol-schema" --check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
 
-      # This doesn't link or run anything. It fails when reachable code can't compile for Windows.
-      - name: Compiles for Windows
-        if: matrix.host == 'linux-x86_64'
-        # One after the other, because all at once needs more memory than the runner has.
+  # This doesn't link or run anything. It fails when reachable code can't compile for Windows.
+  # Split across three runners because emitting all seven serially on one machine took ~12 minutes,
+  # while running them concurrently on one runner exceeds its memory.
+  blood-windows-ir:
+    name: Blood Windows IR (${{ matrix.group }})
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: windows_check
+            programs: windows_check cli delivery protocol_schema mobile_relay_fixture
+          - group: server
+            programs: server
+          - group: desktop
+            programs: desktop
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
         run: |
-          for program in windows_check server desktop cli delivery protocol_schema mobile_relay_fixture; do
+          ./update.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Compiles for Windows
+        run: |
+          for program in ${{ matrix.programs }}; do
             blood build "$program.main" --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-$program-ir"
           done
 
@@ -736,7 +764,7 @@ jobs:
       fail-fast: false
       matrix:
         host: [linux-x86_64, linux-arm64]
-        part: [1/5, 2/5, 3/5, 4/5, 5/5]
+        part: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
         include:
           - host: linux-x86_64
             runner: ubuntu-24.04
@@ -768,7 +796,7 @@ jobs:
           sudo swapon /swap-blood
 
       - name: Test
-        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
+        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5 --skip-tag manual
         env:
           COWORK_TEST_NEEDS_SANDBOX: "1"
 

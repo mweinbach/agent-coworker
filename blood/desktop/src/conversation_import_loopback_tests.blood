@@ -37,6 +37,7 @@ priv fn choose_synthetic_exports(mut s: State) {
     }
 }
 
+@tag("manual")
 test "conversation import uses isolated exports and the real desktop worker only with a test server" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let option = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")

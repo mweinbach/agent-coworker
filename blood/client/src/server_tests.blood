@@ -23,6 +23,7 @@ priv fn lifecycle(o: Options) -> str needs { Io } fails { Error } {
     }
 }
 
+@tag("manual")
 test "runtime discovery launches and reaps an isolated cowork-server twice" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // The ordinary gate also exercises discovery with a missing binary. For the live
@@ -76,6 +77,7 @@ priv fn neighbor(o: Options, other: str) -> str needs { Io } fails { Error } {
     }
 }
 
+@tag("manual")
 test "a server opens a second project for the program that started it, once, and closes it" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let live = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")

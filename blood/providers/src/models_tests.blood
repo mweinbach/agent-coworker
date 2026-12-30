@@ -176,7 +176,7 @@ test "a provider that fails keeps its last list and says why" {
             (json_answer("{\"data\":["), "The list of models isn't valid JSON."), (answer_of("500 No", std.bytes.of_str("made-up-1")), "openai model list failed: HTTP 500."),
             (answer_of("401 No", []), "openai model list failed: HTTP 401."), (json_answer(huge), "The answer has more than 16777216 bytes."),
             // It never comes.
-            ([], "timed out after 300ms"), (json_answer(r#"{"data":[]}"#), ""),
+            ([], "Provider response headers timed out after "), (json_answer(r#"{"data":[]}"#), ""),
         ]
         for is_first in [true, false] {
             let l = openai_only("${tmp.path()}/${is_first}")

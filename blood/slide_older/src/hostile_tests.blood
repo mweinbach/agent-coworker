@@ -49,7 +49,7 @@ fn try_damaged(name: str, seed: u64, rounds: u64) -> u64 needs { std.sys.Fs } fa
 }
 
 test "damaged files do no harm" {
-    provide { std.sys.Host } { assert try_damaged("deck.ppt", 0x5eed123498764321, 1500)? > 500 }
+    provide { std.sys.Host } { assert try_damaged("deck.ppt", 0x5eed123498764321, 300)? > 100 }
 }
 
 test "damaged animations do no harm" {

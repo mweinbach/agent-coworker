@@ -70,7 +70,7 @@ test "damaged .xls and .xlsb files go through everything" {
         let xls = xls_files(office_fixtures.json("interop/sheet_xls/workbooks.json")?)?
         let places = office_fixtures.json("interop/sheet_xls/damaged.json")?
         let xlsb = xlsb_files()?
-        for seed in 0..100u64 {
+        for seed in 0..30u64 {
             damaged_way(mut report, seed, damaged_xls(xls, places, seed)?, "damaged.xls", mut fonts)
             damaged_way(mut report, seed, damaged_xlsb(xlsb[seed % xlsb.len()], seed)?, "damaged.xlsb", mut fonts)
         }

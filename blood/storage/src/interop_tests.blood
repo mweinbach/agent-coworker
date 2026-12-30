@@ -113,6 +113,7 @@ test "reads the memories Rust saved" {
     }
 }
 
+@tag("manual")
 test "write the fixtures of blood when asked to" {
     provide { std.sys.Host } {
         if std.sys.Env.var("COWORK_WRITE_INTEROP_FIXTURE") is .None { return }

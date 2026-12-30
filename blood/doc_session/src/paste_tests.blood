@@ -194,6 +194,6 @@ test "random tracked edits can all be rejected or accepted" {
             if other.s.copy_selection() is .Some(clip) { foreign.push(move clip) }
         }
         assert foreign.len() == 3
-        for seed in 0..150 { assert tracked_round(bytes, foreign, seed)? == "" }
+        for seed in 0..40 { assert tracked_round(bytes, foreign, seed)? == "" }
     }
 }

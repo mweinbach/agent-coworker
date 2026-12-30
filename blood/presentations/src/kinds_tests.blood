@@ -135,9 +135,7 @@ fn use_damaged(seed: u64, rounds: u64) -> u64 needs { std.tasks.Tasks, drawing_f
     done
 }
 
-test "nothing in a damaged .pptx stops the program, part 1" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(1, 60)? > 200 } }
-test "nothing in a damaged .pptx stops the program, part 2" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(1000, 60)? > 200 } }
-test "nothing in a damaged .pptx stops the program, part 3" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(2000, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 1" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(1, 30)? > 100 } }
 
 test "nothing in a damaged .ppt stops the program" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {

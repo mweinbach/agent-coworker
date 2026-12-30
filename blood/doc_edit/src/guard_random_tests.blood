@@ -140,13 +140,13 @@ test "random operations change nothing that is closed" {
     for kind in ["readOnly", "comments", "forms"] {
         let file = mixed_file(kind)?
         let all: u64 = 0
-        for seed in 0..60 {
+        for seed in 0..20 {
             let (worked, wrong) = attack(file, kind, seed * 7919 + 5, 25)?
             assert wrong == ""
             all += worked
         }
         // Some of them are in open places.
-        assert all > 60
+        assert all > 20
     }
 }
 

@@ -35,6 +35,7 @@ priv fn backup_drain(mut s: State, worker: client.Worker) -> bool {
     s.pending.is_empty()
 }
 
+@tag("manual")
 test "Backups desktop worker creates two disposable checkpoints and reads the saved delta without a provider" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let exe = std.sys.Env.var("COWORK_DESKTOP_BACKUP_TEST_SERVER")

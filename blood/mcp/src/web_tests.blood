@@ -296,7 +296,7 @@ test "a server that hears of a cancelled call, and one that says something by it
 }
 
 priv fn saw(far: std.sync.Mutex<Far>, sign: str) -> bool needs { std.sys.Clock } {
-    for _ in 0..500 {
+    for _ in 0..800 {
         if far.with({ mut f => std.text.join(f.log, "\n").contains(sign) }) { return true }
         std.sys.Clock.sleep(std.time.millis(10))
     }
@@ -329,10 +329,11 @@ priv fn listen(port: u16, setup: Setup, far: std.sync.Mutex<Far>) -> str needs {
             for _ in 0..200 {
                 if c.hub.with({ mut h => h.stream is .Open }) { break }
                 let _ = try c.call(call_of("a", loose.object([])))
+                std.sys.Clock.sleep(std.time.millis(5))
             }
             let again = try c.refresh_tools()
             far.with { mut f => f.to_say.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") }
-            for _ in 0..300 {
+            for _ in 0..800 {
                 if !c.is_alive() || c.hub.with({ mut h => h.tools_changed }) { break }
                 std.sys.Clock.sleep(std.time.millis(10))
             }

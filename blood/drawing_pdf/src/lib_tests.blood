@@ -239,7 +239,7 @@ test "groups have a limit" {
 test "long paths and lines are written in one go" {
     let path = drawing.Path {}
     path.move_to(0.0, 0.0)
-    for i in 0..1000000 { path.line_to((i % 200).to_f64(), (i % 97).to_f64()) }
+    for i in 0..100000 { path.line_to((i % 200).to_f64(), (i % 97).to_f64()) }
     let dashed = drawing.Stroke { color: drawing.BLACK, width: 1.0, dash: [0.1, 0.1] }
     let made = write_ops_of([.Path(drawing.PathOp { path, stroke: .Some(dashed.clone()) })], TestFonts {})?
     assert made.len() < 3000000

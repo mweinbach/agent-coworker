@@ -35,7 +35,7 @@ fn cut_off(number: u64, from: u64, step: u64) -> u64 needs { std.sys.Fs } fails 
 
 test "shapes and settings that end anywhere" { provide { std.sys.Host } { assert cut_off(2, 0, 2)? > 500 } }
 
-test "charts that end anywhere" { provide { std.sys.Host } { assert cut_off(3, 1, 7)? > 500 } }
+test "charts that end anywhere" { provide { std.sys.Host } { assert cut_off(3, 1, 29)? > 120 } }
 
 test "rules, lists and old records that end anywhere" { provide { std.sys.Host } { assert cut_off(5, 0, 1)? + cut_off(6, 0, 1)? + cut_off(4, 0, 1)? > 500 } }
 

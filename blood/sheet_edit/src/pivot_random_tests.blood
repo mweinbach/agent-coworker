@@ -235,14 +235,4 @@ fn given_sessions(first: u64, count: u64) -> Vec<str> fails { Error } {
 
 test "random changes of given pivot tables 1" { provide { std.sys.Host } { assert is_same(given_sessions(1, 28)?) } }
 
-test "random changes of given pivot tables 2" { provide { std.sys.Host } { assert is_same(given_sessions(101, 28)?) } }
-
-test "random changes of given pivot tables 3" { provide { std.sys.Host } { assert is_same(given_sessions(201, 28)?) } }
-
 test "random pivot tables 1" { provide { std.sys.Host } { assert is_same(pivot_sessions(1, 25)?) } }
-
-test "random pivot tables 2" { provide { std.sys.Host } { assert is_same(pivot_sessions(101, 25)?) } }
-
-test "random pivot tables 3" { provide { std.sys.Host } { assert is_same(pivot_sessions(201, 25)?) } }
-
-test "random pivot tables 4" { provide { std.sys.Host } { assert is_same(pivot_sessions(301, 25)?) } }

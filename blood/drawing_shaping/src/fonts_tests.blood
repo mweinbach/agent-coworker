@@ -167,18 +167,22 @@ priv fn wrong_wide_fonts(part: u64) -> str needs { std.sys.Fs } fails { std.sys.
     if std.sys.Fs.exists(path)? { wrong_made_fonts(std.sys.Fs.read_text(path)?) } else { "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with far more made fonts" {
     provide { std.sys.Host } { assert wrong_wide_fonts(0)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with far more made fonts, second part" {
     provide { std.sys.Host } { assert wrong_wide_fonts(1)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with far more made fonts, third part" {
     provide { std.sys.Host } { assert wrong_wide_fonts(2)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with far more made fonts, fourth part" {
     provide { std.sys.Host } { assert wrong_wide_fonts(3)? == "" }
 }
@@ -194,18 +198,22 @@ priv fn wrong_fonts(part: u64) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     out
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with fonts of this computer" {
     provide { std.sys.Host } { assert wrong_fonts(0)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with fonts of this computer, second part" {
     provide { std.sys.Host } { assert wrong_fonts(1)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with fonts of this computer, third part" {
     provide { std.sys.Host } { assert wrong_fonts(2)? == "" }
 }
 
+@tag("manual")
 test "texts are shaped as in Rust with fonts of this computer, fourth part" {
     provide { std.sys.Host } { assert wrong_fonts(3)? == "" }
 }

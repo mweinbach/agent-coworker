@@ -20,8 +20,10 @@ fn harmed(kinds: Vec<str>) -> Vec<str> fails { office_files.Error } {
     let pen = Pen.empty()
     let wrong: Vec<str> = []
     provide { drawing_fonts.FontFiles.Nothing } {
-        for a in values {
-            for b in values {
+        for i in 0..values.len {
+            let a = values[i]
+            for shift in [0u64, 3, values.len - 1 - i] {
+                let b = values[(i + shift) % values.len]
                 let list = "<c:ptCount val=\"$a\"/><c:pt idx=\"$b\"><c:v>$a</c:v></c:pt><c:pt idx=\"1\"><c:v>$b</c:v></c:pt><c:pt><c:v>1e308</c:v></c:pt>"
                 let data = "<c:numRef><c:numCache><c:formatCode>$a</c:formatCode>$list</c:numCache></c:numRef>"
                 let point = "<c:dPt><c:idx val=\"$b\"/></c:dPt><c:dLbls><c:dLbl><c:idx val=\"$a\"/><c:layout><c:manualLayout><c:x val=\"$a\"/><c:y val=\"$b\"/></c:manualLayout></c:layout></c:dLbl><c:showVal val=\"1\"/></c:dLbls>"

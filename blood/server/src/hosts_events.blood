@@ -4,9 +4,14 @@
 /// Limit auxiliary frames separately from the provider's stream. Never echo a raw event.
 namespace server
 
+priv const TASK_BYTES: u64 = 262_144
+
 struct HostEvents {
     thread: str,
     turn: str,
+    /// The task list from before the turn.
+    kept: Vec<std.json.Value> = [],
+    /// The list, once this turn has changed it.
     todos: Option<Vec<std.json.Value>> = .None,
     items: Vec<protocol.TurnItem> = [],
     next: u64 = 0,
@@ -54,29 +59,42 @@ priv fn HostEvents.next_id(mut s: HostEvents, kind: str) -> str {
     "${kind}:${s.turn}:${s.next}"
 }
 
-/// The interactive tool has already normalized the items. Reject invalid or ambiguous lists
-/// as a whole. Preserve Some([]) so clearing the checklist survives a reload.
+/// Reject invalid lists as a whole. Preserve Some([]) so clearing the checklist survives a reload.
 fn host_todos(value: std.json.Value) -> Option<Vec<protocol.Todo>> {
     let .List { items } = value else { return .None }
     let todos: Vec<protocol.Todo> = []
-    let active = false
     for i in 0..items.len() {
         let .Ok(todo) = try wire.decode<protocol.Todo>(items[i]) else { return .None }
         if todo.content.trim_view().is_empty() { return .None }
-        if todo.status is .InProgress {
-            if active { return .None }
-            active = true
-        }
         todos.push(todo)
     }
     .Some(todos)
 }
 
+/// The plan of a provider's own agent.
 priv fn HostEvents.checklist(mut s: HostEvents, data: std.json.Value) needs { harness.Delivery } {
     let .Some(list) = data.get_view("todos") else { return }
     let .Some(todos) = host_todos(list) else { return }
-    let raw = loose.items_of(list)
-    s.todos = .Some(raw.clone())
+    s.todos = .Some(loose.items_of(list))
+    s.show_todos(move todos,loose.items_of(list))
+}
+
+/// A task tool, on the list as the turn has it now. A failed call changes nothing.
+priv fn HostEvents.task(mut s: HostEvents, name: str, args: std.json.Value) -> Result<str,str> needs { harness.Delivery } {
+    let tasks = interactive_tools.Tasks.read((s.todos.clone() ?? s.kept.clone()).view_of())
+    let done = try tasks.act(name,args)
+    let (answer,changed) = match done { .Ok(x) => x.clone(), .Err(e) => return .Err(e.message.clone()) }
+    if !changed { return .Ok(answer) }
+    let rows = tasks.saved()
+    if config_core.json_byte_len(loose.list(rows)) > TASK_BYTES { return .Err("The task list is too long. Shorten the descriptions or delete tasks.") }
+    let shown = [protocol.public_todo(r) for r in rows]
+    let .Some(todos) = host_todos(loose.list(shown)) else { return .Err("The task list could not be shown.") }
+    s.todos = .Some(rows)
+    s.show_todos(move todos,move shown)
+    .Ok(answer)
+}
+
+priv fn HostEvents.show_todos(mut s: HostEvents, move todos: Vec<protocol.Todo>, move raw: Vec<std.json.Value>) needs { harness.Delivery } {
     let id = s.next_id("todos")
     let item = protocol.TurnItem.Todos { id, todos }
     s.started(item)
@@ -194,6 +212,13 @@ priv fn public_questions(q: std.json.Value) -> bool {
         if items[i].get_view("isSecret") is .Some(v) && v.as_bool() != .Some(false) { return false }
     }
     true
+}
+
+/// The chat's task list, for all calls of the turn. One call at a time sees and changes it.
+priv layer TurnTasks(move sink: std.sync.Shared<std.sync.Mutex<HostEvents>>): interactive_tools.TaskList needs { harness.Delivery } {
+    defer release_host_events(move sink)
+
+    fn act(name: str, args: std.json.Value) -> Result<str,str> { sink.with_mutex { mut s => s.task(name,args) } }
 }
 
 priv layer TurnHost(move sink: std.sync.Shared<std.sync.Mutex<HostEvents>>): tool_core.Host needs { tool_core.Host, harness.Delivery } {

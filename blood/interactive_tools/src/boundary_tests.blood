@@ -30,7 +30,7 @@ test "dismissal at the program boundary stops late calls and shorthand secrets a
 }
 
 test "invalid tool names and a missing interactive client have no effects" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let ctx = tool_core.Context.local("/missing-workspace", "/missing-account")
         assert (try run(ctx,"unknown",loose.object([]))) is .Err(_)
         assert (try run(ctx,"AskUserQuestion",json(r#"{"question":"Say something?"}"#))) is .Err(_)
@@ -41,12 +41,12 @@ test "invalid tool names and a missing interactive client have no effects" {
 test "host cancellation stops the current tool before discovery and todo publication" {
     let record = std.sync.Shared.new_mutex(Client { cancelled: true })
     defer release_record(move record)
-    provide { std.sys.Host, tool_files.FileSys, ClientHost(record.share()) } {
+    provide { std.sys.Host, tool_files.FileSys, ClientHost(record.share()), NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("interrupted")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = workspace(config.canonicalize(tmp.path()))?
-        for name in ["skill","todoWrite","AskUserQuestion"] {
-            let .Err(e) = try run(ctx,name,json(r#"{"skillName":"no-such","todos":[],"question":"yes?"}"#)) else {
+        for name in ["skill","taskCreate","AskUserQuestion"] {
+            let .Err(e) = try run(ctx,name,json(r#"{"skillName":"no-such","tasks":[],"question":"yes?"}"#)) else {
                 std.r#test.fail_msg("cancelled call succeeded"); return
             }
             assert e.message == tool_core.ABORTED
@@ -69,7 +69,7 @@ test "untrusted YAML has bounded triggers, aliases, decoded size, and recursion"
 }
 
 test "invalid UTF-8, multiple names and roots with a common prefix" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("read-limits")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = config.canonicalize(tmp.path())

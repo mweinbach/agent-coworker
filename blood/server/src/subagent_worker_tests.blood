@@ -29,7 +29,7 @@ fn serve_model_fixture(socket: model_http.Loopback) -> Option<str> needs { std.s
 
 priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
     let .Some(body) = serve_model_fixture(socket) else { return false }
-    body.contains("check the file") && body.contains("Role: explorer") && !body.contains("spawnAgent") && !body.contains("threadManagement")
+    body.contains("check the file") && body.contains("You can't change files or run commands") && !body.contains("spawnAgent") && !body.contains("threadManagement")
 }
 
 fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }
@@ -61,7 +61,7 @@ test "background worker runs a child on the real harness and a loopback-only pro
         let valid = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
                 provide { providers.KeptCodexServers, tools.NoWorkflow,
-                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                     scope {
                         let sample = fork {
                             accepted.store(serve_agent_fixture(listener),.Release)

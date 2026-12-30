@@ -11,7 +11,7 @@ priv fn profile_request(home: Home, name: str, json: str) -> protocol.ProfileCat
     }
 }
 
-test "built-ins and workspace overrides are scoped, locked, persistent and resolved with precedence" {
+test "profiles and workspace overrides are scoped, locked, persistent and resolved with precedence" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("agent-profiles")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -19,24 +19,25 @@ test "built-ins and workspace overrides are scoped, locked, persistent and resol
         std.sys.Fs.make_dir_all(home.cwd)?
         std.sys.Fs.make_dir_all(home.root)?
         let before = profile_request(home,"catalog/read","{}")?
-        assert before.effective_profiles.len() == 5 && before.diagnostics.is_empty()
+        assert before.effective_profiles.is_empty() && before.diagnostics.is_empty()
         let saved = profile_request(home,"upsert",r#"{"profile":{"version":1,"scope":"global","id":"typed","displayName":"Typed","description":"","enabled":true,"baseRole":"reviewer","prompt":"Audit only","allowedBuiltInTools":["read"],"allowedMcpServers":[],"skillNames":[]}}"#)?
-        assert saved.effective_profiles.len() == 6
+        assert saved.effective_profiles.len() == 1
         let snapshot = resolve_profile(home,"global:typed")?
+        let _ = profile_request(home,"upsert",r#"{"profile":{"version":1,"scope":"global","id":"builder","displayName":"Builder","description":"","enabled":true,"baseRole":"worker","prompt":"","allowedBuiltInTools":["read","write"],"allowedMcpServers":[],"skillNames":[]}}"#)?
+        let global = profile_request(home,"copy",r#"{"copy":{"sourceRef":"global:typed","targetScope":"global","targetId":"qa"}} "#)?
+        assert global.effective_profiles.len() == 3
         let _ = profile_request(home,"delete",r#"{"scope":"global","id":"typed"}"#)?
         assert snapshot.base_role == .Reviewer && snapshot.prompt == "Audit only"
-        assert (try resolve_profile(home,"typed")).is_err()
+        assert (try resolve_profile(home,"typed")).is_err() && (try resolve_profile(home,"explorer")).is_err()
         assert (try profile_request(home,"catalog/read",r#"{"cwd":"/wrong"}"#)).is_err()
-        let global = profile_request(home,"copy",r#"{"copy":{"sourceRef":"explorer","targetScope":"global","targetId":"qa"}} "#)?
-        assert global.effective_profiles.len() == 6
         let _ = profile_request(home,"workspaceAvailability/set",r#"{"id":"qa","disabled":true}"#)?
         assert (try resolve_profile(home,"global:qa")).is_err()
-        let _ = profile_request(home,"copy",r#"{"copy":{"sourceRef":"research","targetScope":"workspace","targetId":"qa","targetDisplayName":"Tester"}} "#)?
-        assert resolve_profile(home,"qa")?.base_role == .Research
+        let _ = profile_request(home,"copy",r#"{"copy":{"sourceRef":"builder","targetScope":"workspace","targetId":"qa","targetDisplayName":"Tester"}} "#)?
+        assert resolve_profile(home,"qa")?.base_role == .Worker
         let _ = profile_request(home,"workspaceAvailability/set",r#"{"id":"qa","disabled":false}"#)?
-        assert resolve_profile(home,"global:qa")?.base_role == .Explorer
+        assert resolve_profile(home,"global:qa")?.base_role == .Reviewer
         let _ = profile_request(home,"delete",r#"{"scope":"workspace","id":"qa"}"#)?
-        assert resolve_profile(home,"qa")?.base_role == .Explorer
+        assert resolve_profile(home,"qa")?.base_role == .Reviewer
         for id in ["default","workspace-overrides","../outside","..","Bad","bad\\path","other/workspace"] {
             assert (try change_profile(home,.Workspace,id,.None,.None)).is_err()
         }
@@ -64,7 +65,7 @@ test "legacy disk defaults decode without opening the wire or accepting linked a
         config.write_text_atomic(config.join(folder,"default.json"),good,.None)?
         let catalog = profile_catalog(home)?
         assert catalog.diagnostics.len() == 3
-        assert catalog.effective_profiles.len() == 6
+        assert catalog.effective_profiles.len() == 1
         assert (try resolve_profile(home,"workspace:linked")).is_err()
         assert (try change_profile(home,.Workspace,"linked",.None,.None)).is_err()
         assert config.read_text_bounded(outside,256)?.contains("Linked")

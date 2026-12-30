@@ -1,40 +1,38 @@
-/// The instructions for starting child agents.
+/// The instructions for starting child agents, and those that a child gets.
 namespace prompts
 
-struct Role { id: str, about: str, mode: str, access: str }
-
-const ROLES: [Role; 5] = [
-    Role { id: "default", about: "General child agent for bounded collaborative work.", mode: "collaborative", access: "Can write." },
-    Role { id: "explorer", about: "Read-only discovery and synthesis for focused knowledge work.", mode: "collaborative", access: "Read-only." },
-    Role { id: "research", about: "Web and docs research with sourced summaries.", mode: "collaborative", access: "Read-only." },
-    Role { id: "worker", about: "Execution-focused knowledge work with bounded ownership.", mode: "collaborative", access: "Can write." },
-    Role { id: "reviewer", about: "Read-only validation and review of assigned work.", mode: "delegate", access: "Read-only." },
+/// What a child may do. The harness and the saved chats have more words for it, see [[role]].
+const PERMISSIONS: [(str, str); 2] = [
+    ("read", "Reads files and documents and searches the web. It changes nothing and has no shell. For finding things out, research and review."),
+    ("write", "Also changes files and runs commands, such as tests. For making and fixing things, and for checks that need a command."),
 ]
 
-priv const INTRODUCTION: str = "Launch a collaborative child agent for a well-scoped task. It returns a handle to use with the other agent tools. Read the full result with waitForAgent and includeFinalMessage or includeReport, or with inspectAgent.
+priv const INTRODUCTION: str = "Start a child agent on a task of its own. It works beside you and other children. The call returns an id for the other agent tools. Read the full result with waitForAgent and includeFinalMessage or includeReport, or with inspectAgent.
 
 When to use:
 - **Parallelization**: Independent work that can proceed concurrently.
-- **Context isolation**: Large codebase reads, heavy research, or deep analysis that would bloat the parent context.
-- **Verification**: Focused review, testing, or validation after implementation.
+- **Context isolation**: Large codebase reads, heavy research, or deep analysis that would bloat your own context.
+- **Verification**: A review, tests, or other checks by someone who didn't do the work.
 
-Orchestration rules:
-- Provide detailed, self-contained prompts with the exact files, ownership, and expected output.
-- Prefer `contextMode: \"brief\"` with a concise `briefing` for most delegated tasks. Use `contextMode: \"full\"` only when the child needs the transcript.
-- `contextMode: \"none\"` includes no parent conversation, files, history, or assumptions. Use it only when the child message is fully self-contained.
-- `targetPaths` limit the child's file tools and withhold `bash` from it. Set only paths that the child may read or change, and leave them out when the child needs `bash`.
-- Child-agent results are not visible to the user unless you summarize them.
-- Child agents cannot start more child agents. Coordinate all parallel work from here.
-- Don't use child agents for vague or open-ended delegation.
+A call needs two things:
+- `task`: all that the child has to know, because it sees nothing else of this chat. Give the goal, the exact files, the facts you already have, and what to report back. There are no preset roles, so say in the task how it should work.
+- `permission`: the least that the task needs.
+  - `\"read\"`: READ_ABOUT
+  - `\"write\"`: WRITE_ABOUT
+
+Example: `spawnAgent({ task: \"Find where /work/app parses dates, and list each file with its line. Don't propose changes.\", permission: \"read\", name: \"Find date parsing\" })`
+
+Optional:
+- `paths` keep a child that writes to its own files. It then has no shell, so leave them out when it has to run commands.
+- `shareChat` also gives it this whole conversation. Put what matters into the task instead, unless it really needs all of it.
 
 Coordinator rules:
-- Use multiple child agents in parallel when research tasks are independent.
+- Start several children at once when their tasks are independent, but no two that write to the same files.
 - After launching child agents, report only what was launched. Don't predict their results.
-- After research completes, turn the findings into a concrete follow-up prompt yourself.
-- Continue with the same child when the next task has high context overlap.
-- Start a fresh child when the next task is narrow and the previous child carried broad context.
-- After non-trivial implementation, have an independent read-only reviewer validate it.
-- Prefer one child that can write per file area at a time to avoid edit collisions."
+- The user doesn't see what children report. Sum it up, and turn findings into a concrete next task yourself.
+- Send more work to the same child when it already knows what the work needs. Otherwise start a fresh one.
+- After non-trivial changes, have a fresh child check them. It needs `write` to run tests.
+- Child agents can't start more child agents or ask the user. Don't use them for vague or open-ended work."
 
 fn agents_section(agents: Option<Agents>, open: str, close: str) -> str {
     let .Some(a) = agents else { return "Child agents are not available in this session. Do the work yourself." }
@@ -42,11 +40,9 @@ fn agents_section(agents: Option<Agents>, open: str, close: str) -> str {
 }
 
 priv fn Agents.instructions(a: Agents) -> str {
-    let out = INTRODUCTION.clone()
-    out.push("\n\nAvailable child-agent roles:")
-    for r in ROLES { out.push("\n- **${r.id}**: ${r.about} Default mode: ${r.mode}. ${r.access} Cannot ask the user or start child agents.") }
+    let out = INTRODUCTION.replace("READ_ABOUT", PERMISSIONS[0].1).replace("WRITE_ABOUT", PERMISSIONS[1].1)
     if !a.profiles.is_empty() {
-        out.push("\n\nAvailable specialized profiles, for `profileRef`. A profile wins over `role`:")
+        out.push("\n\nThe user's own subagents, for `profile`. Each has its own instructions and may use fewer tools than its permission allows:")
         for p in a.profiles { out.push("\n${p.line()}") }
     }
     out.push("\n\nModels for `model`, all from ${a.provider}:")
@@ -62,7 +58,7 @@ priv fn Agents.instructions(a: Agents) -> str {
 }
 
 priv fn Profile.line(p: Profile) -> str {
-    let out = "- **${one_line(p.name)}** (`${p.reference}`): ${if p.description.trim() == "" { "No description." } else { one_line(p.description) }} Base role: `${p.base_role}`."
+    let out = "- **${one_line(p.name)}** (`${p.reference}`): ${if p.description.trim() == "" { "No description." } else { one_line(p.description) }} Permission: `${if p.writes { "write" } else { "read" }}`."
     if p.model is .Some(m) { out.push(" Default model: `$m`.") }
     if p.effort is .Some(e) { out.push(" Default reasoning: `$e`.") }
     out
@@ -95,3 +91,20 @@ priv const FAMILIES: [(str, str); 16] = [
     ("mimo", "open-source multimodal reasoning and coding with the MiMo model family"),
     ("nemotron|deepseek", "strong open-model reasoning and coding tasks when you want a capable non-closed model option"),
 ]
+
+/// The body of a child's instructions, unless its profile has one. Rust has one for each of five roles. Here the task says what
+/// kind of work it is.
+const READING: str = "You may read files and documents and search the web. You can't change files or run commands. If the task needs that, say so in your answer instead of claiming that you did it.
+
+- Answer what was asked, and stay within it.
+- Back each claim with what you saw: a file and its line, a page, or a source with its address. Read the material itself, not only a summary of it.
+- If you check someone's work, look for what is wrong or missing first, and say what you couldn't check.
+- Say what you don't know instead of guessing.
+- `read` takes a file, never a folder."
+
+const WRITING: str = "You may read and change files, run commands and search the web, within the limits that the tools set.
+
+- Do the task itself instead of proposing how it could be done. Don't widen it.
+- Change only what the task needs. Others may be working in the same project, so leave their changes alone.
+- Check the result before you finish, with the tests, a command or by reading it again. Report what you ran and what came out.
+- If you are blocked, say what you tried and what is missing."

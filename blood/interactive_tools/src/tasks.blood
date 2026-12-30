@@ -1,0 +1,195 @@
+/// The chat's task list: what the agent still has to do, in small steps with ids. The names and the states are those of
+/// Claude Code's task tools, except that one call can add or change several tasks.
+namespace interactive_tools
+
+/// The list of the chat that a turn belongs to. A call sees what every call before it did, also those from programs.
+pub shareable service TaskList {
+    /// Runs one of the four tools. The answer is for the model.
+    fn act(name: str, args: std.json.Value) -> Result<str, str>;
+}
+
+/// For where there is no chat.
+pub layer NoTasks: TaskList {
+    fn act(_name: str, _args: std.json.Value) -> Result<str, str> { .Err("There is no task list here.") }
+}
+
+pub struct Task {
+    pub id: u64,
+    pub subject: str,
+    /// `pending`, `in_progress` or `completed`.
+    pub status: str = "pending",
+    /// What the app shows while somebody works on it, such as "Running the tests".
+    pub active: str = "",
+    pub about: str = "",
+    pub owner: str = "",
+    /// Tasks that have to be done first.
+    pub waits_for: Vec<u64> = [],
+}
+
+/// These four, for a profile from before that names `todoWrite`.
+pub fn is_task_tool(name: str) -> bool { name is "taskCreate" | "taskUpdate" | "taskList" | "taskGet" }
+
+pub struct Tasks { pub rows: Vec<Task> = [] }
+
+priv const MOST_TASKS: u64 = 200
+
+/// Lists of older chats, of the Rust app and of Codex's plans have no ids. They get some in their order.
+pub fn Tasks.read(saved: [std.json.Value]) -> Tasks {
+    let out = Tasks {}
+    for item in saved {
+        let .Some(subject) = trimmed(loose.string_at(item, "content")) else { continue }
+        let id = loose.count_at(item, "id") ?? 0
+        if id == 0 || out.at(id).is_some() { id = out.next() }
+        let status = loose.string_at(item, "status") ?? ""
+        out.rows.push(Task {
+            id, subject, status: if is_status(status) { status } else { "pending" }, active: loose.string_at(item, "activeForm") ?? "",
+            about: loose.string_at(item, "description") ?? "", owner: loose.string_at(item, "owner") ?? "", waits_for: ids_in(item),
+        })
+    }
+    out
+}
+
+/// What the chat keeps. Clients get [[protocol.public_todo]] of it.
+pub fn Tasks.saved(t: Tasks) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for row in t.rows {
+        let o = std.json.object()
+        o.push("content", loose.text(row.subject))
+        o.push("status", loose.text(row.status))
+        o.push("activeForm", loose.text(if row.active == "" { row.subject } else { row.active }))
+        o.push("id", std.json.Value.from_u64(row.id))
+        if row.about != "" { o.push("description", loose.text(row.about)) }
+        if row.owner != "" { o.push("owner", loose.text(row.owner)) }
+        if !row.waits_for.is_empty() { o.push("blockedBy", loose.list([std.json.Value.from_u64(id) for id in row.waits_for])) }
+        out.push(o.finish())
+    }
+    out
+}
+
+/// Runs a tool, and says whether the list changed. After an error the list may be half changed, so the caller drops it.
+pub fn Tasks.act(mut t: Tasks, name: str, args: std.json.Value) -> (str, bool) fails { tool_core.Error } {
+    match name {
+        "taskCreate" => (t.create(args)?, true)
+        "taskUpdate" => (t.update(args)?, true)
+        "taskList" => (if t.rows.is_empty() { "The task list is empty." } else { std.text.join([t.line(row) for row in t.rows], "\n") }, false)
+        "taskGet" => {
+            let id = loose.count_at(args, "id") ?? 0
+            let .Some(i) = t.at(id) else { fail unknown_task(id) }
+            let row = t.rows[i]
+            (if row.about == "" { t.line(row) } else { "${t.line(row)}\n${row.about}" }, false)
+        }
+        _ => fail tool_core.error("Unknown task tool '${name}'.")
+    }
+}
+
+/// The tasks that have to be done before `row` and aren't.
+pub fn Tasks.open_before(t: Tasks, row: Task) -> Vec<u64> {
+    [id for id in row.waits_for if t.at(id) is .Some(i) && t.rows[i].status != "completed"]
+}
+
+priv fn is_status(word: str) -> bool { word is "pending" | "in_progress" | "completed" }
+
+priv fn unknown_task(id: u64) -> tool_core.Error { tool_core.error("There is no task #${id}. See taskList for the ids.") }
+
+priv fn ids_in(item: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in loose.items_of(loose.member(item, "blockedBy") ?? .Null) { if v.as_u64() is .Some(id) && !out.contains(id) { out.push(id) } }
+    out
+}
+
+priv fn Tasks.at(t: Tasks, id: u64) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Tasks.next(t: Tasks) -> u64 {
+    let most: u64 = 0
+    for row in t.rows { most = std.num.max(most, row.id) }
+    most.saturating_add(1)
+}
+
+priv fn Tasks.line(t: Tasks, row: Task) -> str {
+    let out = "#${row.id} [${row.status}] ${row.subject}"
+    if row.owner != "" { out.push(" (owner: ${row.owner})") }
+    let open = t.open_before(row)
+    if !open.is_empty() { out.push(" (blocked by ${numbers(open)})") }
+    out
+}
+
+priv fn numbers(ids: Vec<u64>) -> str { std.text.join(["#${id}" for id in ids], ", ") }
+
+priv fn given_tasks(args: std.json.Value) -> Vec<std.json.Value> fails { tool_core.Error } {
+    let items = loose.items_of(loose.member(args, "tasks") ?? .Null)
+    if items.is_empty() { fail tool_core.error("Give at least one task in 'tasks'.") }
+    items
+}
+
+/// A list that is done makes room for the next one. The ids go on, so an old id never means a new task.
+priv fn Tasks.create(mut t: Tasks, args: std.json.Value) -> str fails { tool_core.Error } {
+    let items = given_tasks(args)?
+    let id = t.next()
+    if t.rows.all({ row => row.status == "completed" }) { t.rows = [] }
+    if t.rows.len() + items.len() > MOST_TASKS { fail tool_core.error("A list has at most ${MOST_TASKS} tasks. Use fewer and larger ones.") }
+    let made: Vec<u64> = []
+    for item in items {
+        let subject = trimmed(loose.string_at(item, "subject")) ?? fail tool_core.error("Each task needs a subject.")
+        t.rows.push(Task {
+            id, subject, active: trimmed(loose.string_at(item, "activeForm")) ?? "", about: trimmed(loose.string_at(item, "description")) ?? "",
+            waits_for: ids_in(item),
+        })
+        made.push(id)
+        id += 1
+    }
+    t.check()?
+    "Created:\n${t.lines(made)}"
+}
+
+priv fn Tasks.update(mut t: Tasks, args: std.json.Value) -> str fails { tool_core.Error } {
+    let changed: Vec<u64> = []
+    let gone: Vec<u64> = []
+    for item in given_tasks(args)? {
+        let id = loose.count_at(item, "id") ?? 0
+        let .Some(i) = t.at(id) else { fail unknown_task(id) }
+        let status = loose.string_at(item, "status") ?? t.rows[i].status.clone()
+        if status == "deleted" {
+            let _ = t.rows.try_remove(i)
+            for row in mut t.rows { row.waits_for = [x for x in row.waits_for if x != id] }
+            gone.push(id)
+            continue
+        }
+        if !is_status(status) { fail tool_core.error("Invalid task status '${status}'.") }
+        let row = t.rows[i].clone()
+        row.status = status
+        if loose.string_at(item, "subject").is_some() {
+            row.subject = trimmed(loose.string_at(item, "subject")) ?? fail tool_core.error("A task needs a subject.")
+            // It was about the old subject.
+            row.active = ""
+        }
+        if loose.string_at(item, "activeForm") is .Some(text) { row.active = text.trim() }
+        if loose.string_at(item, "description") is .Some(text) { row.about = text.trim() }
+        if loose.string_at(item, "owner") is .Some(text) { row.owner = text.trim() }
+        if loose.member(item, "blockedBy").is_some() { row.waits_for = ids_in(item) }
+        t.rows[i] = row
+        if !changed.contains(id) { changed.push(id) }
+    }
+    t.check()?
+    let out = if changed.is_empty() { "" } else { "Updated:\n${t.lines(changed)}" }
+    if !gone.is_empty() { out.push("${if out == "" { "" } else { "\n" }}Deleted: ${numbers(gone)}") }
+    let ready = [row.id for row in t.rows if row.status == "pending" && t.open_before(row).is_empty()]
+    if !ready.is_empty() { out.push("\nReady to start: ${numbers(ready)}") }
+    else if t.rows.all({ row => row.status == "completed" }) { out.push("\nAll tasks are done.") }
+    out
+}
+
+priv fn Tasks.lines(t: Tasks, ids: Vec<u64>) -> str { std.text.join([t.line(row) for row in t.rows if ids.contains(row.id)], "\n") }
+
+/// Tasks can only wait for tasks that are there, and never for each other in a circle.
+priv fn Tasks.check(t: Tasks) fails { tool_core.Error } {
+    for row in t.rows { for id in row.waits_for { if t.at(id).is_none() { fail unknown_task(id) } } }
+    let free: Vec<u64> = []
+    while free.len() < t.rows.len() {
+        let before = free.len()
+        for row in t.rows { if !free.contains(row.id) && row.waits_for.all({ id => free.contains(id) }) { free.push(row.id) } }
+        if free.len() == before { fail tool_core.error("These tasks would wait for each other: ${numbers([row.id for row in t.rows if !free.contains(row.id)])}.") }
+    }
+}

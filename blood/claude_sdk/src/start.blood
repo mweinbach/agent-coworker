@@ -34,7 +34,9 @@ pub fn arguments(request: inference.StepRequest, session: Option<str>, prompt_fi
     // A request of `WebFetch` could reach the local network. Ours can't. The other two are names of the tool that starts
     // Claude Code's own subagents. Cowork has its own, which the user can see and open.
     out.push("--disallowedTools")
-    out.push("WebFetch,Agent,Task")
+    // Its task list would stay inside Claude Code. The user sees ours.
+    let has_tasks = offered_tools(request).any { t => t.name == "taskCreate" }
+    out.push(if has_tasks { "WebFetch,Agent,Task,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet" } else { "WebFetch,Agent,Task" })
     out
 }
 

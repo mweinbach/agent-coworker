@@ -454,6 +454,14 @@ pub struct Todo {
     pub active_form: str,
 }
 
+/// A chat keeps more about a task than a [[Todo]] has, for the agent's task tools. This leaves that out.
+pub fn public_todo(saved: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = saved else { return saved.clone() }
+    let o = std.json.object()
+    for i in 0..keys.len() { if !(keys[i] is "id" | "description" | "owner" | "blockedBy") { o.push(keys[i], values[i]) } }
+    o.finish()
+}
+
 @derive(Copy, Eq, wire.Json)
 @wire.Json(case: "snake")
 pub enum TodoStatus { Pending, InProgress, Completed }

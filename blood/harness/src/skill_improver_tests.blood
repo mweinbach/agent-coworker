@@ -90,7 +90,7 @@ test "a model reads, edits and finishes, and gets only the improver's tools" {
             let serve = fork { on_wire(server,bodies) }
             let done = provide { sandbox.KeptSandboxState(full.env) } {
                 provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                    provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                         try improve_skill(h,tidy_task())
                     }
                 }

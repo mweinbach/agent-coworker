@@ -8,7 +8,7 @@ test "only the main agent sees the checklist, and only if it can change it" {
         let cwd = config.join(dir,"workspace")
         let home = config.join(dir,"private")
         let ctx = tool_core.Context.local(cwd,home)
-        ctx.allowed_tools = .Some(["skill","todoWrite"])
+        ctx.allowed_tools = .Some(["skill","taskUpdate"])
         std.sys.Fs.make_dir_all(cwd)?
         let todos = [host_value(r#"{"content":"one thing","activeForm":"doing one","status":"in_progress"}"#)]
         let prompt = checklist_note(ctx,todos)
@@ -21,7 +21,7 @@ test "only the main agent sees the checklist, and only if it can change it" {
         assert checklist_note(ctx,todos) == ""
         ctx.allowed_tools = .Some(["skill"])
         assert checklist_note(ctx,todos) == ""
-        ctx.allowed_tools = .Some(["todoWrite"])
+        ctx.allowed_tools = .Some(["taskUpdate"])
         ctx.is_root = false
         assert checklist_note(ctx,todos) == ""
     }

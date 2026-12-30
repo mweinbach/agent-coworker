@@ -1,6 +1,6 @@
 namespace inference
 
-priv const OTHERS: [str; 4] = ["mcp__mail__send", "webSearch", "mcpCall", "taskUpdate"]
+priv const OTHERS: [str; 4] = ["mcp__mail__send", "webSearch", "mcpCall", "threadManagement"]
 
 /// The tools of a small turn, or of one with many MCP tools.
 priv fn tools_of(many: bool) -> Vec<ToolDefinition> {

@@ -54,7 +54,7 @@ fn like_name(name: str) -> Vec<str> {
         "webfetch" | "web_fetch" | "read_url_content" | "fetch_url" => ["webFetch"]
         "websearch" | "web_search" | "search_web" => ["webSearch"]
         "askuserquestion" | "ask_user" => ["AskUserQuestion"]
-        "todowrite" | "todo_write" => ["todoWrite"]
+        "todowrite" | "todo_write" => ["taskUpdate", "todoWrite"]
         "skill" => ["skill"]
         "spawnagent" | "invoke_subagent" | "agent" | "task" => ["spawnAgent"]
         _ => []

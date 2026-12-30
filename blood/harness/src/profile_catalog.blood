@@ -1,7 +1,7 @@
 /// Agent profiles use Rust's JSON files and override list. This server has a single explicit
 /// home and project. A file name must agree with its id and a link anywhere under either
 /// root is refused. These checks keep a bad workspace profile from redirecting edits.
-/// Read the built-ins from the program, never a project-supplied prompt folder.
+/// Rust also lists a built-in profile for each role. Here a child needs only a task and a permission, so all profiles are the user's.
 namespace harness
 
 priv const PROFILE_OVERRIDE: str = "workspace-overrides"
@@ -24,31 +24,15 @@ pub fn role_name(role: protocol.AgentRole) -> str {
     }
 }
 
-fn role_tools(role: protocol.AgentRole) -> Vec<str> {
-    match role {
-        .Default | .Worker => [
-            "bash","read","write","edit","html_render","html_preview","glob","grep","webSearch","webFetch",
-            "todoWrite","skill","memory","recallMemory","readPastConversation","manageMemory",
-        ]
-        .Explorer | .Reviewer => ["bash","read","glob","grep"]
-        .Research => ["read","webSearch","webFetch"]
-    }
-}
+/// Chats, profiles and the protocol have five roles, like Rust. Here a role only says whether the agent may change something.
+fn only_reads(role: protocol.AgentRole) -> bool { role is .Explorer | .Research | .Reviewer }
 
-fn role_profile(role: protocol.AgentRole) -> protocol.AgentProfile {
-    let (display_name, description) = match role {
-        .Default => ("Default","General-purpose collaborative sub-agent.")
-        .Explorer => ("Explorer","Fast read-only codebase explorer.")
-        .Research => ("Research","Read-only web and documentation researcher.")
-        .Worker => ("Worker","Focused implementation and verification worker.")
-        .Reviewer => ("Reviewer","Read-only code and contract reviewer.")
-    }
-    protocol.AgentProfile {
-        id: role_name(role), display_name, description, enabled: true, base_role: role, prompt: "",
-        allowed_built_in_tools: role_tools(role), allowed_mcp_servers: [], skill_names: [],
-        model: .None, reasoning_effort: .None, default_task_type: .None,
-        default_context_mode: if role == .Default { .Some(.Full) } else { .None },
-    }
+fn role_tools(role: protocol.AgentRole) -> Vec<str> {
+    if only_reads(role) { return ["read","glob","grep","webSearch","webFetch"] }
+    [
+        "bash","read","write","edit","html_render","html_preview","glob","grep","webSearch","webFetch",
+        "taskCreate","taskUpdate","taskList","taskGet","skill","memory","recallMemory","readPastConversation","manageMemory",
+    ]
 }
 
 priv fn profile_roots(home: Home) -> protocol.ProfileRoots {
@@ -182,14 +166,6 @@ pub fn profile_catalog(home: Home) -> protocol.ProfileCatalog needs { std.sys.Fs
     let remaining: u64 = 2_097_152
     let global = read_profiles(home,.Global,mut cat,mut remaining)?
     let workspace = read_profiles(home,.Workspace,mut cat,mut remaining)?
-    for role in [protocol.AgentRole.Default,.Explorer,.Research,.Worker,.Reviewer] {
-        let p = role_profile(role)
-        if global.any({ e => e.profile.id == p.id }) { continue }
-        cat.profiles.push(protocol.ProfileEntry {
-            scope: .Global, path: .None, built_in: .Some(true), locked: .Some(role == .Default),
-            effective: true, shadowed: false, workspace_disabled: .None, profile: p,
-        })
-    }
     for entry in global { cat.profiles.push(entry.clone()) }
     for e in mut cat.profiles {
         let id = e.profile.id.clone()

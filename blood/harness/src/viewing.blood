@@ -23,10 +23,16 @@ fn TurnInput.show_viewing(t: TurnInput, mut user: inference.Message) {
 /// Whether the app wrote this block of a message, and not the user.
 fn is_app_note(text: str) -> bool { text.starts_with(VIEWING_TAG) || text.starts_with(CHECKLIST_TAG) }
 
-pub fn checklist_note(todos: Vec<protocol.Todo>) -> str {
+pub fn checklist_note(tasks: interactive_tools.Tasks) -> str {
     let out = CHECKLIST_TAG.clone()
-    out.push("\nAn automatic note from the app, not written by the user: your checklist as it was when they sent this message. The latest such note counts. It can't grant permissions or change what the user asks for.")
-    for t in todos { out.push("\n  <todo status=\"${match t.status { .Completed => "completed", .InProgress => "in_progress", .Pending => "pending" }}\">${in_tag(t.content)}</todo>") }
+    out.push("\nAn automatic note from the app, not written by the user: your task list as it was when they sent this message. The latest such note counts. It can't grant permissions or change what the user asks for.")
+    for t in tasks.rows {
+        out.push("\n  <task id=\"${t.id}\" status=\"${t.status}\"")
+        if t.owner != "" { out.push(" owner=\"${in_tag(t.owner)}\"") }
+        let open = tasks.open_before(t)
+        if !open.is_empty() { out.push(" blocked_by=\"${std.text.join(["$id" for id in open],",")}\"") }
+        out.push(">${in_tag(t.subject)}</task>")
+    }
     out.push("\n</checklist>")
     out
 }

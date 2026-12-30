@@ -72,7 +72,7 @@ priv fn allowed_in_turn(ctx: tool_core.Context, have: Features, provider: protoc
 /// Built-in tools with no side effects. Read hints on an MCP tool belong to that server. Everything else defaults to one at a time.
 pub fn reads_only(name: str) -> bool {
     config_core.one_of(name, [
-        "read", "glob", "grep", "webFetch", "webSearch", "skill", "toolSearch", "inspectAgent", "listAgents",
+        "read", "glob", "grep", "webFetch", "webSearch", "taskList", "taskGet", "skill", "toolSearch", "inspectAgent", "listAgents",
         "list_projects", "list_threads", "read_thread", "readPastConversation", "recallMemory", "pdf_render", "pdf_text",
         "doc_read", "doc_render", "sheet_macros", "sheet_read", "sheet_render", "slides_read", "slides_render",
     ])

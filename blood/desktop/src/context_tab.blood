@@ -51,7 +51,7 @@ priv fn State.keep_helper(mut s: State, v: std.json.Value) {
     let name = loose.text_at(v,"nickname") ?? ""
     if name == "" { name = string(v,"title") }
     let run = string(v,"executionState")
-    let next = Helper { id: id.clone(), name: if name == "" { "Subagent" } else { shorten(name,160) }, role: shorten(string(v,"role"),80), model: shorten(string(v,"effectiveModel"),160),
+    let next = Helper { id: id.clone(), name: if name == "" { "Subagent" } else { shorten(name,160) }, role: shorten(permission_name(string(v,"role")),80), model: shorten(string(v,"effectiveModel"),160),
         state: if get(v,"busy").as_bool() == .Some(true) { "running" } else if run == "" { shorten(string(v,"lifecycleState"),40) } else { shorten(run,40) },
         depth: std.num.min(loose.count_at(v,"depth") ?? 0,99), spent: helper_cost(v), error: shorten(if string(v,"error") != "" { string(v,"error") } else { string(get(v,"error"),"message") },2000) }
     for old in mut s.chrome.facts.agents { if old.id == id { old = move next; return } }

@@ -3,7 +3,7 @@ namespace server
 test "host grants retain the tool allowlist and reset the ambient MCP environment" {
     let base = "/scratch"
     let ctx = tool_core.Context.local("/workspace",base)
-    ctx.allowed_tools = .Some(["read","todoWrite"])
+    ctx.allowed_tools = .Some(["read","taskCreate"])
     let paths = config.CoworkPaths.of_home(base)
     let dirs = config.ConfigDirs {
         working: ctx.cwd.clone(), output: .None, uploads: .None, built_in: "", user: paths,
@@ -55,7 +55,7 @@ priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Deliver
     let raw = tool_core.Context.local(dir,dir)
     raw.can_ask = true
     raw.enable_memory = false
-    raw.allowed_tools = .Some(["read","todoWrite"])
+    raw.allowed_tools = .Some(["read","taskCreate"])
     raw.read_roots = [dir.clone()]
     let (ctx, servers) = prepare_host(raw,.None,std.sys.EnvMap.empty())
     let endpoint = inference.Endpoint { provider: .Openai, url: "", model: "local" }
@@ -64,14 +64,14 @@ priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Deliver
     let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
     defer free_ledger(move book)
     let grants = HostGrants { provider: .Openai, model: "local" }
-    let outcome: Result<(),tool_core.Error> = provide { TurnHost(sink.share()), TurnBudget(book.share()) } {
+    let outcome: Result<(),tool_core.Error> = provide { TurnHost(sink.share()), TurnTasks(sink.share()), TurnBudget(book.share()) } {
         provide { OwnedMcp(grants.provider,grants.model), TurnWorkflow(grants.workflow), TurnSearch(grants.keys) } {
             let setup = tools.Setup {
                 ctx: ctx.clone(), endpoint, servers: servers.clone(), settings: protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto },
             }
             let first = try tools.with_turn<Result<(),tool_core.Error>>(setup) { turn =>
                 if !turn.offer.instructions.contains("codeMode") { return .Err(tool_core.error("Program schema missing")) }
-                let nested = request_host_tool("vm", "codeMode", r#"{"code":"return await tools.call('todoWrite',{todos:[{content:'prepare',status:'in_progress'}]})"}"#)
+                let nested = request_host_tool("vm", "codeMode", r#"{"code":"return await tools.call('taskCreate',{tasks:[{subject:'prepare'}]})"}"#)
                 let answers = turn.replies([nested.clone()])
                 if answers.len() != 1 { return .Err(tool_core.error("No program reply.")) }
                 if answers[0].answer is .Err(e) { return .Err(e.clone()) }
@@ -83,7 +83,7 @@ priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Deliver
             let .Ok(start) = first else { fail tool_core.error("Cannot install tools.") }
             if start is .Err(e) { fail e.clone() }
             setup.settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: true, strategy: .Harness }
-            setup.ctx.allowed_tools = .Some(["read","glob","grep","write","edit","todoWrite","skill","doc_read","sheet_read","slides_read","pdf_text","pdf_render","doc_render","sheet_render","slides_render","html_render","pdf_find","pdf_forms","pdf_pages","pdf_annotations","pdf_content","pdf_redact","pdf_document","pdf_export","slides_create","sheet_create"])
+            setup.ctx.allowed_tools = .Some(["read","glob","grep","write","edit","taskCreate","skill","doc_read","sheet_read","slides_read","pdf_text","pdf_render","doc_render","sheet_render","slides_render","html_render","pdf_find","pdf_forms","pdf_pages","pdf_annotations","pdf_content","pdf_redact","pdf_document","pdf_export","slides_create","sheet_create"])
             let search = try tools.with_turn<bool>(setup) { turn =>
                 let call = request_host_tool("s","toolSearch",r#"{"query":"bash"}"#)
                 let .Some(target) = turn.offer.plan.behind.get_cloned(0) else { return false }
@@ -98,7 +98,7 @@ priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Deliver
     }
     let found = sink.with_mutex { mut e =>
         e.todos is .Some(t) && t.len() == 1 && loose.string_at(t[0],"content") == .Some("prepare") &&
-            e.items.any({ i => i is .ToolCall { tool_name: "todoWrite", state: .OutputAvailable, .. } })
+            e.items.any({ i => i is .ToolCall { tool_name: "taskCreate", state: .OutputAvailable, .. } })
     }
     if outcome is .Err(e) { fail e.clone() }
     if !found {
@@ -119,7 +119,7 @@ test "the turn host observes nested TODO calls without enabling a missing shell 
         provide { HostFrames(frames.share()), sandbox.SandboxSys, SampleFixture } {
             provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
                 provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                    provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                         let tested = try program_host_case(config.canonicalize(tmp.path()))
                         if tested is .Err(e) { std.r#test.fail_msg(e.message) }
                         assert tested.is_ok()
@@ -262,7 +262,7 @@ test "shell review ignores argument overrides and an enforcing backend receives 
         defer release_replies(move replies)
         provide { Scripted(replies.share()), Interactive("t","u",.None), sandbox.KeptSandboxState(ctx.env) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                     let reply = provide { RuntimeResources(setup) } {
                         with_host_runtime<Result<bool,tool_core.Error>>(setup,ctx) { lease =>
                             defer sandbox.end_commands(ctx.session_id)

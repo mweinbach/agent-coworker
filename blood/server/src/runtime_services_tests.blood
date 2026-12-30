@@ -30,7 +30,7 @@ test "commands get the user's environment without logins, and the installer gets
 test "shell preparation never widens the role allowlist" {
     let ctx = tool_core.Context.local("/workspace","/fixture")
     assert needs_shell(ctx)
-    ctx.allowed_tools = .Some(["todoWrite","read"])
+    ctx.allowed_tools = .Some(["taskCreate","read"])
     assert !needs_shell(ctx)
     ctx.allowed_tools = .Some(["bash"])
     assert needs_shell(ctx)

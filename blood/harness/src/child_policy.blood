@@ -16,8 +16,6 @@ fn snapshot_profile(data: storage.SessionData) -> Option<protocol.AgentSnapshotP
     .Some(p)
 }
 
-fn only_reads(role: protocol.AgentRole) -> bool { role is .Explorer | .Research | .Reviewer }
-
 priv fn checked_targets(ctx: tool_core.Context, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { protocol.Fault } {
     if paths.len() == 0 || paths.len() > 256 { fail invalid("Use one to 256 target paths.") }
     agent_tools.resolve_targets(ctx, loose.list([loose.text(p) for p in paths])) catch {
@@ -76,13 +74,18 @@ priv const DOCUMENT_WRITERS: [str; 14] = [
     "pdf_pages","pdf_annotations","pdf_forms","pdf_content","pdf_redact","pdf_document","pdf_export",
 ]
 
+/// Profiles from before the task tools name `todoWrite`.
+priv fn protocol.AgentSnapshotProfile.allows(p: protocol.AgentSnapshotProfile, tool: str) -> bool {
+    p.allowed_built_in_tools.contains(tool) || (interactive_tools.is_task_tool(tool) && p.allowed_built_in_tools.contains("todoWrite"))
+}
+
 priv fn narrowed_tools(ctx: tool_core.Context, role: protocol.AgentRole, profile: Option<protocol.AgentSnapshotProfile>) -> Vec<str> {
     let out: Vec<str> = []
     for name in role_tools(role) {
-        if profile is .Some(p) && !p.allowed_built_in_tools.contains(name) { continue }
+        if profile is .Some(p) && !p.allows(name) { continue }
         if ctx.allowed_tools is .Some(parent) && !parent.contains(name) { continue }
         if name == "bash" && (!ctx.targets.is_empty() || ctx.read_only) { continue }
-        if ctx.read_only && (name is "write" | "edit" | "todoWrite" | "manageMemory") { continue }
+        if ctx.read_only && (name is "write" | "edit" | "manageMemory") { continue }
         out.push(name.clone())
     }
     let documents: Vec<str> = []

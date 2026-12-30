@@ -28,26 +28,25 @@ enum HelperAction {
     Scope(bool), Role(str), Enabled, Model(str), Effort(str), Tool(str), Server(str), Skill(str),
 }
 
-priv const ROLES: [(str,str); 5] = [("default","Default"),("explorer","Explorer"),("research","Research"),("worker","Worker"),("reviewer","Reviewer")]
+/// A profile has one of five roles, but all that counts is whether it may change something.
+priv const PERMISSIONS: [(str,str); 2] = [("explorer","Read only"),("worker","Can edit")]
+priv const READING: [str; 5] = ["read","glob","grep","webSearch","webFetch"]
+/// `todoWrite` stands for the four task tools. Saved profiles have that name.
 priv const BUILT_IN: [str; 11] = ["bash","read","write","edit","glob","grep","webSearch","webFetch","skill","memory","todoWrite"]
 priv const HELPER_EFFORTS: [str; 8] = ["none","minimal","light","low","medium","high","xhigh","max"]
 
 priv fn SavedHelper.key(h: SavedHelper) -> str { "${if h.folder { "workspace" } else { "global" }}:${h.id}" }
 priv fn SavedHelper.fixed(h: SavedHelper) -> bool { h.locked || h.id == "default" }
 
-priv fn role_name(id: str) -> str {
-    for (role,name) in ROLES { if role == id { return name.clone() } }
-    id.clone()
+fn reads_only(role: str) -> bool { role is "explorer" | "research" | "reviewer" }
+
+/// What an agent with this role may do.
+fn permission_name(role: str) -> str {
+    if reads_only(role) { "Read only" } else if role is "worker" | "default" { "Can edit" } else { role.clone() }
 }
 
-/// The tools that a template starts with.
-priv fn role_tools(role: str) -> Vec<str> {
-    match role {
-        "explorer" | "reviewer" => ["bash","read","glob","grep"]
-        "research" => ["read","webSearch","webFetch"]
-        _ => { let out: Vec<str> = []; for t in BUILT_IN { out.push(t.clone()) }; out }
-    }
-}
+/// The tools that a permission allows, and starts with.
+priv fn role_tools(role: str) -> Vec<str> { if reads_only(role) { READING.to_vec() } else { BUILT_IN.to_vec() } }
 
 /// The id for a name: small letters and digits with dashes between the words, at most 80.
 fn slug(name: str) -> str {
@@ -266,9 +265,9 @@ priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u
     if !h.enabled { marks.push(("Off",.Plain)) }
     if h.off_here { marks.push(("Disabled in project",.Warning)) }
     if h.shadowed { marks.push(("Shadowed",.Plain)) }
-    marks.push((role_name(h.role),.Plain))
+    marks.push((permission_name(h.role),.Plain))
     if h.model != "" { marks.push((h.model.clone(),.Good)) }
-    let about = if h.about.trim() == "" { "${role_name(h.role)} template · ${counted(h.tools.len(),"tool")} allowed" } else { h.about.clone() }
+    let about = if h.about.trim() == "" { "${counted(h.tools.len(),"tool")} allowed" } else { h.about.clone() }
     let open = s.link == .Open
     item_row(mut v,p,h.key(),(h.name.clone(),about),marks,if h.fixed() { 200.0 } else { 330.0 }) { mut v =>
         if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in project",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
@@ -295,8 +294,8 @@ fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                     else { select_box(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Project")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
                 }
                 v.col("role",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                    field_name(mut v,p,"name","Template")
-                    select_box(s,mut v,p,"agent-role","Subagent base role",ROLES,h.role,if narrow { 130.0 } else { 160.0 }) { id => .Set(.Agents(.Role(id.clone()))) }
+                    field_name(mut v,p,"name","Permission")
+                    select_box(s,mut v,p,"agent-role","Subagent permission",PERMISSIONS,if reads_only(h.role) { "explorer" } else { "worker" },if narrow { 130.0 } else { 160.0 }) { id => .Set(.Agents(.Role(id.clone()))) }
                 }
                 v.col("on",ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
                     field_name(mut v,p,"name","Enabled")
@@ -331,7 +330,7 @@ fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
             }
             v.end(move models)
-            check_group(mut v,p,"Built-in tools",known(BUILT_IN,h.tools),h.tools,width) { id => .Set(.Agents(.Tool(id.clone()))) }
+            check_group(mut v,p,"Built-in tools",known(role_tools(h.role),h.tools),h.tools,width) { id => .Set(.Agents(.Tool(id.clone()))) }
             check_group(mut v,p,"MCP servers",known(s.server_names(),h.servers),h.servers,width) { id => .Set(.Agents(.Server(id.clone()))) }
             check_group(mut v,p,"Skills",known(s.skill_names(),h.skills),h.skills,width) { id => .Set(.Agents(.Skill(id.clone()))) }
         }
@@ -365,7 +364,7 @@ priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on:
             while at < all.len() {
                 v.row_ix(at,ui.Box {}) { mut v =>
                     for i in at..at+columns {
-                        if i < all.len() { tick_row(mut v,inner,"tick-$i",all[i],Flip { on: on.contains(all[i]) },make(all[i])) }
+                        if i < all.len() { tick_row(mut v,inner,"tick-$i",if all[i] == "todoWrite" { "tasks" } else { all[i].clone() },Flip { on: on.contains(all[i]) },make(all[i])) }
                         else { v.col_ix(i,ui.Box { w: .Fill }) { mut v => nothing(mut v) } }
                     }
                 }

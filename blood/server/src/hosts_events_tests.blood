@@ -157,3 +157,30 @@ test "a progress burst leaves enough room for every open result without replayin
         assert events.open.is_empty() && frames.with_mutex({ mut f => f.len() }) == 2
     }
 }
+
+test "the task tools go on from the chat's list, keep what clients don't know and refuse without a change" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    let kept: Vec<std.json.Value> = [host_value(r#"{"content":"Read it","activeForm":"Reading it","status":"in_progress"}"#),host_value(r#"{"content":"Fix it","activeForm":"Fixing it","status":"pending"}"#)]
+    let events = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: "t", turn: "u", kept })
+    defer release_host_events(move events)
+    provide { HostFrames(frames.share()) } {
+        provide { TurnTasks(events.share()) } {
+            assert interactive_tools.TaskList.act("taskList",host_value("{}")) is .Ok(all) && all.contains("#2 [pending] Fix it")
+            assert events.with_mutex({ mut e => e.todos.is_none() })
+            // Two at once, because child agents work side by side.
+            let args = host_value(r#"{"tasks":[{"id":2,"status":"in_progress","owner":"fixer","description":"Only the totals."}]}"#)
+            assert interactive_tools.TaskList.act("taskUpdate",args).is_ok()
+            assert interactive_tools.TaskList.act("taskUpdate",host_value(r#"{"tasks":[{"id":1,"status":"completed"},{"id":7}]}"#)).is_err()
+        }
+    }
+    events.with_mutex { mut e =>
+        let .Some(rows) = e.todos else { assert false; return }
+        assert rows.len() == 2 && loose.string_at(rows[1],"owner") == .Some("fixer") && loose.string_at(rows[0],"status") == .Some("in_progress")
+        assert e.items.len() == 1 && e.items[0] is .Todos { todos, .. } && todos.len() == 2 && todos[1].status is .InProgress
+    }
+    frames.with_mutex { mut list =>
+        assert list.any({ f => f.contains("cowork/todos") && f.contains("Fixing it") })
+        for f in list { assert !f.contains("fixer") && !f.contains("Only the totals.") }
+    }
+}

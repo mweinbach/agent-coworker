@@ -2,7 +2,7 @@
 /// ceiling we know already. The network and backend settings always come from the parent.
 namespace agent_tools
 
-/// A target grants less access than the whole project. A read-only role or a read-only parent
+/// A target grants less access than the whole project. A child that may only read, a read-only role or a read-only parent
 /// remains read-only even if the model tries to select a writable folder, full access or --yolo.
 fn narrow_for_child(ctx: tool_core.Context, mut request: AgentRequest) needs { std.sys.Fs } fails { tool_core.Error } {
     let role = loose.string_at(request.args, "role") ?? "default"
@@ -11,7 +11,7 @@ fn narrow_for_child(ctx: tool_core.Context, mut request: AgentRequest) needs { s
     let scoped = !request.targets.is_empty()
     request.strictness.scoped = ctx.strictness.scoped || scoped
     let network = ctx.policy.allows_network()
-    if ctx.policy is .ReadOnly { .. } || role is "explorer" | "research" | "reviewer" {
+    if request.read_only || ctx.policy is .ReadOnly { .. } || role is "explorer" | "research" | "reviewer" {
         request.read_only = true
         request.policy = .ReadOnly { network }
         return

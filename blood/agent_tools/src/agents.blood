@@ -60,10 +60,17 @@ priv fn call_child(ctx: tool_core.Context, action: AgentAction, args: std.json.V
     action.check(ctx)?
     tool_core.check_cancelled()?
     let schema = action.definition().parameters
-    let clean = project_args(tool_core.validate(schema, args)?, schema)
+    let clean = args.clone()
+    // It holds for a profile too, whose role we don't know here.
+    let only_reads = action == .Spawn && loose.string_at(args, "permission") == .Some("read")
+    if action == .Spawn {
+        if args.get_view("task").is_some() { clean = spawn_request(tool_core.validate(schema, args)?) }
+        schema = tool_core.definition("", "", SPAWN_REQUEST).parameters
+    }
+    clean = project_args(tool_core.validate(schema, clean)?, schema)
     let request = AgentRequest {
         session_id: ctx.session_id.clone(), action, args: clean,
-        policy: ctx.policy.clone(), strictness: ctx.strictness, system_prompt_suffix: suffix.clone(),
+        policy: ctx.policy.clone(), strictness: ctx.strictness, system_prompt_suffix: suffix.clone(), read_only: only_reads,
     }
     if action == .Spawn {
         request.args = spawn_args(ctx, request.args)?
@@ -74,6 +81,44 @@ priv fn call_child(ctx: tool_core.Context, action: AgentAction, args: std.json.V
         .Ok(value) => value
         .Err(message) => fail tool_core.error(message)
     }
+}
+
+/// The members of a model's spawnAgent call, with their names in a request to the harness.
+priv const SPAWN_NAMES: [(str, str); 6] = [
+    ("task", "message"), ("name", "nickname"), ("paths", "targetPaths"), ("profile", "profileRef"), ("model", "model"),
+    ("reasoningEffort", "reasoningEffort"),
+]
+
+/// The harness, the saved chats and the protocol know roles. Of these, a child that only reads is an explorer and any other a
+/// worker. A profile brings its own.
+priv fn spawn_request(args: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for (name, theirs) in SPAWN_NAMES { if loose.member(args, name) is .Some(v) { o.push(theirs, v) } }
+    if loose.member(args, "profile").is_none() {
+        o.push("role", loose.text(if loose.string_at(args, "permission") == .Some("read") { "explorer" } else { "worker" }))
+    }
+    o.push("contextMode", loose.text(if args.get_view("shareChat") is .Some(.Bool { value: true }) { "full" } else { "none" }))
+    o.finish()
+}
+
+/// Chats from before have calls with a message and a role, and a model goes on the way it sees there.
+fn from_roles(args: std.json.Value) -> std.json.Value {
+    if loose.member(args, "message").is_none() && loose.member(args, "role").is_none() { return args.clone() }
+    let out = args.clone()
+    for (name, theirs) in SPAWN_NAMES {
+        if name != theirs && loose.member(out, name).is_none() && loose.member(out, theirs) is .Some(v) { out = put(out, name, v) }
+    }
+    if loose.string_at(args, "briefing") is .Some(more) && more.trim() != "" && loose.string_at(out, "task") is .Some(task) {
+        out = put(out, "task", loose.text("$task\n\nBackground:\n${more.trim()}"))
+    }
+    if loose.member(out, "permission").is_none() {
+        let reads = loose.string_at(args, "role") is .Some(role) && role is "explorer" | "research" | "reviewer"
+        out = put(out, "permission", loose.text(if reads { "read" } else { "write" }))
+    }
+    if loose.string_at(args, "contextMode") == .Some("full") || args.get_view("forkContext") is .Some(.Bool { value: true }) {
+        out = put(out, "shareChat", loose.flag(true))
+    }
+    project_args(out, AgentAction.Spawn.definition().parameters)
 }
 
 priv fn spawn_args(ctx: tool_core.Context, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { tool_core.Error } {

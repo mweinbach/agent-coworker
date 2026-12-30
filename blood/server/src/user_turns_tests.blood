@@ -195,7 +195,7 @@ test "a person's turn runs on the real harness without any socket" {
         let asked = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
                 provide { providers.KeptCodexServers, tools.NoWorkflow,
-                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                     scope {
                         let model = fork { serve_model_fixture(listener) }
                         let workers = fork { agent_workers(home,clients) }

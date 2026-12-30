@@ -55,7 +55,7 @@ pub fn tool_note(tools: Vec<inference.ToolDefinition>) -> Option<str> {
     ## Cowork Harness MCP Tools
 
     Cowork exposes its harness tools for this turn via the `${SERVER_NAME}` MCP server: ${std.text.join(names, ", ")}.
-    Use these `${SERVER_NAME}` MCP tools whenever instructions refer to Cowork harness tools (for example, call `mcp__${SERVER_NAME}__taskUpdate` for `taskUpdate` and `mcp__${SERVER_NAME}__reviewTask` for `reviewTask`).
+    Use these `${SERVER_NAME}` MCP tools whenever instructions refer to Cowork harness tools (for example, call `mcp__${SERVER_NAME}__taskCreate` for `taskCreate` and `mcp__${SERVER_NAME}__spawnAgent` for `spawnAgent`).
     """)
 }
 

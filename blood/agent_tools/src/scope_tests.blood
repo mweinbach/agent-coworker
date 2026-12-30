@@ -26,7 +26,11 @@ test "spawning narrows the parent's sandbox for built-in roles and explicit scop
             assert loose.string_at(response, "mode") == .Some("read-only")
             assert response.get_view("online") is .Some(.Bool { value: false })
         }
-        let input = std.json.Value.parse(r#"{"message":"fix","role":"worker","targetPaths":["src"]}"#)?
+        // A profile's own role comes later, so the permission has to hold without one.
+        for given in [r#"{"task":"look","permission":"read"}"#, r#"{"task":"look","permission":"read","profile":"global:builder","paths":["src"]}"#] {
+            assert loose.string_at(child(ctx, .Spawn, std.json.Value.parse(given)?)?, "mode") == .Some("read-only")
+        }
+        let input = std.json.Value.parse(r#"{"task":"fix","permission":"write","paths":["src"]}"#)?
         for policy in [ctx.policy.clone(), sandbox_core.Policy.FullAccess { network: false }] {
             ctx.policy = policy.clone()
             let info = child(ctx, .Spawn, input)?

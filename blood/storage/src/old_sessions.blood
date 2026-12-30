@@ -173,7 +173,7 @@ pub fn snapshot_of(record: SessionRecord, workflow_runs: [std.json.Value]) -> st
         item.push("id", string("todos"))
         item.push("kind", string("todos"))
         item.push("ts", string(d.updated_at))
-        item.push("todos", list_value(d.todos))
+        item.push("todos", list_value([protocol.public_todo(t) for t in d.todos]))
         feed.push(item.finish())
     }
     let null = std.json.Value.Null
@@ -209,7 +209,7 @@ pub fn snapshot_of(record: SessionRecord, workflow_runs: [std.json.Value]) -> st
     o.push("feed", list_value(feed))
     o.push("agents", list_value([]))
     o.push("workflowRuns", list_value(workflow_runs))
-    o.push("todos", list_value(d.todos))
+    o.push("todos", list_value([protocol.public_todo(t) for t in d.todos]))
     o.push("sessionUsage", d.cost_tracker ?? null)
     o.push("lastTurnUsage", last_turn_usage(d.cost_tracker) ?? null)
     o.push("hasPendingAsk", std.json.Value.Bool { value: d.has_pending_ask })

@@ -67,7 +67,7 @@ fn step_kind(tool: str) -> StepKind {
         "websearch" | "web_search" | "nativewebsearch" | "nativefindinpage" => return .WebSearch
         "webfetch" | "web_fetch" | "fetch" | "nativeurlcontext" => return .Fetch
         "grep" | "glob" | "find" | "nativefilesearch" => return .Search
-        "todowrite" | "todo_write" | "update_plan" | "updateplan" => return .Plan
+        "todowrite" | "todo_write" | "update_plan" | "updateplan" | "taskcreate" | "taskupdate" | "tasklist" | "taskget" => return .Plan
         "spawnagent" | "spawn_agent" => return .Subagent
         "waitforagent" | "wait_for_agent" => return .WaitAgent
         "askuserquestion" | "ask_user_question" | "ask_user" | "request_user_input" => return .Ask
@@ -110,6 +110,9 @@ fn tool_title(tool: str) -> str {
         "write" | "write_file" | "writefile" => return "Write file"
         "edit" | "edit_file" | "editfile" => return "Edit file"
         "todowrite" | "todo_write" => return "Plan checklist"
+        "taskcreate" => return "Add tasks"
+        "taskupdate" => return "Update tasks"
+        "tasklist" | "taskget" => return "Read tasks"
         "showfile" => return "Show file"
         "spawnagent" | "spawn_agent" => return "Subagent"
         "waitforagent" | "wait_for_agent" => return "Wait for subagent"
@@ -296,7 +299,7 @@ priv fn subject(tool: str, input: std.json.Value) -> str {
             return "${if name == "" { "tool" } else { name }} on ${if server == "" { "MCP server" } else { server }}"
         }
         "grep" | "glob" | "find" => return pick(input,["pattern","query"])
-        "spawnagent" | "spawn_agent" => return pick(input,["nickname","title","role","agent","task","prompt"])
+        "spawnagent" | "spawn_agent" => return pick(input,["name","nickname","title","agent","task","prompt"])
         "waitforagent" | "wait_for_agent" => return pick(input,["agentId","id","target"])
         _ => {}
     }
@@ -761,7 +764,21 @@ priv fn Detail.call_facts(mut d: Detail, name: str, input: std.json.Value) {
             }
             d.fact("Plan",std.text.join(marks,"\n"))
         }
-        "spawnagent" | "spawn_agent" => d.fact("Task",pick(input,["prompt","task","message","instructions"]))
+        "taskcreate" | "taskupdate" => {
+            let .List { items } = first_of(input,["tasks"]) else { return }
+            let lines: Vec<str> = []
+            for i in 0..std.num.min(items.len(),100) {
+                let status = pick(items[i],["status"])
+                let mark = match status { "completed" => "✓", "in_progress" => "›", "deleted" => "×", _ => "○" }
+                let id = if loose.count_at(items[i],"id") is .Some(n) { "#$n " } else { "" }
+                lines.push("$mark $id${pick(items[i],["subject"])}".trim())
+            }
+            d.fact("Tasks",std.text.join(lines,"\n"))
+        }
+        "spawnagent" | "spawn_agent" => {
+            d.fact("Task",pick(input,["prompt","task","message","instructions"]))
+            d.fact("Permission",match pick(input,["permission"]) { "read" => "Read only", "write" => "Can edit files and run commands", other => other.clone() })
+        }
         _ => {}
     }
 }

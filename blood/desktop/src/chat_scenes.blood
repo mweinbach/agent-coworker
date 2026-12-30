@@ -76,8 +76,8 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             s.trace_scene("trace-live")
             if name == "helper-window" { s.side = false; s.mode = .Thread }
             s.chrome.facts = Facts { chat: s.active.clone(), agents: [
-                Helper { id: "sub-shell-1", name: "Migrate shell views to primitives", role: "worker", model: "claude-sonnet-4-5", state: "running", depth: 1 },
-                Helper { id: "sub-settings-1", name: "migrator", role: "worker", model: "claude-sonnet-4-5", state: "running", depth: 1, spent: "4.2K tok · $0.04" },
+                Helper { id: "sub-shell-1", name: "Migrate shell views to primitives", role: "Can edit", model: "claude-sonnet-4-5", state: "running", depth: 1 },
+                Helper { id: "sub-settings-1", name: "migrator", role: "Can edit", model: "claude-sonnet-4-5", state: "running", depth: 1, spent: "4.2K tok · $0.04" },
             ] }
             s.act(.Rail(.Agent(if name == "helper" { "sub-shell-1" } else { "sub-settings-1" })))
             if name != "helper" { s.helper_transcript() }

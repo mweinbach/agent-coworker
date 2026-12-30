@@ -126,14 +126,14 @@ priv fn Repl.tool_state(mut s: Repl, w: client.Worker) needs { Rpc } fails { Err
     line("No session tool overrides.")
 }
 
-/// Same catalog as CANONICAL_BUILTIN_TOOL_IDS, omitting the three retired durable-task routes.
+/// Same catalog as CANONICAL_BUILTIN_TOOL_IDS, with the task tools instead of todoWrite and the three retired durable-task routes.
 /// The server's actual offer is policy- and session-dependent.
-priv const BUILTINS: [str;57] = [
+priv const BUILTINS: [str;60] = [
     "bash", "read", "write", "edit", "html_render", "html_preview", "pdf_text", "pdf_render", "pdf_find", "pdf_pages",
     "pdf_annotations", "pdf_forms", "pdf_content", "pdf_redact", "pdf_document", "pdf_export",
     "sheet_read", "sheet_edit", "sheet_create", "sheet_render", "sheet_macros", "sheet_edit_macros", "sheet_run_macro",
     "doc_read", "doc_edit", "doc_create", "doc_render", "slides_read", "slides_edit", "slides_create", "slides_render", "office_to_pdf",
-    "glob", "grep", "webFetch", "webSearch", "AskUserQuestion", "showFile", "todoWrite", "skill", "memory", "recallMemory", "manageMemory",
+    "glob", "grep", "webFetch", "webSearch", "AskUserQuestion", "showFile", "taskCreate", "taskUpdate", "taskList", "taskGet", "skill", "memory", "recallMemory", "manageMemory",
     "readPastConversation", "threadManagement", "toolSearch", "mcpCall", "codeMode", "codeModeWait", "workflow",
     "spawnAgent", "listAgents", "sendAgentInput", "waitForAgent", "inspectAgent", "resumeAgent", "closeAgent",
 ]

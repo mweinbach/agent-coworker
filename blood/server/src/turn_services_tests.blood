@@ -133,7 +133,7 @@ test "an offline workflow shares live limits, emits terminal progress and keeps 
             ("value",loose.text("workflow result")), ("maxConcurrentAgents",std.json.Value.from_u64(99)),
         ]))])
         provide { HostFrames(frames.share()) } {
-            provide { TurnHost(sink.share()), TurnBudget(book.share()) } {
+            provide { TurnHost(sink.share()), TurnTasks(sink.share()), TurnBudget(book.share()) } {
                 provide { TurnWorkflow(workflow_tools.Settings { max_concurrent_agents: 2, run_timeout_ms: 5_000 }) } {
                     let output = workflow_tools.run(ctx,"workflow",args)?
                     assert loose.string_at(output.value(),"result") == .Some("workflow result")

@@ -208,6 +208,17 @@ test "the step of an Office file names it, and says in words what changed" {
     assert detail_in(slides,deck,"{}").facts[0].1 == "Replace text: “Old” is now “New”\nSet text, slide 2: Hello"
 }
 
+test "a task call lists its tasks, and a subagent says what it may do" {
+    let change = r#"{"tasks":[{"id":1,"status":"completed"},{"id":2,"status":"in_progress","subject":"Fix the totals"}]}"#
+    let step = step_from("{\"type\":\"toolCall\",\"toolName\":\"taskUpdate\",\"state\":\"completed\",\"args\":$change}")
+    assert step.kind == .Plan && detail_in(step,change,"\"Updated\"").facts[0].1 == "✓ #1\n› #2 Fix the totals"
+    let work = r#"{"task":"Read all of it.","permission":"read","name":"Reader"}"#
+    let child = step_from("{\"type\":\"toolCall\",\"toolName\":\"spawnAgent\",\"state\":\"completed\",\"args\":$work}")
+    assert child.kind == .Subagent && child.object == "Reader"
+    let facts = detail_in(child,work,"{}").facts
+    assert facts[0].1 == "Read all of it." && facts[1].1 == "Read only"
+}
+
 priv fn script_step(tool: str, code: str, result: str) -> (Step,Detail) {
     let args = loose.object([("code",loose.text(code))])
     let output = loose.text(result)

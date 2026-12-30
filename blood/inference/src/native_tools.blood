@@ -81,8 +81,9 @@ pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> Ste
 /// `codeMode` describes them first.
 pub const CORE_TOOLS: [str; 7] = ["bash", "read", "write", "edit", "glob", "grep", "skill"]
 
-/// Other tools that the model never has to look for.
-priv const ALWAYS_THERE: [str; 8] = ["askuserquestion", "showfile", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall"]
+/// Other tools that the model never has to look for. The system prompt tells it to plan with the task tools and to hand work to
+/// child agents, and a model that first has to find them does neither.
+priv const ALWAYS_THERE: [str; 12] = ["taskcreate", "taskupdate", "spawnagent", "waitforagent", "askuserquestion", "showfile", "html_render", "html_preview", "codemode", "codemodewait", "toolsearch", "toolcall"]
 
 /// Whether the request always has all of `t`, even if the model looks for the other tools.
 pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool {

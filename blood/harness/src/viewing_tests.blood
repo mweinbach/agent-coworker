@@ -46,6 +46,6 @@ test "a chat taken over from its messages alone doesn't show the note" {
 }
 
 test "the checklist is a note of the app too" {
-    let note = checklist_note([protocol.Todo { content: "a < b", status: .InProgress, active_form: "" }])
-    assert note.contains("<todo status=\"in_progress\">a &lt; b</todo>") && is_app_note(note) && !is_app_note("<b>")
+    let note = checklist_note(interactive_tools.Tasks { rows: [interactive_tools.Task { id: 3, subject: "a < b", status: "in_progress", owner: "reader" }] })
+    assert note.contains("<task id=\"3\" status=\"in_progress\" owner=\"reader\">a &lt; b</task>") && is_app_note(note) && !is_app_note("<b>")
 }

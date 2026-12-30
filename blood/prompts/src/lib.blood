@@ -2,6 +2,7 @@
 ///
 /// Different from Rust on purpose:
 /// - A name or a profile the user typed is never searched for more placeholders or sections.
+/// - The task list and the permissions of child agents take the place of `todoWrite` and of the roles.
 /// - A session without child agents gets one sentence instead of the instructions for `spawnAgent`.
 /// - A child stays on the provider of its parent, so nothing here offers models of another one.
 /// - What a model is good for follows from its family, so a new model gets a description too.
@@ -37,7 +38,7 @@ pub struct Agents {
 pub struct ChildModel { pub id: str, pub name: str, pub is_default: bool = false }
 
 /// An agent profile the user made.
-pub struct Profile { pub reference: str, pub name: str, pub description: str, pub base_role: str, pub model: Option<str> = .None, pub effort: Option<str> = .None }
+pub struct Profile { pub reference: str, pub name: str, pub description: str, pub writes: bool, pub model: Option<str> = .None, pub effort: Option<str> = .None }
 
 /// What a template leaves open. A line about an empty value goes away.
 pub struct Facts {
@@ -62,16 +63,16 @@ pub struct Facts {
 /// The template a model's entry names, or the usual one.
 pub fn template(name: str) -> str { bundled(name) ?? bundled("system.md") ?? "" }
 
-/// The instructions of a child agent. A profile's own prompt takes the place of the role's.
-pub fn role(name: str, own: str = "") -> str {
+/// The instructions of a child agent. A profile's own prompt takes the place of ours.
+pub fn role(writes: bool, own: str = "") -> str {
     let base = (bundled("sub-agents/base.md") ?? "").trim().replace("running inside Codex", "running inside Cowork")
-    let body = if own.trim() != "" { own.trim() } else { (bundled("sub-agents/${name}.md") ?? "Role: $name").trim() }
+    let body: str = if own.trim() != "" { own.trim() } else if writes { WRITING } else { READING }
     "$base\n\n$body"
 }
 
 pub fn Facts.fill(f: Facts, template: str) -> str {
     let values = f.values()
-    let text = template.trim()
+    let text = for_this_app(template.trim())
     for (name, value) in values {
         if value.trim() == "" { text = without_lines(text, "{{${name}}}") }
     }
@@ -85,14 +86,13 @@ pub fn Facts.fill(f: Facts, template: str) -> str {
 }
 
 priv fn Facts.values(f: Facts) -> Vec<(str, str)> {
-    let roles = std.text.join(["- `${r.id}`: ${r.about}" for r in ROLES], "\n")
+    let permissions = std.text.join(["- `${name}`: ${about}" for (name, about) in PERMISSIONS], "\n")
     let names = std.text.join(["\"${name}\"" for (name, _) in f.skills], ", ")
     [
         ("workingDirectory", f.working_directory.clone()), ("currentDate", f.date.clone()), ("currentYear", f.year.clone()),
         ("modelName", f.model_name.clone()), ("knowledgeCutoff", f.knowledge_cutoff.clone()), ("userName", one_line(f.user_name)),
         ("userProfileWork", one_line(f.user_work)), ("userProfileInstructions", f.user_instructions.trim()), ("userProfileDetails", f.user_details.trim()),
-        ("availableSubagentTypes", if f.agents.is_some() { roles } else { "- None in this session." }),
-        ("defaultDiscoveryRole", "explorer"), ("defaultImplementationRole", "worker"), ("defaultVerificationRole", "reviewer"),
+        ("childPermissions", if f.agents.is_some() { permissions } else { "- There are no child agents in this session." }),
         ("skillNames", if names == "" { "none" } else { names }), ("skillExamples", skill_example(f.skills)),
         ("spawnAgentMarkdownSection", agents_section(f.agents, "### spawnAgent\n", "")),
         ("spawnAgentToolSection", agents_section(f.agents, "<tool name=\"spawnAgent\">\n", "\n</tool>")),

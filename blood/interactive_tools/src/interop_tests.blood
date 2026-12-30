@@ -46,7 +46,7 @@ priv fn recorded_answers(args: std.json.Value) -> std.json.Value fails { tool_co
     loose.object([("answers",answers.finish())])
 }
 
-test "all three tools and the prompt index against Rust's temporary office skills" {
+test "questions, skills and the prompt index against Rust's temporary office skills" {
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("interactive-interop")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -57,7 +57,7 @@ test "all three tools and the prompt index against Rust's temporary office skill
             let group = if name == "plain" { "" } else { "metadata:\n  cowork-group: office\n" }
             put(ctx.cwd, ".cowork/skills/${name}/SKILL.md", "---\nname: ${name}\ndescription: Tips for ${name}\n${group}---\nBody of ${name}\n")?
         }
-        provide { tool_core.NoHost } {
+        provide { tool_core.NoHost, NoTasks } {
             let index = skill_prompt_index(catalog_for(ctx)?)
             let encoded = std.json.object()
             for (name, description) in index.entries_cloned() { encoded.push(name, loose.text(description)) }
@@ -65,12 +65,14 @@ test "all three tools and the prompt index against Rust's temporary office skill
         }
         for case in interop.cases_of("cowork-tools", "interactive_tools", "calls")? {
             let name = interop.str_in(case, "name")
+            // The task tools are here instead.
+            if name == "todoWrite" { continue }
             let args = interop.get(case, "args")
             let record = Client {}
             if name == "AskUserQuestion" { record.reply = .Ok(recorded_answers(args)?) }
             let host = std.sync.Shared.new_mutex(record)
             defer release_record(move host)
-            let answer = provide { ClientHost(host.share()) } { run(ctx, name, args)?.value() }
+            let answer = provide { ClientHost(host.share()), NoTasks } { run(ctx, name, args)?.value() }
             let output = if name == "skill" && answer.as_str() is .Some(s) {
                 let plain = s.replace(ctx.cwd, "WORKSPACE")
                 loose.text(if std.os.target() is .Windows { plain.replace("\\", "/") } else { plain })

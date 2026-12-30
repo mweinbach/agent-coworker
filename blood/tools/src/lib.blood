@@ -44,7 +44,7 @@ pub layer PdfReader: file_tools.PdfText needs { tool_core.Host } {
 
 pub bundle Effects = {
     workflow_tools.Effects, mcp_tools.Io, mcp_tools.Session, mcp.Servers, tool_core.Host, tool_files.FileSys,
-    agent_tools.ThreadControl, office_tools.Access, html_tools.HtmlPreview, web_tools.SearchHost,
+    agent_tools.ThreadControl, interactive_tools.TaskList, office_tools.Access, html_tools.HtmlPreview, web_tools.SearchHost,
     std.sys.TlsRoots, std.os.Libc, model_http.AppleTlsSys, sandbox.SandboxState
 }
 

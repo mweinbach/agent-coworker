@@ -12,8 +12,20 @@ pub fn definitions() -> Vec<inference.ToolDefinition> {
             r#"{"type":"object","properties":{"path":{"type":"string","description":"The file, relative to the project folder or absolute."},"page":{"type":"integer","minimum":1,"description":"PDF or Word: the page to go to, from 1."},"slide":{"type":"integer","minimum":1,"description":"Presentation: the slide to go to, from 1."},"range":{"type":"string","description":"Workbook or CSV: the cells to select, such as \"Budget!B2:C9\" or \"B2\", or only the name of a sheet."},"lines":{"type":"string","description":"Text or code: the lines to select, such as \"14\" or \"14-20\"."},"text":{"type":"string","description":"Exact words from the file to find and select, such as a sentence. With page or slide, the match there comes first."}},"required":["path"]}"#,
         ),
         tool_core.definition(
-            "todoWrite", "Create or update the structured session task checklist. At most one task may be 'in_progress' at a time.",
-            r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]},"activeForm":{"type":"string"}},"required":["content","status"]}}},"required":["todos"]}"#,
+            "taskCreate", "Add tasks to the chat's task list, which the user watches live. Plan work of three or more steps here before you start. One call can add the whole plan. New tasks are pending and get the next free ids, from 1 in an empty list, so blockedBy can name tasks of the same call.",
+            r#"{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"subject":{"type":"string","description":"What to do, short and as a command: \"Run the tests\"."},"description":{"type":"string","description":"Details that help whoever does it, such as files and when it is done."},"activeForm":{"type":"string","description":"Shown while it is in progress: \"Running the tests\"."},"blockedBy":{"type":"array","items":{"type":"integer","minimum":1},"description":"Ids of tasks that have to be done first."}},"required":["subject"]}}},"required":["tasks"]}"#,
+        ),
+        tool_core.definition(
+            "taskUpdate", "Change tasks by id, and only what you name. One call can finish a task and start the next. Set in_progress before you start a task and completed as soon as it is really done.",
+            r#"{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"status":{"type":"string","enum":["pending","in_progress","completed","deleted"]},"subject":{"type":"string"},"description":{"type":"string"},"activeForm":{"type":"string"},"owner":{"type":"string","description":"Who works on it, such as the name of a child agent."},"blockedBy":{"type":"array","items":{"type":"integer","minimum":1},"description":"Replaces the ids of the tasks that have to be done first."}},"required":["id"]}}},"required":["tasks"]}"#,
+        ),
+        tool_core.definition(
+            "taskList", "List all tasks with their ids, states, owners and what blocks them.",
+            r#"{"type":"object","properties":{}}"#,
+        ),
+        tool_core.definition(
+            "taskGet", "Read one task with its description.",
+            r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"]}"#,
         ),
         tool_core.definition(
             "skill", "Load instructions by exact skillName. An @plugin/ or @group/ index returns member names and descriptions only; then load the exact member.",

@@ -130,7 +130,7 @@ fn section_title(page: Section) -> str {
 priv fn section_about(page: Section) -> str {
     match page {
         .Models => "Provider health, model defaults, and subagent routing."
-        .Agents => "Specialized child-agent profiles and scoped tool access."
+        .Agents => "A chat starts subagents by itself and lets each one read or also edit. Add your own for fixed instructions and tools."
         .Tools => "Connect external tools and data sources."
         .Defaults => "Defaults for models, tools, and behavior everywhere."
         .Memory => "How Cowork should understand you and what it should remember."

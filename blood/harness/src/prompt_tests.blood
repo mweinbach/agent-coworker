@@ -55,7 +55,7 @@ test "a child agent gets its role's instructions" {
         let home = local(config.canonicalize(tmp.path()))
         let parent = agent_parent_fixture(home)?
         let job = spawn_child(home,worker_params(parent)?,local_limits(home))?
-        assert job.record.data.system_prompt.starts_with(prompts.role("worker"))
+        assert job.record.data.system_prompt.starts_with(prompts.role(true))
         let text = prompt_of(home,job)?
         assert text.starts_with(job.record.data.system_prompt) && text.contains("Task type: verify.") && text.contains("<agent_report>")
         assert text.contains("## Active Workspace Context") && !text.contains("Coordinator rules:")

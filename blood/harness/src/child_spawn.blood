@@ -42,13 +42,13 @@ priv fn context_selection(p: protocol.SessionAgentSpawnParams, preference: proto
     mode
 }
 
-priv fn child_prompt(role: protocol.AgentRole, selected: Option<protocol.AgentSnapshotProfile>, suffix: Option<str>, task: Option<str>) -> str fails { protocol.Fault } {
-    let prompt = prompts.role(role_name(role), if selected is .Some(p) { p.prompt.clone() } else { "" })
+priv fn child_prompt(writes: bool, selected: Option<protocol.AgentSnapshotProfile>, suffix: Option<str>, task: Option<str>) -> str fails { protocol.Fault } {
+    let prompt = prompts.role(writes, if selected is .Some(p) { p.prompt.clone() } else { "" })
     if task is .Some(t) { prompt.push("\nTask type: $t.") }
     if suffix is .Some(extra) && extra.trim() != "" {
         if extra.len() > 160_000 { fail invalid("Agent instructions are too long.") }
         prompt.push("\n\n${extra.trim()}")
-    } else if role != .Default || task.is_some() {
+    } else {
         prompt.push("\nEnd your answer with <agent_report> containing a JSON object with status (completed, blocked or failed), a concise summary, and optional filesChanged, filesRead, verification (command, outcome passed or failed) and residualRisks.</agent_report>")
     }
     prompt
@@ -75,39 +75,40 @@ fn child_data(home: Home, parent: storage.SessionRecord, p: protocol.SessionAgen
         (parent.data.depth ?? 0) != 0 || parent.data.working_directory != home.cwd {
         fail invalid("Nested agent sessions are not allowed.")
     }
-    let prefs = role_profile(p.role ?? .Default)
+    let role = p.role ?? .Default
+    let (preferred_model,preferred_effort,preferred_task): (Option<str>,Option<protocol.ReasoningEffort>,Option<protocol.AgentTaskType>) = (.None,.None,.None)
+    let context: Option<protocol.AgentContextMode> = if role == .Default { .Some(.Full) } else { .None }
     let selected: Option<protocol.AgentSnapshotProfile> = .None
     let stored: Option<std.json.Value> = .None
     if p.profile_ref is .Some(reference) {
         let prof = resolve_profile(home,reference)?
-        prefs.base_role = prof.base_role
-        prefs.model = prof.model.clone()
-        prefs.reasoning_effort = prof.reasoning_effort
-        prefs.default_task_type = prof.default_task_type
-        prefs.default_context_mode = prof.default_context_mode
+        role = prof.base_role
+        preferred_model = prof.model.clone()
+        preferred_effort = prof.reasoning_effort
+        preferred_task = prof.default_task_type
+        context = prof.default_context_mode
         stored = .Some(std.json.Value.parse(wire.encode<protocol.AgentSnapshotProfile>(prof)) catch { _ => fail busy() })
         selected = .Some(prof)
     }
-    let mode = context_selection(p,prefs.default_context_mode ?? .Nothing)?
-    let role = prefs.base_role
-    let task = optional_word<protocol.AgentTaskType>(if p.task_type.is_some() { p.task_type } else { prefs.default_task_type })?
+    let mode = context_selection(p,context ?? .Nothing)?
+    let task = optional_word<protocol.AgentTaskType>(if p.task_type.is_some() { p.task_type } else { preferred_task })?
     let (paths,settings) = child_scope(home,parent.data,p.target_paths,limits,role)?
-    let requested = if p.model.is_some() { p.model.clone() } else { prefs.model.clone() }
+    let requested = if p.model.is_some() { p.model.clone() } else { preferred_model }
     let model = config.parse_child_model_ref(requested ?? parent.data.model,.Some(parent.data.provider)) ?? fail invalid("Invalid child model reference.")
     if model.provider != parent.data.provider { fail invalid("A child cannot switch providers.") }
     let name = checked_model(model.model)?
-    let effort = optional_word<protocol.ReasoningEffort>(if p.reasoning_effort.is_some() { p.reasoning_effort } else { prefs.reasoning_effort })?
+    let effort = optional_word<protocol.ReasoningEffort>(if p.reasoning_effort.is_some() { p.reasoning_effort } else { preferred_effort })?
     let now = config.now_iso()
     let nick = child_name(p.nickname)?
     let current = parent.data.clone()
-    let prompt = child_prompt(role,selected,p.system_prompt_suffix,task)?
+    let prompt = child_prompt(!only_reads(role),selected,p.system_prompt_suffix,task)?
     let state = storage.SessionData {
         session_kind: .Agent, parent_session_id: .Some(parent.session_id.clone()), role: .Some(role_name(role)),
         mode: .Some(if role == .Reviewer { "delegate" } else { "collaborative" }), depth: .Some(1),
         nickname: nick.clone(), task_type: task.clone(), target_paths: paths, profile: stored,
         requested_model: requested, effective_model: .Some(model.text()),
         requested_reasoning_effort: effort.clone(), effective_reasoning_effort: effort,
-        execution_state: .Some(.PendingInit), title: nick ?? "${role_profile(role).display_name} agent",
+        execution_state: .Some(.PendingInit), title: nick ?? heuristic_title(p.message),
         provider: current.provider, model: name, working_directory: home.cwd.clone(),
         output_directory: current.output_directory.clone(), uploads_directory: current.uploads_directory.clone(),
         provider_options: current.provider_options.clone(), sandbox: .Some(settings), enable_mcp: current.enable_mcp,

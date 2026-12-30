@@ -136,7 +136,7 @@ test "a skill from a chat is improved on request, by a copy if it comes with Cow
         let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
         provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
-                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                     scope {
                         let model = fork { serve_tools(listener,pages) }
                         let workers = fork { agent_workers(home,clients) }

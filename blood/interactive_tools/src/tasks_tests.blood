@@ -1,0 +1,48 @@
+namespace interactive_tools
+
+/// One list for a test, with every answer.
+priv fn did(mut t: Tasks, name: str, text: str) -> str fails { tool_core.Error } {
+    for d in definitions() { if d.name == name { return t.act(name, tool_core.validate(d.parameters, json(text))?)?.0 } }
+    fail tool_core.error("No tool named ${name}")
+}
+
+/// A failed call must not count, so it works on a copy like the host does.
+priv fn refused(t: Tasks, name: str, text: str) -> str {
+    let copy = Tasks.read(t.saved())
+    if (try did(mut copy, name, text)) is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "a plan is made in one call, and one more finishes a task and starts the next" {
+    let t = Tasks {}
+    let made = did(mut t, "taskCreate", r#"{"tasks":[{"subject":" Read the notes "},{"subject":"Write the plan","activeForm":"Writing the plan","description":"One page.","blockedBy":[1]}]}"#)?
+    assert made == "Created:\n#1 [pending] Read the notes\n#2 [pending] Write the plan (blocked by #1)"
+    let next = did(mut t, "taskUpdate", r#"{"tasks":[{"id":1,"status":"completed"},{"id":2,"status":"in_progress","owner":"writer"}]}"#)?
+    assert next == "Updated:\n#1 [completed] Read the notes\n#2 [in_progress] Write the plan (owner: writer)"
+    assert did(mut t, "taskGet", r#"{"id":2}"#)? == "#2 [in_progress] Write the plan (owner: writer)\nOne page."
+    assert did(mut t, "taskList", "{}")?.lines().len() == 2
+    assert did(mut t, "taskUpdate", r#"{"tasks":[{"id":2,"status":"completed"}]}"#)?.ends_with("All tasks are done.")
+    // The next plan starts a new list, but an old id never means a new task.
+    assert did(mut t, "taskCreate", r#"{"tasks":[{"subject":"Send it"}]}"#)? == "Created:\n#3 [pending] Send it" && t.rows.len() == 1
+}
+
+test "mistakes are explained and change nothing" {
+    let t = Tasks {}
+    let _ = did(mut t, "taskCreate", r#"{"tasks":[{"subject":"a"},{"subject":"b","blockedBy":[1]}]}"#)?
+    assert refused(t, "taskUpdate", r#"{"tasks":[{"id":9,"status":"completed"}]}"#).contains("no task #9")
+    assert refused(t, "taskUpdate", r#"{"tasks":[{"id":1,"blockedBy":[2]}]}"#).contains("wait for each other: #1, #2")
+    assert refused(t, "taskUpdate", r#"{"tasks":[{"id":1,"blockedBy":[1]}]}"#) != "" && refused(t, "taskUpdate", r#"{"tasks":[{"id":1,"subject":" "}]}"#) != ""
+    assert refused(t, "taskCreate", r#"{"tasks":[]}"#) != "" && refused(t, "taskCreate", r#"{"tasks":[{"subject":"c","blockedBy":[7]}]}"#).contains("#7")
+    assert refused(t, "taskUpdate", r#"{"tasks":[{"id":1,"status":"done"}]}"#) != "" && refused(t, "taskGet", r#"{"id":4}"#) != ""
+    // What waited for a deleted task no longer waits.
+    assert did(mut t, "taskUpdate", r#"{"tasks":[{"id":1,"status":"deleted"}]}"#)? == "Deleted: #1\nReady to start: #2"
+}
+
+test "a saved list keeps everything, and an old one without ids gets some" {
+    let t = Tasks {}
+    let _ = did(mut t, "taskCreate", r#"{"tasks":[{"subject":"a","description":"more"},{"subject":"b","blockedBy":[1]}]}"#)?
+    let again = Tasks.read(t.saved())
+    assert again.rows[0].about == "more" && again.rows[1].waits_for == [1] && again.rows[1].id == 2
+    assert loose.same(protocol.public_todo(t.saved()[1]), json(r#"{"content":"b","status":"pending","activeForm":"b"}"#))
+    let old = Tasks.read([json(r#"{"content":"x","status":"completed","activeForm":"doing x"}"#), json(r#"{"content":"y","status":"odd"}"#), json("{}")])
+    assert old.rows.len() == 2 && old.rows[0].id == 1 && old.rows[1].id == 2 && old.rows[1].status == "pending"
+}

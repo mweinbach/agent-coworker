@@ -25,7 +25,7 @@ test "direct calls use the actual checked workspace, preserve order and reject u
         provide { sandbox.SandboxSys } {
             provide { sandbox.KeptSandboxState(setup.ctx.env) } {
                 provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                    provide { NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                         let ok = with_turn<bool>(setup) { turn =>
                             let calls = [
                                 call("r", "read", r#"{"path":"example.txt"}"#),

@@ -95,10 +95,10 @@ pub fn run_with_hosts(launched: harness.Home, j: harness.Job) -> harness.Complet
     let cost = harness.usage(j.record)?
     let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: cost.budget_status() })
     defer free_ledger(move book)
-    let sink = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: ctx.session_id.clone(), turn: j.id.clone() })
+    let sink = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: ctx.session_id.clone(), turn: j.id.clone(), kept: j.record.data.todos.clone() })
     defer release_host_events(move sink)
     let result = provide {
-        TurnHost(sink.share()), TurnBudget(book.share()), KeptHostCosts(book.share()), LocalSampling(home,j,grants.sample)
+        TurnHost(sink.share()), TurnTasks(sink.share()), TurnBudget(book.share()), KeptHostCosts(book.share()), LocalSampling(home,j,grants.sample)
     } {
         provide {
             TurnSearch(grants.keys), TurnWorkflow(grants.workflow), OwnedMcp(grants.provider,grants.model), providers.ChatCodex(ctx.session_id,providers.CodexPool.era())

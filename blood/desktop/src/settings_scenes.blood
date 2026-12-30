@@ -95,9 +95,8 @@ priv const CONFIG_SCENE: str = r#"{"yolo":false,"enableMemory":true,"memoryRequi
 "workflowMaxConcurrentAgents":12,"toolOutputOverflowChars":20000,"defaultToolOutputOverflowChars":20000,"backupsEnabled":true,"userName":"","toolCalling":{"codeMode":true,"deferredToolSearch":true,"strategy":"native"}}"#
 
 priv const PROFILES_SCENE: str = r#"{"event":{"catalog":{"profiles":[
-{"scope":"global","builtIn":true,"locked":true,"effective":true,"shadowed":false,"profile":{"id":"default","displayName":"Default","description":"General helper with every tool of the chat.","enabled":true,"baseRole":"default","prompt":"","allowedBuiltInTools":["bash","read"],"allowedMcpServers":[],"skillNames":[]}},
 {"scope":"global","builtIn":false,"effective":true,"shadowed":false,"workspaceDisabled":true,"profile":{"id":"editorial-review","displayName":"Editorial review","description":"Check clarity and consistency in the draft.","enabled":true,"baseRole":"reviewer","prompt":"Read the draft as its first reader would.\nPoint out what is unclear.","allowedBuiltInTools":["read","glob","grep"],"allowedMcpServers":[],"skillNames":["documents"],"model":"anthropic:claude-sonnet-4-5","reasoningEffort":"high"}},
-{"scope":"global","builtIn":true,"effective":true,"shadowed":false,"profile":{"id":"research","displayName":"Research","description":"","enabled":true,"baseRole":"research","prompt":"","allowedBuiltInTools":["read","webSearch","webFetch"],"allowedMcpServers":[],"skillNames":[]}}],
+{"scope":"global","builtIn":false,"effective":true,"shadowed":false,"profile":{"id":"release-builder","displayName":"Release builder","description":"","enabled":true,"baseRole":"worker","prompt":"","allowedBuiltInTools":["bash","read","write","edit","todoWrite"],"allowedMcpServers":[],"skillNames":[]}}],
 "diagnostics":[{"scope":"workspace","path":".cowork/agents/draft.json","severity":"warning","message":"The profile has no name."}]}}}"#
 
 priv const FACTS_SCENE: str = r#"{"event":{"type":"memory_list","memories":[

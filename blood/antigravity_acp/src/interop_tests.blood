@@ -74,7 +74,8 @@ test "the same is allowed" {
             let params = interop.get(c, "params")
             let q = Question.of(params, .None)
             let allowed: Option<Vec<str>> = if loose.value_at(c, "allowed") is .Some(names) { .Some([n.as_str() ?? "" for n in loose.items_of(names)]) } else { .None }
-            let like = q.like()
+            // The tool that took the place of `todoWrite`.
+            let like = [t.clone() for t in q.like() if t != "taskUpdate"]
             like.sort()
             let blood = loose.object([
                 ("ours", text_or_null(q.our_tool({ name => ours(name) }))), ("open", loose.flag(q.is_open(interop.get(c, "off") == loose.flag(true), allowed))),

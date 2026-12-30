@@ -30,6 +30,13 @@ test "every template is filled in completely, with and without what a session ma
         assert full.contains("Coordinator rules:") && full.contains("- **GPT-5.4** (`gpt-5.4`) [active session model; provider default]: frontier coding")
         assert full.contains("- Write Word files → load the \"documents\" skill before starting")
         assert full.len() > bare.len()
+        for text in [bare.clone(), full.clone()] {
+            assert text.contains("taskCreate({ tasks:") && text.split("Keep a task list with").len() == 2
+            for old in ["todoWrite", "sub-agent types", "`role", "role:", "contextMode", "profileRef", "\"explorer\""] {
+                if text.contains(old) { std.test.fail_msg("${name} still says ${old}") }
+            }
+        }
+        assert full.contains("permission: \"read\"") && full.contains("A call needs two things")
     }
 }
 
@@ -64,13 +71,14 @@ test "the advice about web search follows the session" {
     assert f.fill(text).contains("## Gemini Native Web Tools")
 }
 
-test "a role has the common rules, and a profile's own words take the place of the role's" {
-    for r in ROLES {
-        let text = role(r.id)
-        assert text.starts_with("You are a collaborative child agent running inside Cowork.") && text.contains("Role: ${r.id}") && text.contains("<agent_report>")
+test "a child has the common rules and those of its permission, unless a profile brings its own" {
+    let (reads, writes) = (role(false), role(true))
+    for text in [reads.clone(), writes.clone()] {
+        assert text.starts_with("You are a collaborative child agent running inside Cowork.") && text.contains("<agent_report>") && !text.contains("Role:")
     }
-    let own = role("worker", " Check the totals. ")
-    assert own.ends_with("\n\nCheck the totals.") && !own.contains("Role: worker") && own.contains("<agent_report>")
+    assert reads.contains("You can't change files") && !writes.contains("You can't change files")
+    let own = role(true, " Check the totals. ")
+    assert own.ends_with("\n\nCheck the totals.") && !own.contains("You may read") && own.contains("<agent_report>")
 }
 
 test "a model's description follows its family" {

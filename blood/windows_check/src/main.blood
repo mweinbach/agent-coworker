@@ -55,7 +55,7 @@ pub fn main() -> u8 {
                             provide { sandbox.KeptSandboxState(env) } {
                                 provide { tool_files.FileSys, tool_core.NoHost } {
                                     provide { mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                                        provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                                        provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                                             let exercised = try tools.with_turn<bool>(inputs) { turn =>
                                                 let calls = [tool_catalog.Call { id: "x", name: "read", args: std.json.Value.Null }]
                                                 let answers = turn.replies(calls)

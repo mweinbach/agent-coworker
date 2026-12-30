@@ -12,10 +12,11 @@
 /// It returns `{"answers":{"id":"text or [skipped]"}}` or `{"skipped":true}`. The shorthand's
 /// single id is "question". A secret stays with the client. It should reply with [[REDACTED]],
 /// never log the answer. A stop requested by [[tool_core.Host.stop_after_step]] must end a
-/// program even if the program catches a tool error. Host.emit("todos", {"todos":[...]})
-/// replaces the session's checklist only after validating the whole call.
+/// program even if the program catches a tool error. The host owns the chat's [[Tasks]] and provides [[TaskList]].
 ///
 /// Intentional differences from Rust
+/// - Four task tools take the place of `todoWrite`, which had to send the whole list each time. Tasks have ids, and can have
+///   an owner and wait for others. Several can be in progress, because child agents work side by side.
 /// - `showFile` is in both; Blood still navigates to the place (page, cells, slide, passage).
 /// - Keep all question fields at the client boundary. Mask secret replies even from an old
 ///   client. Dismissal, cancellation or a reply without an answer stops the program.
@@ -37,11 +38,14 @@ namespace interactive_tools
 
 /// Runs a call after the dispatcher's approval hook and [[tool_core.validate]].
 pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
-    needs { tool_core.Host, std.sys.Fs, tool_files.FileSys } fails { tool_core.Error } {
+    needs { tool_core.Host, TaskList, std.sys.Fs, tool_files.FileSys } fails { tool_core.Error } {
     match name {
         "AskUserQuestion" => ask(ctx, args)?
         "showFile" => show_file(ctx, args)?
-        "todoWrite" => write_todos(args)?
+        task if is_task_tool(task) => {
+            tool_core.check_cancelled()?
+            match TaskList.act(name, args) { .Ok(answer) => .Text(answer), .Err(why) => fail tool_core.error(why) }
+        }
         "skill" => load_skill(ctx, args)?
         _ => fail tool_core.error("Unknown interactive tool '${name}'.")
     }

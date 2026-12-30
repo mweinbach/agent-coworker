@@ -20,14 +20,14 @@ priv fn workspace(root: str) -> tool_core.Context needs { std.sys.Fs } fails { s
 }
 
 priv fn load_in(ctx: tool_core.Context, name: str) -> tool_core.Output
-    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host, TaskList } fails { tool_core.Error } {
     run(ctx, "skill", loose.object([("skillName", loose.text(name))]))?
 }
 
 priv fn folder_of(ctx: tool_core.Context, name: str) -> str { config.join(ctx.cwd, ".cowork/skills/${name}") }
 
 test "the most local installation wins, metadata stays out of the body and indexes are lazy" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("discover")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = config.canonicalize(tmp.path())
@@ -65,7 +65,7 @@ test "the most local installation wins, metadata stays out of the body and index
 }
 
 test "group and plugin indexes cannot list hidden siblings" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("catalog")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = workspace(config.canonicalize(tmp.path()))?
@@ -97,7 +97,7 @@ test "group and plugin indexes cannot list hidden siblings" {
 }
 
 test "all reads, even after discovery, remain anchored to the original installation" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("swap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = config.canonicalize(tmp.path())
@@ -134,7 +134,7 @@ test "all reads, even after discovery, remain anchored to the original installat
 }
 
 test "installed plugin scope, explicit skills folders and per-skill switches" {
-    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoTasks } {
         let tmp = std.r#test.TempDir.with_prefix("plugins")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = config.canonicalize(tmp.path())

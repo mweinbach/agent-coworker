@@ -40,7 +40,7 @@ priv fn rejects(ctx: tool_core.Context, name: str, json: str) -> bool
 
 priv fn names(defs: [inference.ToolDefinition]) -> Vec<str> { [d.name.clone() for d in defs] }
 
-test "all 17 tools have Rust's schemas, ids, descriptions and execution policies" {
+test "all 17 tools have Rust's ids and execution policies, and but for spawnAgent its schemas and descriptions" {
     provide { std.sys.Host } {
         let rel = "../crates/cowork-tools/tests/fixtures/interop/tools.json"
         let path = if std.sys.Fs.exists(rel)? { rel } else { "../$rel" }
@@ -54,8 +54,11 @@ test "all 17 tools have Rust's schemas, ids, descriptions and execution policies
                 if loose.string_at(spec, "name") != .Some(tool.name.clone()) { continue }
                 assert !found
                 found = true
-                assert loose.string_at(spec, "description") == .Some(tool.description.replace(ABOUT_CHILDREN, "").replace(ABOUT_IDS, ""))
-                assert loose.same(tool.parameters, loose.member(spec, "parameters") ?? .Null)
+                let theirs = loose.member(spec, "parameters") ?? .Null
+                if tool.name == "spawnAgent" { assert loose.same(theirs, std.json.Value.parse(SPAWN_REQUEST)?) } else {
+                    assert loose.string_at(spec, "description") == .Some(tool.description.replace(ABOUT_IDS, ""))
+                    assert loose.same(tool.parameters, theirs)
+                }
                 assert spec.get_view("parallel") is .Some(.Bool { value: parallel }) && parallel == parallel_read(tool.name)
                 assert !tool.parameters.is_null()
             }
@@ -190,6 +193,27 @@ test "agent bridge sees only checked names, arguments, scope and the calling par
         assert rejects(ctx, "waitForAgent", r#"{"agentIds":["a"],"timeoutMs":300001}"#)?
         assert rejects(ctx, "waitForAgent", r#"{"agentIds":[]}"#)?
         assert rejects(ctx, "listAgents", r#"{"foreign":true}"#)?
+    }
+}
+
+test "a model gives a task and a permission, and a call from before the permissions means the same" {
+    provide { std.sys.Host, tool_core.NoHost, EchoAgents, NoThreads } {
+        let ctx = tool_core.Context.local("/workspace", "/home/test")
+        let schema = AgentAction.Spawn.definition().parameters
+        for (given, sent) in [
+            (r#"{"task":" look ","permission":"read","name":"Look"}"#, r#"{"message":"look","nickname":"Look","role":"explorer","contextMode":"none"}"#),
+            (r#"{"task":"fix","permission":"write","shareChat":true,"model":"m"}"#, r#"{"message":"fix","model":"m","role":"worker","contextMode":"full"}"#),
+            (r#"{"task":"fix","permission":"write","profile":"global:qa"}"#, r#"{"message":"fix","profileRef":"global:qa","contextMode":"none"}"#),
+            (r#"{"message":"look","role":"reviewer","nickname":"n","contextMode":"brief","briefing":"b"}"#, r#"{"message":"look\n\nBackground:\nb","nickname":"n","role":"explorer","contextMode":"none"}"#),
+            (r#"{"message":"fix","forkContext":true}"#, r#"{"message":"fix","role":"worker","contextMode":"full"}"#),
+        ] {
+            let args = tool_core.validate(schema, prepare("spawnAgent", std.json.Value.parse(given)?)?)?
+            let got = loose.member(run(ctx, "spawnAgent", args)?.value(), "args") ?? .Null
+            if !loose.same(got, std.json.Value.parse(sent)?) { std.r#test.fail_msg("${given} became ${got.encode()}") }
+        }
+        for bad in [r#"{"task":"look"}"#, r#"{"permission":"read"}"#, r#"{"task":"look","permission":"admin"}"#, r#"{"task":" ","permission":"read"}"#] {
+            assert rejects(ctx, "spawnAgent", bad)?
+        }
     }
 }
 

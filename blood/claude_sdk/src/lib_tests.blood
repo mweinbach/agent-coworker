@@ -161,6 +161,10 @@ test "Claude Code never has subagents of its own" {
     r.allowed_tools = .None
     let args = arguments(r, .None, .None, .None)
     assert args.slice(args.len() - 2, args.len()) == ["--disallowedTools", "WebFetch,Agent,Task"]
+    // And no task list of its own beside ours.
+    r.tools = [inference.ToolDefinition { name: "taskCreate", description: "", parameters: loose.object([]) }]
+    let with_ours = arguments(r, .None, .None, .None)
+    assert with_ours[with_ours.len() - 1].contains(",TodoWrite,TaskCreate,")
 }
 
 test "odd questions" {

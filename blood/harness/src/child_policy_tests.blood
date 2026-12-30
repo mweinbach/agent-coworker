@@ -51,6 +51,14 @@ test "child roles and workspace limits can only narrow the turn's grants" {
             for name in ["read","doc_read","sheet_read","slides_read","pdf_text"] { assert names.contains(name) }
             assert names.contains("doc_edit") == edits && names.contains("pdf_pages") == edits && !names.contains("spawnAgent")
         }
+        // A profile that was saved when there was one tool for the list.
+        let old = r#"{"id":"p","ref":"global:p","scope":"global","displayName":"P","description":"","baseRole":"worker","prompt":"","allowedBuiltInTools":["read","todoWrite"],"allowedMcpServers":[],"skillNames":[],"resolvedAt":"2026-01-01T00:00:00Z"}"#
+        job.record.data.profile = .Some(std.json.Value.parse(old)?)
+        let tasks = tool_core.Context.local(home.cwd,home.root)
+        tasks.session_id = "child"
+        apply_child_rules(job,mut tasks)?
+        assert tasks.allowed_tools is .Some(names) && names.contains("taskCreate") && names.contains("taskList") && !names.contains("write")
+        job.record.data.profile = .None
         job.record.data.role = .Some("unknown")
         assert (try apply_child_rules(job,mut ctx)).is_err()
         job.record.data.role = .Some("worker")

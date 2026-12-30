@@ -5,8 +5,10 @@
 /// without these facilities can use [[NoAgents]] and [[NoThreads]] and omit their definitions.
 ///
 /// Different from Rust on purpose:
-/// - `spawnAgent` with `contextMode: "brief"` and no briefing starts the child with the message alone. Rust refuses it.
-/// - The descriptions of `spawnAgent` and `waitForAgent` also say what the reading roles can't do and which ids to pass.
+/// - A model gives `spawnAgent` a task and a permission, to read or to write too. Rust has five roles, and more ways to pass
+///   context. The harness still gets Rust's request. Workflows and saved calls may use its names.
+/// - Such a request with `contextMode: "brief"` and no briefing starts the child with the message alone. Rust refuses it.
+/// - The description of `waitForAgent` also says which ids to pass.
 /// - Dispatch rechecks the root, scope, tool allowlist and role even for direct agent calls. A child
 ///   gets the parent's sandbox as a ceiling, including when the parent has no network.
 /// - The combined thread tool checks the selected action's required arguments, role grant and
@@ -55,9 +57,10 @@ pub fn parallel_read(name: str) -> bool {
     false
 }
 
-/// Call this before schema validation. A model may still use the old `message` spelling for a follow-up.
+/// Call this before schema validation. A model may still use the old `message` spelling for a follow-up, and roles.
 pub fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
     tool_core.check_shape(args)?
+    if name == "spawnAgent" { return from_roles(args) }
     if AgentAction.named(name).is_some() { return args.clone() }
     if name != "threadManagement" && ThreadAction.named(name).is_none() { fail tool_core.error("Unknown agent or thread tool.") }
     prepare_thread(name, args)?

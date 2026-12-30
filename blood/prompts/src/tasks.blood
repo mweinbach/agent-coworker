@@ -1,0 +1,56 @@
+/// The templates are shared with the Rust app, which still has `todoWrite` and roles for child agents. Here they get what this
+/// app has instead. A test checks that no template keeps a word about the old ones.
+namespace prompts
+
+priv const ABOUT_TASKS: str = "Keep a task list with `taskCreate`, `taskUpdate`, `taskList` and `taskGet`. The user watches it live, and it stays with the chat.
+
+When to use it:
+- Work of three or more steps, or several things that the user asked for at once.
+- Not for a single simple step or a question. Then the list only costs time.
+
+How to use it:
+- Create all tasks of a plan in one call, before you start. Give each a short `subject` as a command, and an `activeForm` that is shown while it is in progress. Put details into `description`.
+- Set a task to `in_progress` before you start it, and to `completed` as soon as it is really done, not in a batch at the end. One call can finish a task and start the next.
+- Work on one task at a time yourself. More can be in progress when child agents do them. Then put the child's name into `owner`.
+- Use `blockedBy` for tasks that have to wait for others.
+- If something fails or is still open, leave the task in progress and add a task for what is in the way.
+- Add tasks that turn up on the way, and set `status: \"deleted\"` on those that no longer matter.
+- End a plan that changes something with a task that checks the result.
+
+Example:
+`taskCreate({ tasks: [{ subject: \"Read the report\", activeForm: \"Reading the report\" }, { subject: \"Fix the totals\", activeForm: \"Fixing the totals\", blockedBy: [1] }, { subject: \"Check the totals\", activeForm: \"Checking the totals\", blockedBy: [2] }] })`
+`taskUpdate({ tasks: [{ id: 1, status: \"completed\" }, { id: 2, status: \"in_progress\" }] })`"
+
+/// What the templates say about roles, and what it is here.
+priv const REWORDED: [(str, str); 11] = [
+    ("spawnAgent with `role: \"explorer\"`", "spawnAgent with `permission: \"read\"`"),
+    ("spawnAgent (explore)", "spawnAgent with `permission: \"read\"`"),
+    ("choose a read-only discovery role from the available sub-agent types (default: `{{defaultDiscoveryRole}}`)", "start child agents with `permission: \"read\"`"),
+    ("choose a write-capable implementation role from the available sub-agent types (default: `{{defaultImplementationRole}}`)", "start child agents with `permission: \"write\"`"),
+    ("Choose a write-capable implementation role from the available sub-agent types (default: `{{defaultImplementationRole}}`)", "Start child agents with `permission: \"write\"`"),
+    ("choose an independent read-only verification role from the available sub-agent types (default: `{{defaultVerificationRole}}`)", "have a fresh child agent check the result"),
+    ("an independent read-only verification child (default: `{{defaultVerificationRole}}`)", "an independent child (`permission: \"write\"` if it has to run commands)"),
+    ("Available sub-agent types (dynamic):", "What a child agent may do, by its `permission`:"),
+    ("Use role discipline based on the currently available sub-agent types:", "Give each child the least `permission` that its task needs:"),
+    ("the first non-`todoWrite` tool call", "the first tool call besides the task list"),
+    ("{{availableSubagentTypes}}", "{{childPermissions}}"),
+]
+
+priv fn for_this_app(template: str) -> str {
+    let out = template.clone()
+    for (theirs, ours) in REWORDED { out = out.replace(theirs, ours) }
+    out = with_section(out, ("<tool name=\"todoWrite\">", "</tool>"), "<tool name=\"tasks\">\n${ABOUT_TASKS}\n</tool>")
+    out = with_section(out, ("<todoWrite>", "</todoWrite>"), "<tasks>\n${ABOUT_TASKS}\n</tasks>")
+    let .Ok(start) = try out.find("### todoWrite\n") else { return out }
+    let end = out.len()
+    for next in ["\n### ", "\n## ", "\n# ", "\n{{"] {
+        if (try out.find_from(next, start + 1)) is .Ok(at) { end = std.num.min(end, at) }
+    }
+    "${out[0..start]}### Task list\n\n${ABOUT_TASKS}\n${out[end..out.len()]}"
+}
+
+priv fn with_section(text: str, marks: (str, str), ours: str) -> str {
+    let .Ok(start) = try text.find(marks.0) else { return text.clone() }
+    let .Ok(end) = try text.find_from(marks.1, start) else { return text.clone() }
+    "${text[0..start]}${ours}${text[end+marks.1.len()..text.len()]}"
+}

@@ -26,15 +26,18 @@ test "the registry accounts for every entry of Rust's union of tool catalogs" {
         for item in interop.cases_of("cowork-tools", "tools", "catalog")? {
             let name = interop.str_in(item, "name")
             assert interop.get(item, "parallel").as_bool() == .Some(tool_catalog.reads_only(name))
-            if name is "toolSearch" | "mcpCall" { continue }
+            if name is "toolSearch" | "mcpCall" | "todoWrite" { continue }
             let .Some(group) = own.groups.get_cloned(name) else {
                 std.test.fail_msg("Missing tool ${name}.")
                 continue
             }
             for d in own.defs {
                 if d.name != name { continue }
-                if !changed(group) {
-                    std.test.assert_eq(name, d.description, interop.str_in(item, "description"))
+                if !changed(group) && name != "spawnAgent" {
+                    // Blood adds a sentence about the ids.
+                    if name == "waitForAgent" { assert d.description.starts_with(interop.str_in(item, "description")) } else {
+                        std.test.assert_eq(name, d.description, interop.str_in(item, "description"))
+                    }
                     if interop.difference(name, d.parameters, interop.get(item, "parameters")) is .Some(message) {
                         std.test.fail_msg(message)
                     }
@@ -44,8 +47,9 @@ test "the registry accounts for every entry of Rust's union of tool catalogs" {
         }
         // showFile is in both catalogs.
         assert names.contains("showFile")
-        assert matched == own.defs.len()
-        assert matched == 63
+        // The four task tools are ours.
+        assert matched + 4 == own.defs.len()
+        assert matched == 62
     }
 }
 
@@ -59,7 +63,7 @@ test "the host profile limits the names that a code cell or search can see" {
     let set = builtins(ctx, have)
     let c = tool_catalog.Catalog.of(ctx, have, .Openai, set.defs, [], [])?
     assert c.find("read").is_some() && c.find("skill").is_some() && c.find("recallMemory").is_some()
-    for name in ["bash", "manageMemory", "memory", "spawnAgent", "workflow", "threadManagement", "write", "createTask", "taskUpdate", "reviewTask"] {
+    for name in ["bash", "manageMemory", "memory", "spawnAgent", "workflow", "threadManagement", "write", "createTask", "taskUpdate", "todoWrite", "reviewTask"] {
         assert c.find(name).is_none()
     }
 }

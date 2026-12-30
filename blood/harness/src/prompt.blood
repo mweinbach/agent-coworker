@@ -65,7 +65,7 @@ priv fn child_agents(home: Home, spec: config_core.ProviderSpec, registry: confi
             let effort: Option<str> = (try optional_word<protocol.ReasoningEffort>(p.reasoning_effort)).unwrap_or(.None)
             out.profiles.push(prompts.Profile {
                 reference: "${if e.scope == .Global { "global" } else { "workspace" }}:${p.id}", name: p.display_name.clone(),
-                description: p.description.clone(), base_role: role_name(p.base_role), model: p.model.clone(), effort,
+                description: p.description.clone(), writes: !only_reads(p.base_role), model: p.model.clone(), effort,
             })
         }
     }
@@ -84,7 +84,7 @@ struct PromptInput {
 
 priv fn base_prompt(home: Home, data: storage.SessionData, p: PromptInput, skills: Vec<(str, str)>) -> str needs { Disk } fails { protocol.Fault } {
     if data.session_kind is .Agent {
-        return if data.system_prompt.trim() == "" { prompts.role(role_name(role_of(data)?)) } else { data.system_prompt.trim() }
+        return if data.system_prompt.trim() == "" { prompts.role(!only_reads(role_of(data)?)) } else { data.system_prompt.trim() }
     }
     let registry = config.ModelRegistry.bundled(p.specs, p.catalog) catch { _ => fail busy() }
     let (date, year) = today()

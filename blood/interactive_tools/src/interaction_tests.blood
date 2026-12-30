@@ -49,7 +49,7 @@ priv fn checked(name: str, text: str) -> std.json.Value fails { tool_core.Error 
     fail tool_core.error("No tool named ${name}")
 }
 
-test "the first Rust catalog has these four tools" {
+test "the first Rust catalog has these tools, except for ours about tasks" {
     provide { std.sys.Host } {
         let (tools, _) = (interop.cases_of("cowork-tools", "code_mode", "catalogs")?, ())
         let n: u64 = 0
@@ -61,7 +61,7 @@ test "the first Rust catalog has these four tools" {
                 n += 1
             }
         }
-        assert n == 4 && definitions().len() == 4
+        assert n == 3 && definitions().len() == 7
     }
 }
 
@@ -149,26 +149,4 @@ test "the client sees no ambiguous questions" {
         assert (try ask(tool_core.Context.local("/workspace","/user"), json(r#"{"question":"why?"}"#))) is .Err(_)
     }
     client.with_mutex { mut r => assert r.asked.is_empty() && r.stops == 0 }
-}
-
-test "a todo list is published once, normalized and only when valid" {
-    let client = std.sync.Shared.new_mutex(Client {})
-    defer release_record(move client)
-    provide { ClientHost(client.share()) } {
-        let raw = r#"{"todos":[{"content":" Write tests ","status":"completed","activeForm":"Writing tests"},{"content":"Ship code","status":"in_progress"}]}"#
-        let result = write_todos(checked("todoWrite", raw)?)?
-        assert result.text() == .Some("Todos updated:\n- [completed] Write tests\n- [in_progress] Ship code")
-        for bad in [
-            "{}", raw.replace("completed", "in_progress"), raw.replace(" Write tests ", "  "), raw.replace("completed", "unknown"),
-        ] { assert (try write_todos(json(bad))) is .Err(_) }
-        assert write_todos(checked("todoWrite", r#"{"todos":[]}"#)?)?.text() == .Some("Todos updated:")
-        client.with_mutex { mut r => r.cancelled = true }
-        assert (try write_todos(json(raw))) is .Err(_)
-    }
-    client.with_mutex { mut r =>
-        assert r.emitted.len() == 2 && r.asked.is_empty()
-        assert r.emitted[0].0 == "todos"
-        assert loose.same(r.emitted[0].1, json(r#"{"todos":[{"content":"Write tests","status":"completed","activeForm":"Writing tests"},{"content":"Ship code","status":"in_progress","activeForm":"Ship code"}]}"#))
-        assert loose.same(r.emitted[1].1, json(r#"{"todos":[]}"#))
-    }
 }

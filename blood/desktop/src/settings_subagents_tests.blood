@@ -23,3 +23,14 @@ test "a profile keeps what the editor does not show and closes only when the ser
     s.receive(r#"{"id":"desktop-2","result":{"event":{"catalog":{"profiles":[],"diagnostics":[]}}}}"#)
     assert s.pages.ask is .Nothing && s.pages.agents.draft.is_none()
 }
+
+test "a profile has a permission, and a role from before means one" {
+    for (role,name) in [("explorer","Read only"),("research","Read only"),("reviewer","Read only"),("worker","Can edit"),("default","Can edit"),("future","future")] {
+        assert permission_name(role) == name
+    }
+    let s = State { link: .Open, root: "/Work" }
+    s.act(.Set(.Agents(.New)))
+    s.act(.Set(.Agents(.Role("explorer"))))
+    let .Some(h) = s.pages.agents.draft else { assert false; return }
+    assert h.tools == ["read","glob","grep","webSearch","webFetch"]
+}

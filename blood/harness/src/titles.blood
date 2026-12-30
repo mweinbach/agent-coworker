@@ -2,9 +2,10 @@
 /// moment later. A name that the user typed is never replaced.
 ///
 /// Different from Rust on purpose:
-/// - Codex, Claude Code and Antigravity start a whole agent for every request, and Antigravity's terms don't allow
-///   its sign-in for calls like this one. Their chats keep the name from the first message.
-/// - A model address of the user's own isn't asked, since it may not have the small model.
+/// - Antigravity is never asked, since its terms don't allow its sign-in for calls like this one. Its chats keep the name
+///   from the first message.
+/// - A model address of the user's own isn't asked either, since it may not have the small model.
+/// - The chat's own model is asked when the small one doesn't answer, such as when a plan doesn't include it.
 namespace harness
 
 const CHAT_TITLE_CHARS: u64 = 60
@@ -140,6 +141,8 @@ pub struct Naming {
     /// The name from the first message.
     pub title: str,
     provider: protocol.ProviderId,
+    /// The chat's own model.
+    model: str,
     text: str,
 }
 
@@ -151,21 +154,38 @@ pub fn Job.naming(j: Job) -> Option<Naming> {
     if h.turns.len() != 1 { return .None }
     let chars: Vec<std.text.Char> = [c for c in wish_of(j.message).chars()]
     if chars.len() > 600 { chars.truncate(600) }
-    .Some(Naming { thread: j.record.session_id.clone(), cwd: d.working_directory.clone(), title: d.title.clone(), provider: d.provider, text: text_of_chars(chars) })
+    .Some(Naming { thread: j.record.session_id.clone(), cwd: d.working_directory.clone(), title: d.title.clone(), provider: d.provider, model: d.model.clone(), text: text_of_chars(chars) })
 }
 
 pub struct Named { pub title: str, pub model: str }
 
-/// `.None` if there is no model for this or it doesn't answer. The first name is good enough then.
+/// `.None` if there is no model for this or none answers. The first name is good enough then.
 pub fn model_title(home: Home, n: Naming) -> Option<Named> needs { Services } {
-    if is_program(n.provider) || !((try transport(home,n.provider)) is .Ok(.None)) { return .None }
     let found: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
     let specs = found?
-    let model = specs.get(n.provider)?.title_model.clone()?
+    let models = title_models(home,specs,n)
+    if models.is_empty() { return .None }
     let .Ok(auth) = try access(home,n.provider) else { return .None }
     defer auth.wipe()
-    asked_title(home.proxies(),specs,auth,n,model)
+    // Codex and Claude Code are whole agents. This one may only read.
+    let ctx = tool_core.Context.local(n.cwd,home.root)
+    ctx.read_only = true
+    ctx.policy = .ReadOnly { network: false }
+    limit_codex(home,ctx,mut auth.programs)
+    for model in models { if asked_title(home.proxies(),specs,auth,n,model) is .Some(name) { return .Some(name) } }
+    .None
 }
+
+/// The models to ask, best first.
+priv fn title_models(home: Home, specs: config_core.ProviderSpecs, n: Naming) -> Vec<str> {
+    if n.provider == .AntigravityAcp || !((try transport(home,n.provider)) is .Ok(.None)) { return [] }
+    let .Some(spec) = specs.get(n.provider) else { return [] }
+    let .Some(small) = spec.title_model else { return [] }
+    if n.model == "" || n.model == small { [small.clone()] } else { [small.clone(),n.model.clone()] }
+}
+
+/// How long a model may think about a name. A program has to start and sign in first.
+priv fn title_wait(id: protocol.ProviderId) -> u64 { if is_program(id) { 60_000 } else { 20_000 } }
 
 priv fn asked_title(proxies: model_http.ProxySettings, specs: config_core.ProviderSpecs, auth: Access, n: Naming, model: str) -> Option<Named> needs { Services } {
     let spec = specs.get(n.provider)?
@@ -174,7 +194,7 @@ priv fn asked_title(proxies: model_http.ProxySettings, specs: config_core.Provid
     let request = inference.StepRequest {
         model: model.clone(), turn_id: "title_${n.thread}", base_url: auth.url.clone(), api_key: auth.key.clone(),
         messages: [inference.Message { id: "title", role: .User, content: [.Text { text: "<request>\n${n.text}\n</request>" }], created_at: config.now_iso() }],
-        allowed_tools: .Some([]), policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(15_000) }, system_prompt: TITLE_PROMPT,
+        allowed_tools: .Some([]), policy: inference.RequestPolicy { max_attempts: 2, step_timeout_ms: .Some(title_wait(n.provider)) }, system_prompt: TITLE_PROMPT,
     }
     request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
     let aws = auth.aws.clone()

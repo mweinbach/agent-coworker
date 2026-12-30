@@ -77,3 +77,26 @@ test "a message sent while the chat gets a new name is not lost" {
         }
     }
 }
+
+test "a small model of the chat's provider names it, or else the chat's own, and never Antigravity or an address of the user's own" {
+    let h = input_home("/work")
+    h.profile = .Some(Profile { enabled: [.Anthropic,.CodexCli,.ClaudeSdk,.AntigravityAcp] })
+    let specs = config_core.ProviderSpecs.bundled()?
+    let n = Naming { thread: "t", cwd: h.cwd.clone(), title: "Look", provider: .CodexCli, model: "gpt-5.5", text: "Look" }
+    assert title_models(h,specs,n) == ["gpt-5.4-mini","gpt-5.5"]
+    n.model = "gpt-5.4-mini"
+    assert title_models(h,specs,n) == ["gpt-5.4-mini"]
+    n.provider = .ClaudeSdk
+    n.model = "claude-opus-4-8"
+    assert title_models(h,specs,n) == ["claude-haiku-4-5","claude-opus-4-8"]
+    n.provider = .AntigravityAcp
+    assert title_models(h,specs,n).is_empty()
+    // It isn't allowed here.
+    n.provider = .Google
+    assert title_models(h,specs,n).is_empty()
+    n.provider = .Anthropic
+    assert title_models(h,specs,n).len() == 2
+    h.provider = .Anthropic
+    h.endpoint = .Some("http://127.0.0.1:9/v1")
+    assert title_models(h,specs,n).is_empty()
+}

@@ -28,6 +28,7 @@ main = true
 [macos]
 minimumSystemVersion = "12.0"
 entitlements = "crates/cowork-desktop/packaging/entitlements.mac.plist"
+infoPlistPath = "crates/cowork-desktop/packaging/info.mac.plist"
 
 [dmg]
 windowSize = { width = 600, height = 400 }

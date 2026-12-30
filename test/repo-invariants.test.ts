@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -339,5 +340,23 @@ describe("repository architecture and config invariants", () => {
       return /^test "/m.test(text);
     });
     expect(offenders).toEqual([]);
+  });
+
+  test("the compiled Mac icon belongs to the icon in the repository", () => {
+    // Only a Mac can compile AppIcon.icon. The "Mac app icon" workflow does it on every branch that
+    // changes the icon: commit the Assets.car and Assets.car.sources of its artifact.
+    const icons = path.join(REPO_ROOT, "crates/cowork-desktop/packaging/icons");
+    const now = trackedFilesUnder(["crates/cowork-desktop/packaging/icons/AppIcon.icon"])
+      .sort()
+      .map((rel) => {
+        const bytes = fs.readFileSync(path.join(REPO_ROOT, rel));
+        const name = path.posix.relative("crates/cowork-desktop/packaging/icons", rel);
+        return `${createHash("sha256").update(bytes).digest("hex")}  ${name}`;
+      });
+    expect(now.length).toBeGreaterThan(0);
+    expect(fs.readFileSync(path.join(icons, "Assets.car.sources"), "utf8").trim()).toBe(
+      now.join("\n"),
+    );
+    expect(fs.existsSync(path.join(icons, "Assets.car"))).toBe(true);
   });
 });

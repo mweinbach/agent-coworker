@@ -117,6 +117,7 @@ export interface PackagerJsonConfig {
   macos?: {
     minimumSystemVersion?: string;
     entitlements?: string;
+    infoPlistPath?: string;
     signingIdentity?: string;
   };
   dmg?: Record<string, unknown>;
@@ -836,6 +837,9 @@ export function buildPackagerConfig(params: {
   if (typeof macosBase.entitlements === "string") {
     macosBase.entitlements = resolveRepoPath(macosBase.entitlements);
   }
+  if (typeof macosBase.infoPlistPath === "string") {
+    macosBase.infoPlistPath = resolveRepoPath(macosBase.infoPlistPath);
+  }
   if (params.macosSigningIdentity) {
     macosBase.signingIdentity = params.macosSigningIdentity;
   } else {
@@ -866,12 +870,17 @@ export function buildPackagerConfig(params: {
     nsisBase.template = resolveRepoPath(nsisBase.template);
   }
 
+  const isMacTarget = params.targetTriple.includes("apple-darwin");
   const resources = resolveStagedResourceMappings(stagedDir);
+  if (isMacTarget) {
+    // The compiled AppIcon.icon that CFBundleIconName in info.mac.plist names.
+    const src = "crates/cowork-desktop/packaging/icons/Assets.car";
+    resources.push({ src: resolveRepoPath(src), target: "Assets.car" });
+  }
 
   const rawBinaries = Array.isArray(baseConfig.binaries)
     ? (baseConfig.binaries as Array<{ path: string; main: boolean }>)
     : [{ path: "cowork-desktop", main: true }];
-  const isMacTarget = params.targetTriple.includes("apple-darwin");
   const binaries = isMacTarget
     ? rawBinaries.map((entry) =>
         entry.main ? { ...entry, path: EXPECTED_MAC_EXECUTABLE_NAME } : entry,

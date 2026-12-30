@@ -83,6 +83,7 @@ test "macOS developer identity, icon, updater archive prefix and sibling launch 
         let r = fixture(tmp.path(),"macos-aarch64")?
         r.icon = tmp.join("fixture.icns")?
         std.sys.write_text(r.icon,"icns test only")?
+        std.sys.write_text(tmp.join("Assets.car")?,"styled icon test only")?
         let built = install(r)?
         assert built.targets == ["darwin-aarch64"]
         assert built.root.ends_with("Cowork Blood.app")
@@ -90,7 +91,7 @@ test "macOS developer identity, icon, updater archive prefix and sibling launch 
         assert_programs(built.programs)?
         let stage = tmp.join("preview")?
         let result = updater.unpack(built.archive,stage,"Cowork.app")?
-        assert result.files == 6 && result.symlinks == 2
+        assert result.files == 7 && result.symlinks == 2
         let app = updater.join(stage,"Cowork.app")
         let paths = discover(app,r.platform)?
         assert_programs(paths)?
@@ -107,6 +108,8 @@ test "macOS developer identity, icon, updater archive prefix and sibling launch 
         assert info.contains("<string>com.cowork.desktop.blood</string>") && info.contains("<string>1.4.0</string>")
         assert info.contains("<string>icon.icns</string>")
         assert updater.metadata(updater.join(contents,"Resources/icon.icns"))? == "icns test only"
+        assert info.contains("<key>CFBundleIconName</key><string>AppIcon</string>")
+        assert updater.metadata(updater.join(contents,"Resources/Assets.car"))? == "styled icon test only"
         for name in ["cowork-desktop","cowork-server","cowork"] {
             let file = std.sys.Fs.resolve(updater.join(contents,"Helpers/${name}"))?
             assert updater.metadata(file)? == "inert ${name}"

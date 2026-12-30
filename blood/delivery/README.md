@@ -58,7 +58,7 @@ Leave `publish` out to build, sign, start and update the packages without publis
 
 ## Inputs and layouts
 
-The command takes the platform, a numeric `major.minor.patch` version, an input directory, a new output directory and an optional icon path. Use `aarch64` or `x86_64` for the CPU. The input names are `cowork-desktop`, `cowork-server` and `cowork`, with `.exe` on Windows. The packager checks for a local `icon.icns`, `icon.png` or `icon.ico` in the input directory when no icon argument was given. The three programs should be ordinary, nonempty files of at most 1 GiB each. Icons have a 16 MiB limit. Reads use no-follow descriptors and bounded chunks.
+The command takes the platform, a numeric `major.minor.patch` version, an input directory, a new output directory and an optional icon path. Use `aarch64` or `x86_64` for the CPU. The input names are `cowork-desktop`, `cowork-server` and `cowork`, with `.exe` on Windows. The packager checks for a local `icon.icns`, `icon.png` or `icon.ico` in the input directory when no icon argument was given. The three programs should be ordinary, nonempty files of at most 1 GiB each. Icons have a 16 MiB limit. On macOS an `Assets.car` in the folder of the icon goes along: it holds the icon that follows the light and dark icon style of macOS 26 and later, and `scripts/compile_mac_icon.sh` makes it. Reads use no-follow descriptors and bounded chunks.
 
 | Platform | Development tree under the scratch root | Archive and update target |
 | --- | --- | --- |

@@ -73,13 +73,17 @@ fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { update
     let include_icon = !r.icon.is_empty() || std.sys.Fs.exists(icon)?
     if system is .Mac { std.sys.Fs.create_dir(updater.join(root,"Contents/Resources"))? }
     if include_icon { copy(icon,updater.join(root,resource),0o644,16*1024*1024)? }
+    // Beside the icon lies the one that follows the light and dark icon style of macOS 26 and later.
+    let styled = host_path.join(host_path.parent(icon) ?? ".","Assets.car")
+    let has_styles = system is .Mac && include_icon && std.sys.Fs.exists(styled)?
+    if has_styles { copy(styled,updater.join(root,"Contents/Resources/Assets.car"),0o644,16*1024*1024)? }
     // The programs read their version here. A signed Mac bundle has no place for it beside them.
     let from = r.origin
     let target = match system { .Mac => "darwin-${cpu}", .Windows => r.platform.clone(), .Linux => if from.is_none() { "" } else { "${r.platform}-appdir" } }
     let own = config.Installed { version: r.version.clone(), target, channel: from.channel.clone(), sequence: from.sequence, public_key: from.public_key.clone() }
     write_readable(updater.join(if system is .Mac { updater.join(root,"Contents/Resources") } else { bin.clone() },config.PACKAGE_FILE),own.body())?
     match system {
-        .Mac => write_readable(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?
+        .Mac => write_readable(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon,has_styles))?
         .Linux => {
             let image = if include_icon { "cowork-desktop" } else { "application-x-executable" }
             write_readable(updater.join(root,"cowork-desktop.desktop"),
@@ -90,8 +94,9 @@ fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { update
     }
 }
 
-priv fn plist(version: str, icon: bool) -> str {
+priv fn plist(version: str, icon: bool, styles: bool) -> str {
     let image = if icon { "<key>CFBundleIconFile</key><string>icon.icns</string>" } else { "" }
+    let name = if styles { "<key>CFBundleIconName</key><string>AppIcon</string>" } else { "" }
     """
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -110,7 +115,7 @@ priv fn plist(version: str, icon: bool) -> str {
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Commands that you let Cowork run can control other apps.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Cowork connects to your phone and to models on your network.</string>
-  ${image}
+  ${image}${name}
 </dict>
 </plist>
 """

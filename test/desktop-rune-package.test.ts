@@ -718,7 +718,12 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       "dist/workflows",
       "binaries",
       "tray",
+      "Assets.car",
     ]);
+    expect((await fs.stat(unsigned.resources.at(-1)?.src ?? "")).isFile()).toBe(true);
+    expect(await fs.readFile(unsigned.macos?.infoPlistPath ?? "", "utf8")).toContain(
+      "<key>CFBundleIconName</key>\n  <string>AppIcon</string>",
+    );
 
     const winSigned = buildPackagerConfig({
       root: repoRoot,
@@ -733,6 +738,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
     expect(winSigned.windows?.certificateThumbprint).toBe("ABCDEF123456");
     expect(winSigned.binaries).toEqual([{ path: "cowork-desktop", main: true }]);
     expect(winSigned.resources.map((item) => item.target)).not.toContain("windows-sandbox");
+    expect(winSigned.resources.map((item) => item.target)).not.toContain("Assets.car");
   });
 
   test("resolvePackageVersion reads Packager.toml without apps/desktop and honors overrides", async () => {

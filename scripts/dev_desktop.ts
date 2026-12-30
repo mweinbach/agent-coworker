@@ -58,7 +58,7 @@ const MIRROR_TOP_SYMLINKS = [
 
 const DESKTOP_SYMLINK_DIRS = ["examples", "packaging"] as const;
 
-const SKIP_DIRS = new Set(["target", ".git", "node_modules", "__pycache__", ".DS_Store"]);
+const SKIP_DIRS = new Set(["target", ".git", ".blood", "node_modules", "__pycache__", ".DS_Store"]);
 
 const WATCH_TOP_FILES = [
   "Cargo.toml",
@@ -833,7 +833,7 @@ function sameStamp(a: FileStamp, b: FileStamp): boolean {
   return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
 }
 
-function scanWatchedFiles(
+export function scanWatchedFiles(
   root: string,
   roots: readonly string[],
   cache: Map<string, FileEntry>,
@@ -892,7 +892,7 @@ function scanWatchedFiles(
   return snapshot;
 }
 
-function diffSnapshots(before: Map<string, Buffer>, after: Map<string, Buffer>): SourceDiff {
+export function diffSnapshots(before: Map<string, Buffer>, after: Map<string, Buffer>): SourceDiff {
   const added: string[] = [];
   const removed: string[] = [];
   const modified: string[] = [];
@@ -1205,7 +1205,7 @@ class DevStateHandoff {
   }
 }
 
-async function stopChildGracefully(child: ChildProcess | null): Promise<void> {
+export async function stopChildGracefully(child: ChildProcess | null): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const pid = child.pid;
   const exitPromise = new Promise<void>((resolve) => {
@@ -1341,8 +1341,8 @@ function buildDxArgs(port: number, interactive: boolean, appArgs: readonly strin
   return args;
 }
 
-async function run(): Promise<number> {
-  const opts = parseDevArgs(process.argv.slice(2));
+async function runRustDev(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const opts = parseDevArgs(argv);
   if (opts.help) {
     printHelp();
     return 0;
@@ -1860,7 +1860,7 @@ async function run(): Promise<number> {
   }
 }
 
-function mergeDiffs(a: SourceDiff, b: SourceDiff): SourceDiff {
+export function mergeDiffs(a: SourceDiff, b: SourceDiff): SourceDiff {
   return {
     added: [...new Set([...a.added, ...b.added])].sort(),
     removed: [...new Set([...a.removed, ...b.removed])].sort(),
@@ -1889,8 +1889,38 @@ async function waitForNextChange(
   }
 }
 
+export function parseDevRuntimeSelector(argv: readonly string[]): {
+  rust: boolean;
+  rest: string[];
+} {
+  const rest: string[] = [];
+  let rust = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--rust") {
+      rust = true;
+      continue;
+    }
+    if (arg === "--runtime" && (argv[i + 1] === "rust" || argv[i + 1] === "blood")) {
+      rust = argv[i + 1] === "rust";
+      i += 1;
+      continue;
+    }
+    if (arg === "--runtime=rust" || arg === "--runtime=blood") {
+      rust = arg === "--runtime=rust";
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { rust, rest };
+}
+
 if (import.meta.main) {
-  run()
+  const { rust, rest } = parseDevRuntimeSelector(process.argv.slice(2));
+  const task = rust
+    ? runRustDev(rest)
+    : import("./dev_blood_desktop").then((mod) => mod.runBloodDev(rest));
+  task
     .then((code) => process.exit(code))
     .catch((err) => {
       logErr(err instanceof Error ? err.message : String(err));

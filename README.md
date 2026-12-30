@@ -291,7 +291,8 @@ bun run test                # run all TS/client/black-box tests through the proj
 bun run typecheck           # typecheck root and packages/harness
 bun run docs:check          # verify docs/protocol consistency against Rust's exported manifest
 bun run start               # build sidecar and run native Rune desktop app
-bun run dev                 # hot-reload Rune desktop UI + auto-reload cowork-server (use -- --mode restart on Windows)
+bun run dev                 # hot-reload Blood desktop UI + auto-reload Blood cowork-server
+bun run dev:rust            # hot-reload Rust Rune desktop UI + auto-reload Rust cowork-server (use -- --mode restart on Windows)
 bun run desktop:rune        # alias for bun run start
 bun run cli                 # run the Rust CLI REPL via cargo
 bun run harness:run         # run harness scenarios against cowork-server in report-only mode

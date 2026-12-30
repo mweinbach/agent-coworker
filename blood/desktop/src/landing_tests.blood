@@ -58,6 +58,24 @@ test "landing presents a centered composer and four pressable suggestions across
     }
 }
 
+test "landing meta bar sits between composer and starters aligned to the card" {
+    let s = fixture("default")
+    let w = ui.Scene.open<Msg>(4096,1200.0,800.0)
+    let host = ui.FakeShell {}
+    let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+    let home = in_window("shell").child("main").child("chat").child("home")
+    let .Some(card) = w.rect_of(home.child("composer")) else { assert false; return }
+    let .Some(meta) = w.rect_of(home.child("meta")) else { assert false; return }
+    let .Some(starters_box) = w.rect_of(home.child("starters")) else { assert false; return }
+    assert meta.y >= card.y+card.h && meta.y+meta.h <= starters_box.y
+    assert std.f32.abs(meta.x-card.x) < 2.0 && std.f32.abs(meta.x+meta.w-card.x-card.w) < 2.0
+    assert w.rect_of(home.child("meta").child("target")).is_some()
+    let .Some(model) = w.rect_of(home.child("meta").child("model")) else { assert false; return }
+    assert w.rect_of(home.child("composer").child("actions").child("model")).is_none()
+    press_home(mut w,mut s,model)
+    assert s.popup.key == "composer-model"
+}
+
 test "landing target menu, native picker and file suggestions use separate actions without submitting the draft" {
     // The folders of the sample are ones of a Mac.
     if std.os.windows() { return }
@@ -66,7 +84,7 @@ test "landing target menu, native picker and file suggestions use separate actio
     let sh = ui.FakeShell {}
     let home = in_window("shell").child("main").child("chat").child("home")
     let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
-    let .Some(target) = window.rect_of(home.child("hello").child("target")) else { assert false; return }
+    let .Some(target) = window.rect_of(home.child("meta").child("target")) else { assert false; return }
     press_home(mut window,mut s,target)
     let rows = s.popup.items.clone()
     assert rows.len() == s.projects.len()+2 && rows[0].checked && rows[1].msg is .Workspace(_) && rows[rows.len()-2].msg is .QuickSpace

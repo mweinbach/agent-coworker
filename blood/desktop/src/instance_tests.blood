@@ -24,11 +24,38 @@ test "a second copy finds the home taken, and its request arrives once" {
 }
 
 test "a broken request only shows the window" {
-    assert Request.read("") == Request {} && Request.read("[1]") == Request {}
-    assert Request.read(r#"{"open":"thread"}"#) == Request {} && Request.read(r#"{"open":"quick","folder":"../x"}"#) == Request { mode: .Quick }
-    let d = AllWindows { main: fixture("chat-demo") }
-    d.answer_ask(Request {})
-    assert d.main.raise
-    d.answer_ask(Request { mode: .Quick })
-    assert d.main.chrome.opening == .Some((.Quick,""))
+    provide { std.sys.Host } {
+        assert Request.read("") == Request {} && Request.read("[1]") == Request {}
+        assert Request.read(r#"{"open":"thread"}"#) == Request {} && Request.read(r#"{"open":"quick","folder":"../x"}"#) == Request { mode: .Quick }
+        assert Request.read(r#"{"action":"unknown"}"#) == Request {}
+        let d = AllWindows { main: fixture("chat-demo") }
+        d.answer_ask(Request {})
+        assert d.main.raise
+        d.answer_ask(Request { mode: .Quick })
+        assert d.main.chrome.opening == .Some((.Quick,""))
+    }
+}
+
+test "dev runner actions restart the server when quiet or close the app cleanly" {
+    provide { std.sys.Host } {
+        let restart_server = Request { action: "restart-server" }
+        assert Request.read(restart_server.written()) == restart_server
+        let relaunch = Request { action: "restart" }
+        assert Request.read(relaunch.written()) == relaunch
+
+        let d = AllWindows { main: State {} }
+        d.answer_ask(restart_server)
+        assert d.main.reconnect && !d.main.restart_due && !d.main.quit
+
+        let busy = AllWindows { main: State { running: "turn-1" } }
+        busy.answer_ask(restart_server)
+        assert busy.main.restart_due && !busy.main.reconnect
+
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let closing = AllWindows { main: State { home: tmp.path().clone() } }
+        closing.answer_ask(relaunch)
+        assert closing.main.quit
+        assert std.sys.Fs.exists(host_path.join(closing.main.home,"desktop-preferences.json"))?
+    }
 }

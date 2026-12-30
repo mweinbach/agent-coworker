@@ -316,7 +316,7 @@ fn fixture(name: str) -> State {
     if name is "default" | "light" | "dark" | "quick-chat" | "utility" | "file-starters" | "project-home" | "landing-menu" {
         if name is "quick-chat" | "utility" { s.side = false; s.mode = if name == "quick-chat" { .Quick } else { .Utility } }
         if name == "utility" { s.screen = .Activity; s.ready_once = true }
-        if name == "landing-menu" { s.popup = Popup { key: "target", at: ui.Rect.new(570.0,280.0,TARGET_MENU,32.0), items: target_menu(s), width: TARGET_MENU } }
+        if name == "landing-menu" { s.popup = Popup { key: "target", at: ui.Rect.new(386.0,480.0,TARGET_MENU,30.0), items: target_menu(s), width: TARGET_MENU } }
         if name is "file-starters" | "project-home" {
             s.browser.folder = s.root.clone()
             for file in ["Budget.xlsx","Planning.csv","Launch brief.docx"] {

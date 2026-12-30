@@ -10,6 +10,7 @@ import {
   listTrackedFiles,
   matchesRequiredDxVersion,
   parseDevArgs,
+  parseDevRuntimeSelector,
   pruneWorkspaceCargoToml,
   REQUIRED_DX_VERSION,
   rewriteDesktopCargoTomlBinOnly,
@@ -45,6 +46,29 @@ describe("scripts/dev_desktop helpers", () => {
 
     expect(() => parseDevArgs(["--mode", "invalid"])).toThrow();
     expect(() => parseDevArgs(["--port", "0"])).toThrow();
+  });
+
+  test("parseDevRuntimeSelector defaults to Blood and strips Rust opt-in flags", () => {
+    expect(parseDevRuntimeSelector(["--scene", "chat-demo"])).toEqual({
+      rust: false,
+      rest: ["--scene", "chat-demo"],
+    });
+    expect(parseDevRuntimeSelector(["--rust", "--mode", "restart"])).toEqual({
+      rust: true,
+      rest: ["--mode", "restart"],
+    });
+    expect(parseDevRuntimeSelector(["--runtime", "rust", "--no-server-watch"])).toEqual({
+      rust: true,
+      rest: ["--no-server-watch"],
+    });
+    expect(parseDevRuntimeSelector(["--runtime=blood", "--rust", "--runtime=rust"])).toEqual({
+      rust: true,
+      rest: [],
+    });
+    expect(parseDevRuntimeSelector(["--runtime", "rust", "--runtime", "blood"])).toEqual({
+      rust: false,
+      rest: [],
+    });
   });
 
   test("dx version matching accepts pinned dioxus-cli and rejects unrelated binaries", () => {

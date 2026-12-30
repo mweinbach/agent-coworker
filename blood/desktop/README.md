@@ -21,6 +21,25 @@ blood build desktop.main --dev -o "$out/cowork-desktop"
 
 Pass `--release` instead of `--dev` when measuring UI performance or keeping a preview build (`blood build` defaults to `--release`; `--dev` reuses `blood test`'s object cache).
 
+### Hot reload (`bun run dev`)
+
+From the repository root, `bun run dev` builds and runs this Blood desktop (`desktop.main`) and its
+Blood server (`server.main`) instead of the Rust app (`bun run dev:rust`, or `bun run dev -- --rust`,
+keeps the Rust Rune loop):
+
+- **Backend-only edits** rebuild `server.main` (one Blood build at a time) and signal the running window over `instance.activate` (`action: "restart-server"`) to call `restart_when_quiet()`. Sidecars restart in place once chats are quiet; the window stays open and unsent drafts stay in memory.
+- **Desktop or shared-package edits** rebuild `desktop.main` and send `action: "restart"`, which stores preferences and goes through `.Quit` (unsaved work still gets its confirmation prompt). When the old window closes, the dev runner opens the new binary with the same `--home`, so drafts and preferences return.
+- **Asset edits** (`config/`, `prompts/`, `skills/`, `workflows/`, `blood/desktop/fonts/`) re-run the matching `embed.sh` before rebuilding, and manifest edits recompute the package dependency graph.
+- **Scene and headless runs** pass Blood desktop arguments straight through and re-run after every rebuild:
+
+  ```sh
+  bun run dev -- --scene chat-demo --theme dark --size 1260x820 --snap /tmp/scene.png --tree /tmp/scene.json
+  bun run dev -- --dir /path/to/project            # interactive window on an explicit workspace
+  bun run dev -- --home /tmp/blood-dev-home --dir /path/to/project
+  ```
+
+`--scene`, `--list-scenes`, `--scene-test`, and `--bench` skip building and watching `server.main` unless `--build-server` is passed. Builds and scene runs keep running through compile errors and retry on the next save; closing an interactive window normally exits the dev runner. Useful flags: `--no-server-watch`, `--no-build-server`, `--build-server`, and `--release` (default builds pass `--dev` to reuse the object cache).
+
 The workspace registers `desktop` alongside `client` and `updater`. Public
 platform dependencies include `pdf`, `ui`, `ui.app`, `ui_desktop`, `ui.tokens`. The generated graphics renderer also
 uses the upstream `svg` package, which depends on `color` and `xml`. They

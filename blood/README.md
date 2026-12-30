@@ -334,6 +334,8 @@ The journal replays the resolution of a decision. A second client can answer onl
 
 ## Try the Blood desktop
 
+For hot reload of the Blood desktop and Blood server together, run `bun run dev` from the repository root (see [Hot reload](desktop/README.md#hot-reload-bun-run-dev); `bun run dev:rust` switches back to the Rust desktop).
+
 Build [the native application](desktop/README.md#build-and-launch) and its sibling server. A Blood CLI or desktop which starts its own server can pass the same `--enable-provider`, `--provider-program`, `--allow-provider-settings` and `--allow-downloads` options. `--enable-tools` opts into the full tool catalog. `--enable-mcp` permits the configured MCP servers. Each launch starts without those grants. A CLI attached to somebody else's process has no launch flags. Device access has its own control on the desktop settings page.
 
 The [packaging check](delivery/README.md#try-a-macos-build) includes the CLI in the same local installation and tries an update and rollback in a fresh directory. This preview does not change the shipping launcher.

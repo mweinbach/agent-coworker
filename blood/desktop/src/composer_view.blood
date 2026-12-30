@@ -19,8 +19,8 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
     if !landing && !found.is_empty() { suggestion_list(s,found,mut v,p,own,224.0) }
     let ground = p.on(p.input)
     let card = v.style(ui.Style {
-        bg: .Some(ground.ground), radius: 14.0, border_w: if s.chrome.drop_over { 2.0 } else { 1.0 }, border: .Some(if s.chrome.drop_over { p.accent } else { p.edge }),
-        shadow_alpha: if p.dark { 0.22 } else { 0.08 }, shadow_blur: 10.0, shadow_dy: 3.0,
+        bg: .Some(ground.ground), radius: if landing { 18.0 } else { 14.0 }, border_w: if s.chrome.drop_over { 2.0 } else { 1.0 }, border: .Some(if s.chrome.drop_over { p.accent } else { p.edge }),
+        shadow_alpha: if p.dark { 0.22 } else if landing { 0.06 } else { 0.08 }, shadow_blur: if landing { 14.0 } else { 10.0 }, shadow_dy: 3.0,
     })
     // How far the card reaches above the buttons, so that their pop-ups open above all of it.
     let above = 13.0
@@ -31,17 +31,19 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
         let send: str = if s.running != "" { "Send follow-up steer" } else { "Send message" }
         v.row("actions",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, right: 8.0 } }) { mut v =>
             if first { glyph(mut v,ground,"attach","folder-plus","Choose a folder to attach files",false,.ChooseFolder) }
-            else { glyph(mut v,ground,"attach","paperclip","Attach files",false,.Attach) }
+            else { glyph(mut v,ground,"attach",if landing { "plus" } else { "paperclip" },"Attach files",false,.Attach) }
             let hint = s.composer_hint(first)
             v.row("hint",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if hint != "" && own >= 440.0 { caption(mut v,"words",hint,ground.dim,13.0,0,true) } }
-            let locked = s.running != "" || s.waiting || s.starting || s.loading || offline
-            // The right edge of the card in the window. A file or another column can stand between it and the window's edge.
-            let right = s.frame(v.width()).side+(pane+own)/2.0
-            // What is left of the row for the name of the model, beside the clip and the send button.
-            let room = own-(if s.running != "" { 168.0 } else { 132.0 })-(if offline { 80.0 } else { 0.0 })
-            if !s.efforts().is_empty() { room -= v.measure_text(effort_words(s.effort()).0,font(13.0,0))+16.0 }
-            model_trigger(s,mut v,ground,locked,room,above,right)
-            if !s.efforts().is_empty() { effort_trigger(s,mut v,ground,locked,above,right) }
+            if !landing {
+                let locked = s.running != "" || s.waiting || s.starting || s.loading || offline
+                // The right edge of the card in the window. A file or another column can stand between it and the window's edge.
+                let right = s.frame(v.width()).side+(pane+own)/2.0
+                // What is left of the row for the name of the model, beside the clip and the send button.
+                let room = own-(if s.running != "" { 168.0 } else { 132.0 })-(if offline { 80.0 } else { 0.0 })
+                if !s.efforts().is_empty() { room -= v.measure_text(effort_words(s.effort()).0,font(13.0,0))+16.0 }
+                model_trigger(s,mut v,ground,locked,room,above,right)
+                if !s.efforts().is_empty() { effort_trigger(s,mut v,ground,locked,above,right) }
+            }
             if offline {
                 quiet(mut v,ground,"reconnect","Reconnect",.Reconnect)
             }

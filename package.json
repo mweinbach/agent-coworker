@@ -12,6 +12,7 @@
     "start": "bun scripts/start_desktop.ts",
     "start:inspect": "bun scripts/start_desktop.ts --inspect",
     "dev": "bun scripts/dev_desktop.ts",
+    "dev:rust": "bun scripts/dev_desktop.ts --rust",
     "rune": "bun scripts/rune_cli.ts",
     "rune:install": "bun scripts/rune_cli.ts install",
     "rune:check": "bun scripts/rune_cli.ts check --pins-only",

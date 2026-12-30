@@ -30,7 +30,7 @@ bun install
 
 # Bun convenience shortcuts:
 bun run start                   # Native Rune desktop app (builds sidecar + launches Rune)
-bun run dev                     # Hot-reload Rune UI + auto-reload cowork-server (-- --mode restart on Windows)
+bun run dev                     # Hot-reload Blood desktop + auto-reload Blood server (use bun run dev:rust for the Rust Rune UI; pass -- --mode restart on Windows)
 bun run cli                     # Rust CLI REPL via cargo
 bun run serve                   # Standalone WebSocket server
 ```

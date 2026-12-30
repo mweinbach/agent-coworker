@@ -10,9 +10,11 @@ const ASK_FILE: str = "instance.activate"
 
 enum Claim { Mine(RunMarker), Taken, Unknown }
 
-/// What a second copy was started with.
+/// What a second copy was started with. `action` carries a dev runner's request:
+/// `"restart-server"` restarts the workspace server once chats are quiet without closing the
+/// window, and `"restart"` saves local settings and closes cleanly so a rebuilt binary can open.
 @derive(Eq)
-struct Request { mode: Mode = .Main, chat: str = "", folder: str = "" }
+struct Request { mode: Mode = .Main, chat: str = "", folder: str = "", action: str = "" }
 
 /// Takes the lock of this home. A disk that has no locks doesn't keep the app from starting.
 fn claim_home(home: str) -> Claim needs { std.sys.Fs } {
@@ -61,7 +63,7 @@ fn asked_to_open(home: str) -> Option<Request> needs { std.sys.Fs } {
 
 fn Request.written(a: Request) -> str {
     let mode = match a.mode { .Main => "main", .Quick => "quick", .Utility => "utility", .Thread => "thread" }
-    loose.object([("open",loose.text(mode)),("chat",loose.text(a.chat)),("folder",loose.text(a.folder))]).encode()
+    loose.object([("open",loose.text(mode)),("chat",loose.text(a.chat)),("folder",loose.text(a.folder)),("action",loose.text(a.action))]).encode()
 }
 
 /// A request that makes no sense still brings the window to the front.
@@ -74,15 +76,27 @@ fn Request.read(body: str) -> Request {
         "thread" => if chat != "" && chat.len() <= 1024 { .Thread } else { .Main }
         _ => .Main
     }
-    Request { mode, chat: if mode == .Thread { chat } else { "" }, folder: if project_path(folder) { folder } else { "" } }
+    let wanted_action = string(data,"action")
+    let action = if wanted_action is "restart" | "restart-server" { wanted_action } else { "" }
+    Request { mode, chat: if mode == .Thread { chat } else { "" }, folder: if project_path(folder) { folder } else { "" }, action }
 }
 
 /// Does what another copy asked for.
-fn AllWindows.answer_ask(mut d: AllWindows, ask: Request) {
+fn AllWindows.answer_ask(mut d: AllWindows, ask: Request) needs { std.sys.Fs } {
+    if ask.action == "restart-server" {
+        d.main.restart_when_quiet()
+        return
+    }
+    if ask.action == "restart" {
+        d.main.store_preferences()
+        d.main.act(.Quit)
+        return
+    }
     if ask.folder != "" && ask.folder != d.main.root { d.main.act(.Workspace(ask.folder.clone())) }
     match ask.mode {
         .Main => d.main.raise = true
         _ => d.main.chrome.opening = .Some((ask.mode,ask.chat.clone()))
     }
 }
+
 

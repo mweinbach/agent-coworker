@@ -2,10 +2,6 @@
 /// proportion to the length of the text and never fails.
 namespace desktop
 
-/// What a stretch of text is, for its colour.
-@derive(Copy,Eq)
-enum TextInk { Plain, Dim, Link, Keyword, Quoted, Number, Comment, Type, Call, Property, Mark, Added, Removed }
-
 /// Kinds of files without code, as the table of Rust's `lang_for_path` has them. Code in a language that isn't known is coloured too.
 priv const NO_CODE: str = " 1c 7z a aac adoc ai apk arrow asc asciidoc avi avif avro bak bib bin bmp bz2 cer cfg changelog citation class conf config copying crt csv dat db deb der desktop device dist dll dmg doc dockerignore docx ds_store dta dylib editorconfig eml env eot eps epub err eslintignore example exe feather feature flac gif gitattributes gitignore gitkeep gitmodules gpg gz htaccess http icns ico ignore ini ipa iso jar jpeg jpg key lib license local lock lockb log logs lz4 m4a m4v mailmap man mbox mdc mediawiki mkv mov mp3 mp4 msi news notice npmignore o obj ogg old opus orc org orig otf out p12 parquet patents path pdf pem pfx pkg plain plist png po pod pot potx ppt pptx prettierignore properties ps psd psv pub pyc pyd pyo qmldir rar readme reg rej rest rlib rmeta rpm rst rtf sample service sha256 sha512 sig snap so socket sqlite sqlite3 srt ssv sum swo swp tar target temp texi text tgz tif tiff timer tmp todo tsv ttf txt vtt war wav webm webp whl wiki woff woff2 xls xlsx xz zip zst "
 
@@ -271,21 +267,5 @@ priv fn color_diff(text: str, mut out: Vec<TextBit>) {
             put_ink(mut out,at,to,ink)
         }
         at = to+1
-    }
-}
-
-/// The colours of Rune's syntax theme.
-fn Paint.text_ink(p: Paint, ink: TextInk) -> ui.Color {
-    match ink {
-        .Plain => p.text
-        .Dim | .Mark => p.dim
-        .Link => p.accent
-        .Comment => ui.Color.mix_srgb(p.dim,p.faint,0.4)
-        .Keyword => color(if p.dark { 0xcfb0f4 } else { 0x7955a0 })
-        .Quoted | .Added => color(if p.dark { 0x97d198 } else { 0x357a3a })
-        .Number => color(if p.dark { 0xf0b17d } else { 0x9a5505 })
-        .Type => color(if p.dark { 0x67d4d4 } else { 0x007d7e })
-        .Call => color(if p.dark { 0x94c3ff } else { 0x346aac })
-        .Property | .Removed => color(if p.dark { 0xf7a6ae } else { 0xa04556 })
     }
 }

@@ -59,7 +59,7 @@ priv fn value_of(s: State, tag: str) -> str {
 
 priv fn view_of(source: str) -> Node needs { std.sys.Clock } {
     let kit = PictureFonts { letters: [] }
-    let run = LiveRun { source: source.clone(), done: true, theme: State {}.paint().ui_theme(), state: protocol.genui.UiStateSnapshot.new() }
+    let run = LiveRun { source: source.clone(), done: true, theme: ui_theme(State {}.paint()), state: protocol.genui.UiStateSnapshot.new() }
     let guard = visualization.RunawayGuard.new()
     let got = run_program(move run,mut guard,mut kit) catch { e => return Node { tag: "Failed", fault: e.message } }
     got.view

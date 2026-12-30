@@ -8,12 +8,6 @@ namespace desktop
 @derive(Copy)
 struct Room { width: f32, tall: bool = false }
 
-fn Paint.caption_text(p: Paint, ink: ui.Color) -> Type { Type { size: 12.0, height: 16.0, ink } }
-fn Paint.ui_text(p: Paint, ink: ui.Color) -> Type { Type { size: 13.0, height: 18.0, ink } }
-fn Paint.plain_text(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 20.0, ink } }
-
-fn Hue.ink(h: Hue, p: Paint, usual: ui.Color) -> ui.Color { if h == .Plain { usual } else { hue(p,h) } }
-
 /// The message of an element that calls `handler` with `payload`.
 fn Live.does(b: Live, handler: str, move payload: std.json.Value) -> Msg { .Chat(.Live(.Do { block: b.key.clone(), handler: handler.clone(), payload: move payload })) }
 
@@ -352,7 +346,7 @@ priv fn card_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
             let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if folds { .Some(q.hover) } else { .None } })
             v.row("head",ui.Box { style: hover, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
                 if folds { v.on_click(b.does(toggle,.Bool { value: !open })) }
-                if picture != "" { hue_tile(mut v,q,"tile",picture,h) }
+                if picture != "" { tile(mut v,q,"tile",picture,h) }
                 v.col("words",ui.Box { gap: 2.0 }) { mut v =>
                     if title != "" { passage(mut v,"title",title,Type { size: 15.0, height: 20.0, face: ui.FACE_MEDIUM, ink: q.text }); v.describe_heading() }
                     if about != "" { passage(mut v,"about",about,q.ui_text(q.dim)) }

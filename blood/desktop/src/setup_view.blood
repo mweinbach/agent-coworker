@@ -85,14 +85,6 @@ fn setup_card(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.on(p.bg).hairline), border_w: 1.0, clip_children: true })
 }
 
-priv fn tinted_tile(mut v: ui.View<Msg>, p: Paint, picture: str) {
-    let style = v.style(ui.Style { bg: .Some(p.accent_soft), radius: 8.0 })
-    v.row("tile",ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        symbol(mut v,"icon",picture,16.0,p.accent)
-    }
-}
-
 priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("footer",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 32.0 } }) { mut v =>
         if s.setup.return_page.is_some() {
@@ -111,13 +103,7 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
             action(mut v,p,"next",label,.Primary,msg.clone())
             if !s.setup.manual && s.setup.step != 2 && s.setup.step != 3 { v.key(.Enter,ui.Mods {},move msg) }
         } else {
-            let (bg,ink) = off_colors(p,.Primary)
-            let style = v.style(ui.Style {
-                bg: .Some(bg), color: .Some(ink), font: font(14.0,1), radius: 8.0,
-                text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0)
-            })
-            v.button_box("next",label,.Hug,.Fixed { pt: CONTROL },style,.Setup(.Next))
-            v.describe(ui.DISABLED,"")
+            action_off(mut v,p,"next",label)
         }
     }
 }
@@ -142,7 +128,7 @@ priv fn welcome(mut v: ui.View<Msg>, p: Paint) {
 priv fn feature(mut v: ui.View<Msg>, p: Paint, key: str, content: (str,str,str)) {
     let (picture,heading,detail) = content
     v.row(key,ui.Box { pad: ui.Insets.xy(16.0,12.0), gap: 12.0, align: .Center }) { mut v =>
-        tinted_tile(mut v,p,picture)
+        tile(mut v,p,"tile",picture,.Accent)
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
             paragraph(mut v,"label",heading,p.text)
             paragraph(mut v,"explain",detail,p.dim)
@@ -175,7 +161,7 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
     let q = p.on(p.bg)
     v.col("workspace",ui.Box { style: card, pad: ui.Insets.xy(16.0,if chosen { 12.0 } else { 16.0 }), gap: 8.0 }) { mut v =>
         v.row("project",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            tinted_tile(mut v,q,if chosen { "side-folder" } else { "side-folder-plus" })
+            tile(mut v,q,"tile",if chosen { "side-folder" } else { "side-folder-plus" },.Accent)
             v.col("details",ui.Box { gap: 2.0 }) { mut v =>
                 if chosen {
                     caption(mut v,"selected",folder_title(s.root),q.text,14.0,0,true)

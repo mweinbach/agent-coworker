@@ -306,16 +306,6 @@ priv fn skill_text(mut v: ui.View<Msg>, p: Paint, d: ToolDetail) {
     }
 }
 
-/// A number with its name above and a remark below.
-fn stat_tile(mut v: ui.View<Msg>, p: Paint, name: str, value: str, hint: str) {
-    let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })
-    v.col(name,ui.Box { style, gap: 4.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
-        caption(mut v,"name",name,p.dim,12.0,1,true)
-        v.row("value",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => caption(mut v,"words",value,p.text,24.0,1,true) }
-        if hint != "" { caption(mut v,"hint",hint,p.dim,12.0,0,true) }
-    }
-}
-
 fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     let i = s.extensions.install
     let title = if i.plugin { "Install plugin" } else { "Install skill" }

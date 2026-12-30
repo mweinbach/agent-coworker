@@ -290,7 +290,12 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bo
                 for tab in s.chrome.rail { if tab != s.chrome.tab { left -= std.num.min(share,v.measure_text(tab.label(),font(13.0,1))+32.0)+4.0 } }
                 v.row("strip",ui.Box { h: .Fill, align: .Center, gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v => for i in 0..s.chrome.rail.len() { tab_pill(s,s.chrome.rail[i],i,if s.chrome.rail[i] == s.chrome.tab { std.num.clamp(left,share,220.0) } else { share },mut v,q) } }
                 if s.mode == .Main { menu_button(mut v,q,s,"add-tab","plus","Open tab") { tab_menu(s) } }
-                glyph(mut v,q,"hide","side-right",if over { "Close sidebar" } else { "Hide sidebar" },!over,if over { .Rail(.Over(false)) } else { .Inspector })
+                if over {
+                    glyph(mut v,q,"hide","side-right","Close sidebar",false,.Rail(.Over(false)))
+                } else {
+                    // The window's fixed right corner draws this toggle above the sliding, clipped rail.
+                    v.spacer("hide-slot",.Fixed { pt: CONTROL },.Fixed { pt: CONTROL })
+                }
             }
             hairline(mut v,"under-tabs",q)
             match s.chrome.tab {

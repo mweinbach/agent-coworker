@@ -38,7 +38,7 @@ priv const PI: f64 = 3.141592653589793
 priv const QUARTER: f64 = 1.5707963267948966
 
 /// `elapsed` is in seconds. Without it the orb rests in one clear pose, as for reduced motion.
-fn orb(mut v: ui.View<Msg>, p: Paint, key: str, kind: Orb, size: OrbSize, elapsed: Option<f64> = .None) {
+fn orb<Msg>(mut v: ui.View<Msg>, p: Paint, key: str, kind: Orb, size: OrbSize, elapsed: Option<f64> = .None) {
     let f = orb_frame(kind,size,elapsed)
     let side = f.side.to_f32()
     let area = ui.Size { w: side, h: side }
@@ -423,39 +423,4 @@ priv fn round_path(path: [(f64,f64)], at: f64) -> (f64,f64) {
 priv fn step_length(path: [(f64,f64)], i: u64) -> f64 {
     let (a,b) = (path[i],path[(i+1)%path.len()])
     std.f64.hypot(b.0-a.0,b.1-a.1)
-}
-
-/// Every kind and size side by side, for a picture.
-fn orb_gallery(mut v: ui.View<Msg>, p: Paint) {
-    let width = std.num.min(560.0,v.width()-48.0)
-    let part = width/4.0
-    let page = fill(mut v,p.bg)
-    v.scroll("orbs",ui.Box { h: .Fill, pad: ui.Insets.xy(std.num.max(24.0,(v.width()-width)/2.0),56.0), style: page }) { mut v =>
-        v.row("heading",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
-            caption(mut v,"title","Thinking orbs",p.text,18.0,2,true)
-            caption(mut v,"word","Original",p.dim,13.0,0,false)
-            working_row(mut v,p,"Working")
-        }
-        v.row("names",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
-            caption(mut v,"kind","Variant",p.dim,13.0,0,true)
-            for (key,word) in [("large","64 pt"),("medium","32 pt")] {
-                v.row(key,ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => caption(mut v,"word",word,p.dim,13.0,0,false) }
-            }
-            v.row("small",ui.Box { w: .Fixed { pt: part } }) { mut v => caption(mut v,"word","In chat · 20 pt",p.dim,13.0,0,false) }
-        }
-        for (name,kind) in ORBS {
-            v.col(name,ui.Box { w: .Fixed { pt: width } }) { mut v =>
-                hairline(mut v,"above",p)
-                v.row("sizes",ui.Box { h: .Fixed { pt: 72.0 }, align: .Center }) { mut v =>
-                    caption(mut v,"kind",name,p.text,14.0,1,true)
-                    v.row("large",ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => orb(mut v,p,"orb",kind,.Large) }
-                    v.row("medium",ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => orb(mut v,p,"orb",kind,.Medium) }
-                    v.row("small",ui.Box { w: .Fixed { pt: part }, align: .Center, gap: 10.0 }) { mut v =>
-                        orb(mut v,p,"orb",kind,.Inline)
-                        caption(mut v,"word","Working",p.dim,15.0,0,false)
-                    }
-                }
-            }
-        }
-    }
 }

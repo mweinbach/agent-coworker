@@ -15,21 +15,9 @@ priv fn macro_room(mut v: ui.View<Msg>) -> f32 { std.num.min(MACRO_WIDE,v.vp().w
 
 /// A button at the end of a dialog. `.Border` stops something: a plain button with a word of warning.
 fn dialog_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, usable: bool, move msg: Msg) {
-    let (fill,over,ink) = match tone {
-        .Primary => (p.strong,p.strong_hover,p.on_strong)
-        .Danger => (p.tint(p.danger,0.12),p.tint(p.danger,0.2),p.danger)
-        .Border => (p.soft,p.pressed,p.danger)
-        _ => (p.soft,p.pressed,p.text)
-    }
-    let box = ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, align: .Center, pad: ui.Insets.xy(12.0,0.0) }
-    if !usable {
-        let (bg,off) = off_colors(p,tone)
-        let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
-        v.row(key,ui.Box { style, ..box }) { mut v => v.decorative(); caption(mut v,"label",label,off,14.0,1,false) }
-        return
-    }
-    let style = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(ink), radius: 8.0, font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })
-    v.button_box(key,label,.Hug,.Fixed { pt: CONTROL },style,move msg)
+    if !usable { action_off(mut v,p,key,label,tone); return }
+    let shown: Tone = if tone == .Border { .Danger } else { tone }
+    press(mut v,p,key,"",label,shown,true,move msg)
 }
 
 /// A dialog that can stay open when someone clicks beside it: `beside` says what that and Escape do, `close` what its cross does.
@@ -56,11 +44,7 @@ fn macro_window(mut v: ui.View<Msg>, p: Paint, title: str, about: str, width: f3
 }
 
 fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg, size: f32 = CONTROL, bg: ui.Color = ui.Color.clear()) {
-    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
-    v.stack("close",ui.Box.fixed(size,size)) { mut v =>
-        v.button_box("action","Close",.Fill,.Fill,style,move msg)
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",14.0,p.text) }
-    }
+    glyph_sized(mut v,p,"close","x","Close",GlyphLook { width: size, height: size, icon: 14.0, bg },move msg)
 }
 
 /// The buttons at the end of a dialog.

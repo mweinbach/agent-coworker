@@ -153,18 +153,9 @@ fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
 @inline
 priv fn tool_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg, extra: (mut ui.View<Msg>) -> ()) {
-    let style = v.style(ui.Style {
-        bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 7.0,
-        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
-    })
-    v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
-        v.button_box("action",label,.Fill,.Fill,style,move msg)
+    glyph_sized_with(mut v,p,key,name,label,GlyphLook { on, width: 28.0, height: TOOL, icon: 16.0, radius: 7.0 },move msg) { mut v =>
         v.describe(if on { ui.SELECTED } else { 0u8 },"")
         extra(mut v)
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.decorative()
-            symbol(mut v,"icon",name,16.0,p.text)
-        }
     }
 }
 

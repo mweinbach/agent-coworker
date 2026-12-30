@@ -45,9 +45,9 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
                 if !s.efforts().is_empty() { effort_trigger(s,mut v,ground,locked,above,right) }
             }
             if offline {
-                quiet(mut v,ground,"reconnect","Reconnect",.Reconnect)
+                quiet_button(mut v,ground,"reconnect","Reconnect",.Reconnect)
             }
-            if s.usage.stopped() { quiet(mut v,ground,"limits","Limits",.Settings(.Usage)) }
+            if s.usage.stopped() { quiet_button(mut v,ground,"limits","Limits",.Settings(.Usage)) }
             if s.running != "" { round(mut v,ground,"stop","square","Stop",.Interrupt,true) }
             else if s.upload.request != "" { round(mut v,ground,"cancel-upload","square","Cancel send",.Interrupt,true) }
             if s.running != "" && ready && !compact { caption(mut v,"steer","Steer",ground.dim,13.0,1,false) }
@@ -117,11 +117,7 @@ priv fn extra_card(mut v: ui.View<Msg>, p: Paint, key: str, width: f32, what: (s
 }
 
 priv fn remove_button(mut v: ui.View<Msg>, p: Paint, name: str, move msg: Msg) {
-    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
-    v.stack("remove",ui.Box.fixed(24.0,24.0)) { mut v =>
-        v.button_box("action","Remove $name",.Fill,.Fill,quiet,move msg)
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",13.0,p.dim) }
-    }
+    glyph_sized(mut v,p,"remove","x","Remove $name",GlyphLook { width: 24.0, height: 24.0, icon: 13.0, radius: 6.0 },move msg)
 }
 
 /// The field for one line of the message, with the other lines around it. Returns their height.
@@ -139,7 +135,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
     if total > DRAFT_LINES {
         v.row("long",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
             caption(mut v,"at","Line ${before+1} of $total",p.faint,12.0,0,true)
-            quiet(mut v,p,"review","Read all",.ReadDraft)
+            quiet_button(mut v,p,"review","Read all",.ReadDraft)
         }
     }
     for n in from..before { other_line(s,mut v,p,n,starts[n],body[starts[n]..draft_end(body,starts,n)],inset) }
@@ -248,13 +244,8 @@ fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
 }
 
 /// A word that is a button.
-fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
-    let style = v.style(ui.Style {
-        color: .Some(p.text), font: font(13.0,0), text_trim: .Cap, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed),
-        radius: 6.0, pad: ui.Insets.xy(6.0,0.0), bg: .Some(ui.Color.clear()),
-    })
-    v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
-}
+/// Compatibility wrapper for callers of the old local quiet button.
+fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) { quiet_button(mut v,p,key,label,move msg) }
 
 /// A round button. The strong one is for sending.
 fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move msg: Msg, on: bool) {

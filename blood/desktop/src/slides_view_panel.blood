@@ -35,14 +35,7 @@ fn motion_panel(s: State, mut v: ui.View<Msg>, p: Paint, wide: f32, low: bool) {
 }
 
 fn motion_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
-    v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
-        v.button_box("action",label,.Fill,.Fill,style,move msg)
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.decorative()
-            symbol(mut v,"icon",name,16.0,p.dim)
-        }
-    }
+    glyph_sized(mut v,p,key,name,label,GlyphLook { width: 28.0, height: TOOL, icon: 16.0, radius: 7.0 },move msg)
 }
 
 /// A small button that stands for itself in the panel.

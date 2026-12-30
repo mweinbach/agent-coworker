@@ -42,6 +42,11 @@ void cowork_shell_clickable(uint64_t window, double wide, const double *at, size
 // How large the interface of a window is, 1 being the usual size. macOS draws the buttons of the window itself, and makes
 // them as large. The other systems do nothing.
 void cowork_shell_buttons(uint64_t window, double scale);
+// The colour, as 0xRRGGBB, of a window where nothing is drawn yet, such as while the system zooms it. Only macOS shows any.
+void cowork_shell_ground(uint64_t window, uint64_t rgb);
+// A window whose edge is dragged gets its new size before `ui` draws for it. This shows both at once. Call it after what
+// `ui` presents and before it waits for events. Only macOS needs it.
+void cowork_shell_resized(void);
 // Lines of "menu TAB name", or "item TAB number TAB label TAB key TAB modifiers TAB flags". See `Menu` in lib.blood.
 uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
 // Rows are "number TAB label" lines, and an empty line is a rule. Answers 0 while there is no place for an icon.

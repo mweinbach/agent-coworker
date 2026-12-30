@@ -79,6 +79,11 @@ pub service System {
     fn clickable(window: u64, wide: f32, spots: Vec<Spot>)
     /// Makes the buttons that macOS draws in a window as large as its interface, 1 being the usual size.
     fn scale_buttons(window: u64, scale: f64)
+    /// The colour, as 0xRRGGBB, that macOS shows in a window where nothing is drawn yet.
+    fn set_ground(window: u64, rgb: u32)
+    /// Shows a window whose edge is dragged in its new size, together with what `ui` presented for it. For each turn, after
+    /// the last frame and before the wait for events.
+    fn show_resized()
     /// Sets the menu bar of the system, where there is one. See [[MenuBar]].
     fn menus(bar: MenuBar) -> bool
     /// Shows the tray icon with these rows, or takes it away. False while the desktop has no place for one.
@@ -141,6 +146,10 @@ pub shareable extern service SystemSys {
     fn clickable(window: u64, wide: f64, at: [f64]) = "cowork_shell_clickable"
     @target(os = "macos", os = "linux", os = "windows")
     fn buttons(window: u64, scale: f64) = "cowork_shell_buttons"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn ground(window: u64, rgb: u64) = "cowork_shell_ground"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn resized() = "cowork_shell_resized"
     @target(os = "macos", os = "linux", os = "windows")
     fn menus(spec: [u8]) -> u64 = "cowork_shell_menus"
     @target(os = "macos", os = "linux", os = "windows")
@@ -214,6 +223,8 @@ pub layer System.Live: System needs { SystemSys } {
     }
 
     fn scale_buttons(window: u64, scale: f64) { SystemSys.buttons(window, scale) }
+    fn set_ground(window: u64, rgb: u32) { SystemSys.ground(window, rgb.to_u64()) }
+    fn show_resized() { SystemSys.resized() }
 
     fn menus(bar: MenuBar) -> bool { SystemSys.menus(bar.encoded()) == 1 }
 
@@ -263,6 +274,8 @@ pub layer System.Nothing: System {
     fn order(_window: u64, _what: Order) -> bool { false }
     fn clickable(_window: u64, _wide: f32, _spots: Vec<Spot>) {}
     fn scale_buttons(_window: u64, _scale: f64) {}
+    fn set_ground(_window: u64, _rgb: u32) {}
+    fn show_resized() {}
     fn menus(_bar: MenuBar) -> bool { false }
     fn tray(on: bool, _rows: Vec<Option<(u64, str)>>) -> bool { !on }
     fn clipboard_files() -> Vec<str> { [] }

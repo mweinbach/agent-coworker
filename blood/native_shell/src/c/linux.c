@@ -558,3 +558,5 @@ uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size
 void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) { (void)window; (void)wide; (void)at; (void)len; }
 
 void cowork_shell_buttons(uint64_t window, double scale) { (void)window; (void)scale; }
+void cowork_shell_ground(uint64_t window, uint64_t rgb) { (void)window; (void)rgb; }
+void cowork_shell_resized(void) {}

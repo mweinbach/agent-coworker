@@ -88,7 +88,8 @@ struct Marks {
     all: bool = false,
     /// Draw once more, because a text had no place yet.
     again: bool = false,
-    beam: bool = false,
+    /// What the pointer looks like.
+    pointer: ui.PointerCursor = .Default,
     /// Where the coloured words were. They are coloured again when a later frame has them elsewhere.
     used: Vec<MarkPlace> = [],
     rows: Vec<MarkedRow> = [],
@@ -234,7 +235,7 @@ priv fn State.press_ground(mut s: State, w: ui.Scene<Msg>, p: MarkPress) {
         s.marks.extend = .Some(at)
         return
     }
-    s.marks = Marks { held: true, sent: true, clicks, unit, down: at, now: at, writing: p.writing, beam: s.marks.beam, seat: w.eph.focus }
+    s.marks = Marks { held: true, sent: true, clicks, unit, down: at, now: at, writing: p.writing, pointer: s.marks.pointer, seat: w.eph.focus }
     if p.writing { if p.extend { s.base_draft() } }
     else if w.pick(.Control,p.x,p.y) is .Some(k) { s.press_page(w,ui.Id { bits: k.target.owner.key },at) }
 }
@@ -257,7 +258,7 @@ priv fn State.press_field(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, at: (f3
     let (dx,dy) = (at.0-m.down.0,at.1-m.down.1)
     let again = m.clicks > 0 && ns-std.num.min(ns,m.down_ns) < TWICE_NS && dx*dx+dy*dy < 16.0
     let clicks = if again { m.clicks % 3+1 } else { 1 }
-    s.marks = Marks { held: true, clicks, down: at, now: at, down_ns: ns, beam: m.beam, unit: match clicks { 1 => .Letter, 2 => .Word, _ => .Whole } }
+    s.marks = Marks { held: true, clicks, down: at, now: at, down_ns: ns, pointer: m.pointer, unit: match clicks { 1 => .Letter, 2 => .Word, _ => .Whole } }
     if id == composer_key(true) || id == composer_key(false) { s.marks.writing = true; return true }
     if !(f.kind is .SingleLine) || f.read_only { s.marks.held = false; return true }
     s.marks.field = id
@@ -799,8 +800,8 @@ priv fn State.pull_page(mut s: State, mut w: ui.Scene<Msg>) -> bool {
 /// Whether the loop must go on without an event, because a held pointer scrolls the page.
 fn Marks.waits(m: Marks) -> bool { m.again || m.ending || m.pressed.is_some() }
 
-/// The pointer is a beam over words that can be selected.
-fn State.beam(mut s: State, w: ui.Scene<Msg>, mut win: ui.Window) needs { ui.WindowHost } {
+/// The pointer is a beam over words that can be selected, and has two arrows on the edge of a column.
+fn State.show_pointer(mut s: State, w: ui.Scene<Msg>, mut win: ui.Window) needs { ui.WindowHost } {
     let at = (w.eph.pointer_x,w.eph.pointer_y)
     let on = s.marks.held && (s.marks.on || !s.marks.field.is_none() || s.marks.writing)
     if !on && !w.eph.hover.is_none() && w.slab.shown.find(w.eph.hover) is .Some(top) && top < w.slab.v.decl.len() {
@@ -810,7 +811,8 @@ fn State.beam(mut s: State, w: ui.Scene<Msg>, mut win: ui.Window) needs { ui.Win
             for i in top..d.end[top].to_u64() { if d.kind[i] is .Text && d.msg[i].is_none() && d.text_len[i] > 0 && visible_at(w,i,at) { on = true; break } }
         }
     }
-    if on == s.marks.beam { return }
-    s.marks.beam = on
-    let _ = win.set_cursor(if on { .Text } else { .Default })
+    let look: ui.PointerCursor = if on_grip(w) { .ResizeEW } else if on { .Text } else { .Default }
+    if look == s.marks.pointer { return }
+    s.marks.pointer = look
+    let _ = win.set_cursor(look)
 }

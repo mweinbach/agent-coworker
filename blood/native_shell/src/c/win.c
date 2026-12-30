@@ -193,6 +193,8 @@ static LRESULT CALLBACK edge_messages(HWND win, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 void cowork_shell_buttons(uint64_t window, double scale) { (void)window; (void)scale; }
+void cowork_shell_ground(uint64_t window, uint64_t rgb) { (void)window; (void)rgb; }
+void cowork_shell_resized(void) {}
 
 void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) {
     if (!window_at(window)) return;

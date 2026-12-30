@@ -1,6 +1,7 @@
 // See shell.h. `ui` owns the application object, its delegate and the windows, and pumps the events.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 #include "mac.h"
@@ -327,6 +328,134 @@ static void follow_buttons(void) {
     [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:nil queue:nil usingBlock:back];
 }
 
+// Dragging an edge. AppKit follows the mouse in a loop of its own until the button goes up. No turn of the app runs in it,
+// so the window would show its old picture, with bare ground where it grew. AppKit still decides where a drag of an edge
+// begins. Its loop then ends at once, and the window follows the mouse here, between the turns of the app.
+
+typedef struct {
+    __weak NSWindow *win;
+    NSRect from;     // where the window was
+    NSPoint grip;    // where the mouse was, on the screen
+    int h, v;        // -1 for the left or bottom edge, 1 for the right or top one, 0 for neither
+    BOOL held;       // the window has a new size, which waits for its picture
+} CoworkEdge;
+
+static CoworkEdge g_edge;
+
+// How far an edge reaches into the window, and a corner along an edge.
+static const CGFloat EDGE = 8, CORNER = 24;
+// Marks the release that ends AppKit's loop, to tell it from one by the user.
+static const NSInteger OUR_RELEASE = 0x436f77;
+
+static NSPoint mouse_of(NSEvent *event) {
+    CGEventRef raw = event.CGEvent;
+    if (raw && event.window) return CGEventGetUnflippedLocation(raw);
+    return NSEvent.mouseLocation;
+}
+
+static NSCursor *edge_cursor(int h, int v) {
+    if (@available(macOS 15.0, *)) {
+        NSCursorFrameResizePosition at = (h < 0 ? NSCursorFrameResizePositionLeft : h > 0 ? NSCursorFrameResizePositionRight : 0) |
+            (v < 0 ? NSCursorFrameResizePositionBottom : v > 0 ? NSCursorFrameResizePositionTop : 0);
+        return [NSCursor frameResizeCursorFromPosition:at inDirections:NSCursorFrameResizeDirectionsAll];
+    }
+    return h ? NSCursor.resizeLeftRightCursor : NSCursor.resizeUpDownCursor;
+}
+
+static void end_loop_of(NSWindow *win, NSEvent *event) {
+    [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:event.locationInWindow modifierFlags:0 timestamp:event.timestamp
+                                    windowNumber:win.windowNumber context:nil eventNumber:OUR_RELEASE clickCount:1 pressure:0] atStart:YES];
+}
+
+static void edge_begins(NSWindow *win) {
+    NSEvent *event = NSApp.currentEvent;
+    if (number_of(win) == COWORK_WINDOWS || (win.styleMask & NSWindowStyleMaskFullScreen)) return;
+    // Zooming a window is a live resize too, and a double click on an edge moves it out to the end of the screen.
+    if (event.type != NSEventTypeLeftMouseDown || event.window != win || event.clickCount > 1) return;
+    if (g_edge.win == win) { end_loop_of(win, event); return; }
+    NSRect from = win.frame;
+    NSPoint grip = mouse_of(event);
+    CGFloat left = grip.x - NSMinX(from), right = NSMaxX(from) - grip.x, bottom = grip.y - NSMinY(from), top = NSMaxY(from) - grip.y;
+    CGFloat across = MIN(left, right), along = MIN(bottom, top);
+    if (MIN(across, along) > EDGE) return;
+    int h = across <= along || across <= CORNER ? (left < right ? -1 : 1) : 0;
+    int v = along < across || along <= CORNER ? (bottom < top ? -1 : 1) : 0;
+    g_edge = (CoworkEdge){ .win = win, .from = from, .grip = grip, .h = h, .v = v };
+    end_loop_of(win, event);
+}
+
+// Where the window goes for the mouse. The edges across from the ones that move stay, and with Option they mirror them.
+static NSRect edge_frame(const CoworkEdge *e, NSWindow *win, NSPoint mouse, BOOL both) {
+    NSRect r = e->from;
+    NSSize least = win.minSize, most = win.maxSize, inner = [win frameRectForContentRect:(NSRect){ .size = win.contentMinSize }].size;
+    CGFloat times = both ? 2 : 1;
+    CGFloat w = NSWidth(r) + e->h * (mouse.x - e->grip.x) * times, h = NSHeight(r) + e->v * (mouse.y - e->grip.y) * times;
+    // The menu bar and the Dock stay free, as in AppKit's own loop.
+    if (e->v && win.screen) {
+        NSRect free = win.screen.visibleFrame;
+        CGFloat above = MAX(0, NSMaxY(free) - NSMaxY(r)), below = MAX(0, NSMinY(r) - NSMinY(free));
+        h = MIN(h, NSHeight(r) + (both ? MIN(above, below) : e->v > 0 ? above : below) * times);
+    }
+    w = round(MIN(MAX(w, MAX(least.width, inner.width)), most.width));
+    h = round(MIN(MAX(h, MAX(least.height, inner.height)), most.height));
+    if (both && e->h) r.origin.x -= round((w - NSWidth(r)) / 2); else if (e->h < 0) r.origin.x = NSMaxX(r) - w;
+    if (both && e->v) r.origin.y -= round((h - NSHeight(r)) / 2); else if (e->v < 0) r.origin.y = NSMaxY(r) - h;
+    r.size = NSMakeSize(w, h);
+    return r;
+}
+
+// The new size and the picture that `ui` draws for it reach the screen together, at the end of this turn of the app.
+void cowork_shell_resized(void) {
+    if (!g_edge.held) return;
+    g_edge.held = NO;
+    [CATransaction commit];
+}
+
+static void edge_moves(NSEvent *event) {
+    NSWindow *win = g_edge.win;
+    NSRect to = edge_frame(&g_edge, win, mouse_of(event), (event.modifierFlags & NSEventModifierFlagOption) != 0);
+    [edge_cursor(g_edge.h, g_edge.v) set];
+    if (NSEqualRects(to, win.frame)) return;
+    if (!g_edge.held) { [CATransaction begin]; [CATransaction setDisableActions:YES]; }
+    g_edge.held = YES;
+    [win setFrame:to display:NO];
+}
+
+static void follow_edges(void) {
+    static BOOL following;
+    if (following) return;
+    following = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillStartLiveResizeNotification object:nil queue:nil usingBlock:^(NSNotification *note) { edge_begins(note.object); }];
+    NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        if (event.type == NSEventTypeLeftMouseUp && event.eventNumber == OUR_RELEASE) return nil;
+        if (!g_edge.win) return event;
+        if (event.type == NSEventTypeLeftMouseDragged) { edge_moves(event); return nil; }
+        if (event.type == NSEventTypeLeftMouseUp) { edge_moves(event); g_edge.win = nil; return nil; }
+        // The button is up, and nobody said so.
+        g_edge.win = nil;
+        return event;
+    }];
+}
+
+// `ui` puts one opaque view with a colour of its own below what it draws.
+void cowork_shell_ground(uint64_t window, uint64_t rgb) {
+    NSWindow *win = window_at(window);
+    if (!win) return;
+    @autoreleasepool {
+        NSColor *color = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
+        if (win.opaque) win.backgroundColor = color;
+        for (NSView *view in win.contentView.subviews) {
+            if (![view isMemberOfClass:NSView.class] || !view.layer.opaque || !view.layer.backgroundColor) continue;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            view.layer.backgroundColor = color.CGColor;
+            [CATransaction commit];
+            break;
+        }
+    }
+}
+
 void cowork_shell_buttons(uint64_t window, double scale) {
     NSWindow *win = window_at(window);
     if (!win || !(scale >= 0.5 && scale <= 4)) return;
@@ -346,6 +475,7 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
             g_windows[window] = win;
             take_drops(win);
             follow_buttons();
+            follow_edges();
             if (window == 0) { keep_app_open(win); show_alerts_in_front(); follow_keys(); }
             return 1;
         }

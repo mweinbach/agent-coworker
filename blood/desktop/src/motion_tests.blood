@@ -106,3 +106,32 @@ test "a notice slides up when the composer below it grows" {
         assert after.y < before.y-40.0 && std.f32.abs(after.y+after.h+s.chrome.foot+8.0-820.0) < 1.0
     }
 }
+
+test "the edges of both columns stay below the pointer that drags them" {
+    provide { ui.WindowHost } {
+        let s = fixture("chat-demo")
+        s.side = true
+        s.act(.Rail(.Show(.Context)))
+        let a = Pane.new(s)
+        let edges: [(str,f64)] = [("side",1.0),("rail",-1.0)]
+        for (column,by) in edges {
+            let whole = in_window("shell").child(column)
+            let .Some(r) = a.w.rect_of(whole.child("edge").child("resize")) else { assert false; return }
+            let (x,y) = (r.x.to_f64()+2.0,r.y.to_f64()+300.0)
+            let before = a.width(whole)
+            a.event(mut s,ui.engine.EV_MOVE,x,y)
+            assert on_grip(a.w)
+            a.event(mut s,ui.engine.EV_DOWN,x,y)
+            // Many small steps end where one large step does.
+            for i in 1..=40 { a.event(mut s,ui.engine.EV_MOVE,x+by*i.to_f64(),y) }
+            assert on_grip(a.w)
+            let after = a.width(whole)
+            assert std.f32.abs(after-before-40.0) < 0.6
+            for i in 1..=40 { a.event(mut s,ui.engine.EV_MOVE,x+by*(40-i).to_f64(),y) }
+            assert std.f32.abs(a.width(whole)-before) < 0.6
+            a.event(mut s,ui.engine.EV_UP,x,y)
+            a.event(mut s,ui.engine.EV_MOVE,x+200.0,y)
+            assert !on_grip(a.w)
+        }
+    }
+}

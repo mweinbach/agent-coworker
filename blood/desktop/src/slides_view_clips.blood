@@ -118,7 +118,7 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
     if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
     let scale = win.ui_scale().to_f64()
     if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
-    win.set_cursor(s.slides.pointer)
+    if s.marks.pointer != .ResizeEW { win.set_cursor(s.slides.pointer) }
     if std.mem.take(mut s.slides.clip.write) is .Some(text) {
         if win.clipboard_write(text) { s.slides.clip.text = text } else { s.slides.error = "The system clipboard is unavailable." }
         changed = true

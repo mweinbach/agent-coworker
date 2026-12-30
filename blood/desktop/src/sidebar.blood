@@ -47,10 +47,18 @@ fn sliding(mut v: ui.View<Msg>, moves: bool) -> ui.StyleId { if moves { v.style(
 /// Where the buttons of the sidebar begin.
 fn corner_start() -> f32 { 8.0+controls_gap(8.0) }
 
-/// The strip that drags the edge of a column.
+/// The strip that drags the edge of a column. The pointer tells what it does, see [[on_grip]].
 fn grip(mut v: ui.View<Msg>, p: Paint) -> ui.Box {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.accent.with_alpha(0.35)), pressed_bg: .Some(p.accent.with_alpha(0.5)) })
-    ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, style }
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hairline), pressed_bg: .Some(p.edge) })
+    ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, style }
+}
+
+/// Whether the pointer is on the edge of a column, or drags one.
+fn on_grip(w: ui.Scene<Msg>) -> bool {
+    let id = if w.pressed().is_none() { w.hovered() } else { w.pressed() }
+    if id.is_none() { return false }
+    for column in ["side","rail"] { if id == in_window("shell").child(column).child("edge").child("resize") { return true } }
+    false
 }
 
 fn sidebar_history(s: State, mut v: ui.View<Msg>, p: Paint) {

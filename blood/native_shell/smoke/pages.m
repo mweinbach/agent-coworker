@@ -1,6 +1,7 @@
 // Puts a page in a window as the desktop does, and checks what `blood test` can't: that it loads, tells its height, stays
 // where it is put, and leaves the wheel to what lies below it. Also that the buttons of a window follow the interface. Takes the port of server.py.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 #include "../src/c/shell.h"
 
@@ -104,6 +105,89 @@ static void check_buttons(void) {
     [win close];
 }
 
+// The mouse, at a place on the screen.
+static void mouse(NSWindow *win, NSEventType type, NSPoint at, NSInteger clicks) {
+    NSPoint inside = [win convertPointFromScreen:at];
+    [NSApp postEvent:[NSEvent mouseEventWithType:type location:inside modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1] atStart:NO];
+}
+
+// Runs the app until it has nothing to do. Says how long its longest event took, in seconds.
+// Somebody who moves the real mouse, whose button is up, would end the drags of this test.
+static double settle(void) {
+    double most = 0;
+    for (NSEvent *event; (event = [NSApp nextEventMatchingMask:NSEventMaskAny & ~NSEventMaskMouseMoved untilDate:[NSDate dateWithTimeIntervalSinceNow:0.1] inMode:NSDefaultRunLoopMode dequeue:YES]);) {
+        NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+        [NSApp sendEvent:event];
+        most = MAX(most, NSProcessInfo.processInfo.systemUptime - start);
+    }
+    return most;
+}
+
+static double seen_width(NSWindow *win) {
+    NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)win.windowNumber));
+    return [all.firstObject[(id)kCGWindowBounds][@"Width"] doubleValue];
+}
+
+// A window follows the mouse that drags its edge, between the turns of the app.
+static void check_edges(void) {
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    NSRect usual = NSMakeRect(300, 300, 500, 300);
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:usual styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.contentMinSize = NSMakeSize(320, 200);
+    win.contentView = [NSView new];
+    NSView *ground = [[NSView alloc] initWithFrame:win.contentView.bounds];
+    ground.wantsLayer = YES;
+    ground.layer.opaque = YES;
+    ground.layer.backgroundColor = NSColor.blackColor.CGColor;
+    [win.contentView addSubview:ground];
+    Shell *shell = [Shell new];
+    shell.shellHandle = 7;
+    win.delegate = shell;
+    [win makeKeyAndOrderFront:nil];
+    check(cowork_shell_adopt(7, 3, NULL, 0) == 1, @"a window with edges is known");
+    cowork_shell_ground(3, 0x262624);
+    const CGFloat *parts = CGColorGetComponents(ground.layer.backgroundColor);
+    check(lround(parts[0] * 255) == 0x26 && lround(parts[2] * 255) == 0x24, @"its ground has the colour of the interface");
+    struct { NSPoint at, by; NSRect to; const char *what; } drags[] = {
+        { { 799.5, 450 }, { 60, 40 }, { { 300, 300 }, { 560, 300 } }, "the right edge" },
+        { { 300.5, 450 }, { -60, 40 }, { { 240, 300 }, { 560, 300 } }, "the left edge" },
+        { { 550, 300.5 }, { 30, -50 }, { { 300, 250 }, { 500, 350 } }, "the bottom edge" },
+        { { 796, 304 }, { 40, -30 }, { { 300, 270 }, { 540, 330 } }, "a corner" },
+        { { 799.5, 450 }, { -400, 0 }, { { 300, 300 }, { 320, 300 } }, "and no edge past the smallest size, which" },
+    };
+    for (size_t i = 0; i < sizeof drags / sizeof *drags; i++) {
+        [win setFrame:usual display:YES];
+        settle();
+        NSPoint from = drags[i].at, by = drags[i].by;
+        mouse(win, NSEventTypeLeftMouseDown, from, 1);
+        double longest = settle();
+        BOOL still = NSEqualRects(win.frame, usual);
+        // AppKit begins its loop with the first steps, and drops those that wait by then.
+        for (int k = 1; k <= 10; k++) {
+            mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x + by.x * k / 10, from.y + by.y * k / 10), 1);
+            longest = MAX(longest, settle());
+        }
+        if (i == 0) check(seen_width(win) == 500, @"a new size waits for its picture");
+        cowork_shell_resized();
+        [CATransaction flush];
+        if (i == 0) { usleep(50000); check(seen_width(win) == 560, @"and shows with it"); }
+        BOOL there = NSEqualRects(win.frame, drags[i].to);
+        mouse(win, NSEventTypeLeftMouseUp, NSMakePoint(from.x + by.x, from.y + by.y), 1);
+        settle();
+        cowork_shell_resized();
+        mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x, from.y), 1);
+        settle();
+        cowork_shell_resized();
+        if (!there || !still) printf("frame %s\n", NSStringFromRect(win.frame).UTF8String);
+        check(still && there && NSEqualRects(win.frame, drags[i].to), [NSString stringWithFormat:@"the mouse drags %s", drags[i].what]);
+        check(longest < 0.2, [NSString stringWithFormat:@"without holding up the app (%.0f ms)", longest * 1000]);
+    }
+    cowork_shell_forget(3);
+    [win close];
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) return 2;
@@ -162,6 +246,7 @@ int main(int argc, char **argv) {
         cowork_shell_forget(1);
         check(win.contentView.subviews.count == 1, @"a window that goes takes its pages along");
         check_buttons();
+        check_edges();
     }
     @autoreleasepool {
         NSData *photo = argc > 2 ? [NSData dataWithContentsOfFile:@(argv[2])] : nil;

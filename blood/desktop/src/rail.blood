@@ -305,7 +305,9 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bo
         }
         if !over && seen == width {
             v.row("edge",ui.Box { h: .Fill }) { mut v =>
-                v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(if e.kind is .End | .Cancel { .Chrome(.WidthDone) } else { .Rail(.Width(width-e.dx)) }) } }
+                // The column reaches from its edge to the end of the window. `e.rect` is where the edge was when the drag began.
+                let window = v.width()
+                v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(if e.kind is .End | .Cancel { .Chrome(.WidthDone) } else { .Rail(.Width(window-e.rect.x-e.dx)) }) } }
             }
         }
     }

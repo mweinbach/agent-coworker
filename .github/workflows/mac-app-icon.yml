@@ -1,0 +1,93 @@
+name: Mac app icon
+
+# Compiles the Icon Composer icon, which only a Mac can, and shows how macOS draws it in the light and the dark icon style.
+# Download the artifact and commit its Assets.car and Assets.car.sources to crates/cowork-desktop/packaging/icons.
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore:
+      - main
+      - testing
+    paths:
+      - crates/cowork-desktop/packaging/icons/AppIcon.icon/**
+      - scripts/compile_mac_icon.sh
+      - .github/workflows/mac-app-icon.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-app-icon-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: Compile
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile
+        run: |
+          sw_vers
+          xcodebuild -version
+          scripts/compile_mac_icon.sh
+          mkdir -p out
+          cp crates/cowork-desktop/packaging/icons/Assets.car{,.sources} out/
+
+      - name: Draw every style
+        run: |
+          tool="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+          for style in Default Dark TintedLight TintedDark ClearLight ClearDark; do
+            "$tool" crates/cowork-desktop/packaging/icons/AppIcon.icon --export-image --output-file "out/$style.png" \
+              --platform macOS --rendition "$style" --width 512 --height 512 --scale 1
+          done
+
+      - name: Show it in the Dock and in Finder
+        run: |
+          app="$HOME/Applications/Cowork Icon.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp crates/cowork-desktop/packaging/icons/{Assets.car,icon.icns} "$app/Contents/Resources/"
+          cat > main.swift <<'SWIFT'
+          import AppKit
+          let app = NSApplication.shared
+          app.setActivationPolicy(.regular)
+          app.run()
+          SWIFT
+          swiftc main.swift -o "$app/Contents/MacOS/Icon"
+          plist="$app/Contents/Info.plist"
+          for pair in CFBundleIdentifier=com.cowork.icon-check CFBundleName="Cowork Icon" CFBundleExecutable=Icon \
+            CFBundlePackageType=APPL CFBundleIconFile=icon.icns CFBundleIconName=AppIcon; do
+            plutil -create xml1 "$plist.new" 2>/dev/null || true
+            [ -f "$plist" ] || mv "$plist.new" "$plist"
+            plutil -replace "${pair%%=*}" -string "${pair#*=}" "$plist"
+          done
+          rm -f "$plist.new"
+          codesign --force --sign - "$app"
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+          shoot() {
+            killall Dock Finder 2>/dev/null || true
+            sleep 4
+            open "$app"
+            open "$HOME/Applications"
+            sleep 6
+            screencapture -x "out/screen-$1.png" || true
+            killall Icon 2>/dev/null || true
+          }
+          shoot system-light-style-default
+          osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' || true
+          shoot system-dark-style-default
+          defaults write -g AppleIconAppearanceTheme -string RegularAutomatic
+          shoot system-dark-style-auto
+          osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' || true
+          shoot system-light-style-auto
+          defaults read -g | grep -i -E 'Appear|InterfaceStyle' || true
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-app-icon
+          path: out

@@ -184,10 +184,62 @@ def ico() -> bytes:
     return head + b"".join(pictures)
 
 
+def apple(look: Look) -> dict[str, dict[str, str]]:
+    """The colors as the fills of an Icon Composer document."""
+
+    def fill(color: str | None) -> dict[str, str]:
+        parts = [int((color or "#000000")[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        return {"solid": "srgb:" + ",".join(f"{part:.5f}" for part in (*parts, 1))}
+
+    return {name: fill(getattr(look, name)) for name in Look._fields}
+
+
+def icon_composer() -> None:
+    """The icon of macOS 26 and later in Apple's own format, which follows the light and dark icon style of the system.
+
+    `scripts/compile_mac_icon.sh` turns it into the Assets.car that goes into the app.
+    """
+    folder = DESKTOP / "AppIcon.icon"
+    m = FULL
+    r = m.radius
+    shapes = {
+        "person": f'<path d="M{m.left} {m.top}a{r} {r} 0 0 1 {2 * r} 0z"/>',
+        "desk": f'<rect x="{m.left}" y="{m.bar[0]}" width="{m.right - m.left}" height="{m.bar[1] - m.bar[0]}"'
+        f' rx="{m.corner}"/>',
+        "agent": f'<path d="M{m.right - 2 * r} {m.bottom}a{r} {r} 0 0 0 {2 * r} 0z"/>',
+    }
+    light, dark = apple(LIGHT), apple(DARK)
+
+    def fills(name: str) -> list[dict[str, object]]:
+        return [{"value": light[name]}, {"appearance": "dark", "value": dark[name]}]
+
+    (folder / "Assets").mkdir(parents=True, exist_ok=True)
+    layers = []
+    for name, shape in shapes.items():
+        (folder / f"Assets/{name}.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {m.side} {m.side}" width="{m.side}"'
+            f' height="{m.side}">{shape}</svg>\n'
+        )
+        layers.append({"fill-specializations": fills(name), "glass": True, "image-name": f"{name}.svg", "name": name})
+    document = {
+        "fill-specializations": fills("ground"),
+        "groups": [
+            {
+                "layers": layers,
+                "shadow": {"kind": "neutral", "opacity": 0.5},
+                "translucency": {"enabled": False, "value": 0.5},
+            }
+        ],
+        "supported-platforms": {"squares": ["macOS"]},
+    }
+    (folder / "icon.json").write_text(json.dumps(document, indent=2) + "\n")
+
+
 def desktop() -> None:
     write(DESKTOP / "icon.png", draw(1024, DARK))
     (DESKTOP / "icon.icns").write_bytes(icns())
     (DESKTOP / "icon.ico").write_bytes(ico())
+    icon_composer()
 
 
 def ios() -> None:

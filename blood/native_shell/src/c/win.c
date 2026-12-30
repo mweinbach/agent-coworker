@@ -144,7 +144,7 @@ static HICON drawn_icon(int side, Paint paint) {
     return icon;
 }
 
-// The caramel of the app's icon shows on a light and on a dark taskbar.
+// One color, as this small three blur. Caramel shows on a light and on a dark taskbar.
 static uint32_t tray_pixel(int side, int x, int y) {
     return (uint32_t)cowork_mark((size_t)side, (size_t)x, (size_t)y) << 24 | 0xD39261;
 }

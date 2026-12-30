@@ -43,7 +43,7 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "monochromeImage": "./assets/adaptive-icon-mono.png",
-        "backgroundColor": "#d39261"
+        "backgroundColor": "#1f1913"
       },
       "permissions": ["android.permission.CAMERA"]
     },

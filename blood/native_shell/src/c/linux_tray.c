@@ -37,7 +37,7 @@ static void variant(DBusMessageIter *to, int type, const void *value) {
 
 static void variant_text(DBusMessageIter *to, const char *text) { variant(to, DBUS_TYPE_STRING, &text); }
 
-// Sizes for a normal and a sharp panel, in the caramel of the app's icon, which shows on light and dark panels.
+// Sizes for a normal and a sharp panel, in caramel, which shows on light and dark panels.
 static void variant_picture(DBusMessageIter *to) {
     static const int sides[] = { 22, 44 };
     DBusMessageIter in, list;

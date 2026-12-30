@@ -25,22 +25,27 @@ static inline uint8_t cowork_mark(size_t size, size_t px, size_t py) {
 }
 
 // A pixel of the app's icon as 0xAARRGGBB, drawn like `assets/logo/logo.svg` on its tile of 1024 by 1024.
+// Up to 32 pixels the mark is larger, with a slimmer desk and wider gaps, as in `scripts/make_app_icons.py`.
 static inline uint32_t cowork_app_icon(size_t size, size_t px, size_t py) {
-    int tile = 0, dark = 0, light = 0;
+    int tile = 0, person = 0, desk = 0, agent = 0;
     float step = 1024.0f / (float)size;
+    bool tiny = size <= 32;
+    float left = tiny ? 148 : 192, right = 1024 - left, radius = tiny ? 180 : 162;
+    float top = tiny ? 384 : 406, bottom = 1024 - top, high = tiny ? 448 : 440, low = 1024 - high;
     for (int i = 0; i < 16; i++) {
         float x = ((float)px + ((float)(i % 4) + 0.5f) / 4) * step, y = ((float)py + ((float)(i / 4) + 0.5f) / 4) * step;
         float cx = x < 232 ? 232 - x : x > 792 ? x - 792 : 0, cy = y < 232 ? 232 - y : y > 792 ? y - 792 : 0;
         if (cx * cx + cy * cy > 232 * 232) continue;
         tile++;
-        float above = (x - 354) * (x - 354) + (y - 406) * (y - 406), below = (x - 670) * (x - 670) + (y - 618) * (y - 618);
-        if ((y <= 406 && above <= 162 * 162) || (x >= 192 && x <= 832 && y >= 440 && y <= 584)) dark++;
-        else if (y >= 618 && below <= 162 * 162) light++;
+        float ax = x - left - radius, ay = y - top, bx = x - right + radius, by = y - bottom;
+        if (ay <= 0 && ax * ax + ay * ay <= radius * radius) person++;
+        else if (x >= left && x <= right && y >= high && y <= low) desk++;
+        else if (by >= 0 && bx * bx + by * by <= radius * radius) agent++;
     }
     if (!tile) return 0;
-    int plain = tile - dark - light;
-    uint32_t r = (uint32_t)((plain * 0xD3 + dark * 0x2F + light * 0xFA) / tile);
-    uint32_t g = (uint32_t)((plain * 0x92 + dark * 0x23 + light * 0xF5) / tile);
-    uint32_t b = (uint32_t)((plain * 0x61 + dark * 0x18 + light * 0xEE) / tile);
+    int plain = tile - person - desk - agent;
+    uint32_t r = (uint32_t)((plain * 0x1F + person * 0x3A + desk * 0xF6 + agent * 0xE0) / tile);
+    uint32_t g = (uint32_t)((plain * 0x19 + person * 0x8C + desk * 0xEC + agent * 0xA0) / tile);
+    uint32_t b = (uint32_t)((plain * 0x13 + person * 0x9B + desk * 0xE0 + agent * 0x70) / tile);
     return (uint32_t)(tile * 255 / 16) << 24 | r << 16 | g << 8 | b;
 }

@@ -88,9 +88,10 @@ priv fn spawn_args(ctx: tool_core.Context, args: std.json.Value) -> std.json.Val
     let fork = args.get_view("forkContext") is .Some(.Bool { value: true })
     let mode = (loose.string_at(args, "contextMode") ?? if fork { "full" } else { "none" }).trim()
     if fork && mode != "full" { fail tool_core.error("forkContext=true conflicts with contextMode!='full'.") }
-    clean = put(clean, "contextMode", loose.text(mode))
     let brief = (loose.string_at(args, "briefing") ?? "").trim()
-    if mode == "brief" && brief == "" { fail tool_core.error("spawnAgent requires a non-empty 'briefing' when contextMode is 'brief'.") }
+    // Rust refuses this. Models put all of it in the message, and would only have to send it again.
+    if mode == "brief" && brief == "" { mode = "none" }
+    clean = put(clean, "contextMode", loose.text(mode))
     if args.get_view("briefing").is_some() {
         clean = put(clean, "briefing", if brief.is_empty() { .Null } else { loose.text(brief) })
     }

@@ -5,6 +5,8 @@
 /// without these facilities can use [[NoAgents]] and [[NoThreads]] and omit their definitions.
 ///
 /// Different from Rust on purpose:
+/// - `spawnAgent` with `contextMode: "brief"` and no briefing starts the child with the message alone. Rust refuses it.
+/// - The descriptions of `spawnAgent` and `waitForAgent` also say what the reading roles can't do and which ids to pass.
 /// - Dispatch rechecks the root, scope, tool allowlist and role even for direct agent calls. A child
 ///   gets the parent's sandbox as a ceiling, including when the parent has no network.
 /// - The combined thread tool checks the selected action's required arguments, role grant and

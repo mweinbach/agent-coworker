@@ -139,17 +139,19 @@ priv fn real_path(path: str) -> str {
     p
 }
 
-/// Codex has tools of its own for these. `read`, `glob` and `grep` stay ours in a child agent, because Codex
-/// would read outside of its paths.
+/// Codex has tools of its own for these. It reads files with its shell, so `read`, `glob` and `grep` stay ours in a turn
+/// without one, such as that of a child agent that may only read, and in a child agent with paths of its own, because Codex
+/// would read outside of them.
 priv const CODEX_HAS: [str; 5] = ["bash", "write", "edit", "webFetch", "web_fetch"]
-priv const CODEX_READS: [str; 3] = ["read", "glob", "grep"]
+const CODEX_READS: [str; 3] = ["read", "glob", "grep"]
 
 /// Our tools that go to Codex.
 fn tools_for(request: inference.StepRequest, scoped: bool) -> Vec<inference.ToolDefinition> {
     if has_no_tools(request) { return [] }
     let out: Vec<inference.ToolDefinition> = []
+    let codex_reads = !scoped && allows(request.allowed_tools, SHELL_TOOLS)
     for t in request.tools {
-        if config_core.one_of(t.name, CODEX_HAS) || (!scoped && config_core.one_of(t.name, CODEX_READS)) || !allows(request.allowed_tools, [t.name.clone()]) { continue }
+        if config_core.one_of(t.name, CODEX_HAS) || (codex_reads && config_core.one_of(t.name, CODEX_READS)) || !allows(request.allowed_tools, [t.name.clone()]) { continue }
         out.push(t.clone())
     }
     out

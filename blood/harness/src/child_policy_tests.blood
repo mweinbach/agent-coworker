@@ -41,6 +41,16 @@ test "child roles and workspace limits can only narrow the turn's grants" {
         apply_child_rules(job,mut ctx)?
         assert ctx.read_only && ctx.policy is .ReadOnly { .. }
         assert ctx.allowed_tools == .Some(["read"])
+        // Nobody limits the parent here. Documents follow the files that the role may read or change.
+        for (role,edits) in [("research",false),("reviewer",false),("explorer",false),("worker",true)] {
+            let free = tool_core.Context.local(home.cwd,home.root)
+            free.session_id = "child"
+            job.record.data.role = .Some(role.clone())
+            apply_child_rules(job,mut free)?
+            let .Some(names) = free.allowed_tools else { assert false; return }
+            for name in ["read","doc_read","sheet_read","slides_read","pdf_text"] { assert names.contains(name) }
+            assert names.contains("doc_edit") == edits && names.contains("pdf_pages") == edits && !names.contains("spawnAgent")
+        }
         job.record.data.role = .Some("unknown")
         assert (try apply_child_rules(job,mut ctx)).is_err()
         job.record.data.role = .Some("worker")

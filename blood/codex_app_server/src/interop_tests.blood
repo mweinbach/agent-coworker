@@ -53,7 +53,11 @@ priv fn as_rust(sent: std.json.Value) -> std.json.Value {
         let said = (text.as_str() ?? "").replace("`AskUserQuestion` tool.", "`AskUserQuestion` tool directly.")
         said = said.replace("sandboxing, and approvals for this turn.", "sandboxing, approvals, and native web search/fetch for this turn.")
         said = said.replace("for local files and commands.", "for local files, commands, and web access.")
-        for line in [SEARCH_IS_OURS, SEARCH_IS_OFF, ABOUT_PICTURES] { said = said.replace("${line}\n", "") }
+        // Without a shell, Rust still sends the model to one.
+        for start in [NO_SHELL, NO_TOOLS_TO_READ] {
+            said = said.replace(start, "Codex app-server handles shell, filesystem, sandboxing, approvals, and native web search/fetch for this turn.\nUse Codex-native tools for local files, commands, and web access.")
+        }
+        for line in [WEB_IS_CODEX, SEARCH_IS_OURS, SEARCH_IS_OFF, ABOUT_PICTURES, ABOUT_JSON] { said = said.replace("${line}\n", "") }
         all.insert("developerInstructions", loose.text(said))
     }
     config.insert("features", config_core.object_value(features))
@@ -76,6 +80,10 @@ priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
     if loose.value_at(input, "allowed") is .Some(list) { request.allowed_tools = .Some(strs(list)) }
     if loose.value_at(input, "stored") is .Some(stored) { request.continuation = .Some(wire.decode<inference.Continuation>(stored)?) }
     let setup = setup_in(input, "/usr")
+    // Rust doesn't offer these without a shell either, see `lib.blood`.
+    if !allows(request.allowed_tools, SHELL_TOOLS) && !(setup.rights is .Some(r) && !r.target_paths.is_empty()) {
+        request.tools = [t.clone() for t in request.tools if !config_core.one_of(t.name, CODEX_READS)]
+    }
     setup.takes_summary = interop.get(c, "takesSummary").as_bool()
     let plan = Plan.of(request, setup)
 

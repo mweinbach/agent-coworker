@@ -54,7 +54,7 @@ test "all 17 tools have Rust's schemas, ids, descriptions and execution policies
                 if loose.string_at(spec, "name") != .Some(tool.name.clone()) { continue }
                 assert !found
                 found = true
-                assert loose.string_at(spec, "description") == .Some(tool.description.clone())
+                assert loose.string_at(spec, "description") == .Some(tool.description.replace(ABOUT_CHILDREN, "").replace(ABOUT_IDS, ""))
                 assert loose.same(tool.parameters, loose.member(spec, "parameters") ?? .Null)
                 assert spec.get_view("parallel") is .Some(.Bool { value: parallel }) && parallel == parallel_read(tool.name)
                 assert !tool.parameters.is_null()
@@ -173,9 +173,13 @@ test "agent bridge sees only checked names, arguments, scope and the calling par
         let spawned = recorded(ctx, "spawnAgent", r#"{"message":" task ","contextMode":"brief","briefing":"  concise "}"#)?
         assert loose.string_at(spawned, "contextMode") == .Some("brief") && loose.string_at(spawned, "briefing") == .Some("concise")
         assert loose.string_at(recorded(ctx, "spawnAgent", r#"{"message":"m"}"#)?, "contextMode") == .Some("none")
+        // The message alone is enough.
+        for raw in [r#"{"message":"m","contextMode":"brief"}"#, r#"{"message":"m","contextMode":"brief","briefing":" "}"#] {
+            let alone = recorded(ctx, "spawnAgent", raw)?
+            assert loose.string_at(alone, "contextMode") == .Some("none") && loose.text_at(alone, "briefing").is_none()
+        }
         for raw in [
-            r#"{"message":"   "}"#, r#"{"message":"ok","nickname":" "}"#, r#"{"message":"ok","contextMode":"brief"}"#,
-            r#"{"message":"m","contextMode":"brief","briefing":" "}"#, r#"{"message":"m","contextMode":"none","forkContext":true}"#,
+            r#"{"message":"   "}"#, r#"{"message":"ok","nickname":" "}"#, r#"{"message":"m","contextMode":"none","forkContext":true}"#,
             r#"{"message":"ok","targetPaths":[]}"#, r#"{"message":"ok","targetPaths":[false]}"#, r#"{"message":"ok","role":"root"}"#,
         ] { assert rejects(ctx, "spawnAgent", raw)? }
         for (name, raw) in [

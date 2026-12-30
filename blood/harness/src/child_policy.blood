@@ -66,6 +66,16 @@ fn child_scope(home: Home, parent: storage.SessionData, requested: Option<Vec<st
     (.Some(resolved),conf)
 }
 
+/// Who may read files may read documents too, and who may change files may change them. A profile has no names for these. The
+/// tools check paths and roles like those for other files.
+priv const DOCUMENT_READERS: [str; 9] = [
+    "doc_read","doc_render","sheet_read","sheet_render","slides_read","slides_render","pdf_text","pdf_find","pdf_render",
+]
+priv const DOCUMENT_WRITERS: [str; 14] = [
+    "doc_create","doc_edit","sheet_create","sheet_edit","slides_create","slides_edit","office_to_pdf",
+    "pdf_pages","pdf_annotations","pdf_forms","pdf_content","pdf_redact","pdf_document","pdf_export",
+]
+
 priv fn narrowed_tools(ctx: tool_core.Context, role: protocol.AgentRole, profile: Option<protocol.AgentSnapshotProfile>) -> Vec<str> {
     let out: Vec<str> = []
     for name in role_tools(role) {
@@ -75,6 +85,12 @@ priv fn narrowed_tools(ctx: tool_core.Context, role: protocol.AgentRole, profile
         if ctx.read_only && (name is "write" | "edit" | "todoWrite" | "manageMemory") { continue }
         out.push(name.clone())
     }
+    let documents: Vec<str> = []
+    if out.contains("read") {
+        documents.append_cloned(DOCUMENT_READERS.to_vec())
+        if out.contains("write") && out.contains("edit") { documents.append_cloned(DOCUMENT_WRITERS.to_vec()) }
+    }
+    for name in documents { if !(ctx.allowed_tools is .Some(parent) && !parent.contains(name)) { out.push(name.clone()) } }
     out
 }
 

@@ -27,7 +27,7 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
     for g in groups { wired.push(wire_group(g)) }
     Plan {
         config: config_of(request, sandbox.web_search),
-        instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, own),
+        instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, own, allows(request.allowed_tools, SHELL_TOOLS)),
         allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: wired,
         names: [t.name.clone() for t in tools], sandbox, request: request.clone(),
         setup: setup.clone(),

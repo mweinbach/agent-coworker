@@ -31,10 +31,14 @@ fn AgentAction.named(name: str) -> Option<AgentAction> {
     .None
 }
 
+/// Blood says more than Rust here.
+const ABOUT_CHILDREN: str = " The roles explorer, research and reviewer only read: they have no shell and can't change files, so give work that runs commands to a worker. The child sees only 'message', plus 'briefing' with 'brief' or the conversation with 'full'. Returns JSON; its agentId is what the other agent tools take."
+const ABOUT_IDS: str = " agentIds are the agentId values that spawnAgent returned, not nicknames."
+
 fn AgentAction.definition(a: AgentAction) -> inference.ToolDefinition {
     let (about, schema) = match a {
         .Spawn => (
-            "Spawn a collaborative child agent for a well-scoped task. Supports contextMode ('none' | 'brief' | 'full'), targetPaths confinement (which withholds bash), built-in roles, custom profileRef, and model overrides.",
+            "Spawn a collaborative child agent for a well-scoped task. Supports contextMode ('none' | 'brief' | 'full'), targetPaths confinement (which withholds bash), built-in roles, custom profileRef, and model overrides.${ABOUT_CHILDREN}",
             r#"{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":20000},"role":{"type":"string","enum":["default","explorer","research","worker","reviewer"]},"profileRef":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string","enum":["none","minimal","light","low","medium","high","xhigh","max"]},"nickname":{"type":"string"},"taskType":{"type":"string"},"targetPaths":{"type":"array","items":{"type":"string"}},"contextMode":{"type":"string","enum":["none","brief","full"]},"briefing":{"type":"string","maxLength":20000},"includeParentTodos":{"type":"boolean"},"includeHarnessContext":{"type":"boolean"},"forkContext":{"type":"boolean"}},"required":["message"]}"#,
         )
         .List => (
@@ -46,7 +50,7 @@ fn AgentAction.definition(a: AgentAction) -> inference.ToolDefinition {
             r#"{"type":"object","properties":{"agentId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1,"maxLength":20000},"interrupt":{"type":"boolean"}},"required":["agentId","message"]}"#,
         )
         .Wait => (
-            "Wait for one or more child agents to reach terminal states ('any' or 'all'). Set includeFinalMessage=true and/or includeReport=true to retrieve full output and parsed <agent_report>.",
+            "Wait for one or more child agents to reach terminal states ('any' or 'all'). Set includeFinalMessage=true and/or includeReport=true to retrieve full output and parsed <agent_report>.${ABOUT_IDS}",
             r#"{"type":"object","properties":{"agentIds":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"timeoutMs":{"type":"integer","minimum":0,"maximum":300000},"mode":{"type":"string","enum":["any","all"]},"includeFinalMessage":{"type":"boolean"},"includeReport":{"type":"boolean"}},"required":["agentIds"]}"#,
         )
         .Inspect => (

@@ -8,6 +8,13 @@ priv const RUNTIME_HEADING: str = "## Cowork Runtime"
 /// Codex joins the parts of a result into one text for a script.
 priv const ABOUT_PICTURES: str = "In an `exec` script, the result of a Cowork dynamic tool is one string, where each picture is a line that starts with `data:image/`. Only `image()` lets you see it, so show such a result with `for (const line of result.split(\"\\n\")) line.startsWith(\"data:image/\") ? image(line) : text(line)`. Ask for all pages, slides, or ranges you need in one call."
 
+/// Models take it for an object otherwise, and then use an id that isn't there.
+const ABOUT_JSON: str = "A result that is JSON, such as those of `spawnAgent`, `waitForAgent` and `workflow`, is a string in a script too. Use `JSON.parse` before you read its fields."
+/// Instead of the line about Codex's tools for files.
+const NO_SHELL: str = "This turn has no shell. Read local files with the Cowork dynamic tools below, not with MCP resources."
+const NO_TOOLS_TO_READ: str = "This turn has no shell."
+const WEB_IS_CODEX: str = "Codex app-server handles native web search/fetch for this turn."
+
 fn gives_pictures(name: str) -> bool { draws(name) || name is "read" | "html_preview" }
 
 /// Whether the tool is there to draw pages, slides or sheets. `html_render` shows a page to the user.
@@ -17,9 +24,10 @@ fn draws(name: str) -> bool { name.ends_with("_render") && name != "html_render"
 @derive(Copy, Eq)
 enum OwnTools { Off, NoSearch, Search }
 
-/// The system prompt with what is different under Codex in front. `tools` are ours, and those in `groups` are hidden.
+/// The system prompt with what is different under Codex in front. `tools` are ours, and those in `groups` are hidden. `has_shell` is
+/// whether Codex may run commands.
 fn instructions_of(
-    system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, own: OwnTools,
+    system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, own: OwnTools, has_shell: bool,
 ) -> str {
     // It's about our own shell tool.
     let rest = without_section(system, "## Shell Execution Policy")
@@ -29,7 +37,11 @@ fn instructions_of(
     let lines: Vec<str> = [
         "## Codex App-Server Tool Boundary", "",
     ]
-    if own is .Search {
+    if !has_shell {
+        lines.push(if tools.any({ t => t.name == "read" }) { NO_SHELL.clone() } else { NO_TOOLS_TO_READ.clone() })
+        if own is .Search { lines.push(WEB_IS_CODEX.clone()) }
+        else { lines.push(if tools.any({ t => t.name == "webSearch" }) { SEARCH_IS_OURS.clone() } else { SEARCH_IS_OFF.clone() }) }
+    } else if own is .Search {
         lines.push("Codex app-server handles shell, filesystem, sandboxing, approvals, and native web search/fetch for this turn.")
         lines.push("Use Codex-native tools for local files, commands, and web access.")
     } else {
@@ -50,6 +62,7 @@ fn instructions_of(
         lines.push("Use only the listed Cowork dynamic tools for capabilities described in their tool definitions.")
     }
     if tools.any({ t => gives_pictures(t.name) }) { lines.push(ABOUT_PICTURES.clone()) }
+    if tools.any({ t => t.name is "spawnAgent" | "waitForAgent" | "workflow" }) { lines.push(ABOUT_JSON.clone()) }
     if tools.any({ t => inference.asks_user(t.name) }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool.") }
     lines.push("Never call the native `request_user_input` tool, which is unavailable on Cowork's Default-mode turns.")
     if tools.any({ t => codex_name(t.name).starts_with(inference.SERVER_GROUP) }) {

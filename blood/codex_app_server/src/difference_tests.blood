@@ -37,6 +37,20 @@ test "scripts learn how to show pictures when a tool gives some" {
     assert (loose.string_at(loose.items_of(at(thread, "dynamicTools"))[1], "description") ?? "") == "Draws. ${PICTURES_IN_SCRIPT}"
 }
 
+priv fn said_in(r: inference.StepRequest) -> str { loose.string_at(Plan.of(r, SETUP).new_thread(), "developerInstructions") ?? "" }
+
+test "a turn without a shell reads with our tools and is told so" {
+    let names: [str; 5] = ["bash", "read", "glob", "doc_read", "spawnAgent"]
+    let request = asking(.None)
+    request.tools = [inference.ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in names]
+    assert [t.name.clone() for t in tools_for(request, false)] == ["doc_read", "spawnAgent"]
+    assert said_in(request).contains(ABOUT_JSON) && !said_in(request).contains(NO_SHELL)
+    // Such as a child agent that may only read.
+    request.allowed_tools = .Some(["read", "glob", "doc_read"])
+    assert [t.name.clone() for t in tools_for(request, false)] == ["read", "glob", "doc_read"]
+    assert said_in(request).contains(NO_SHELL) && !said_in(request).contains("for local files") && !said_in(request).contains(ABOUT_JSON)
+}
+
 test "only tools of the turn run, and only for this turn" {
     // Without a list of allowed tools.
     let plan = Plan.of(asking(.None), SETUP)

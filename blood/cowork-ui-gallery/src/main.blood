@@ -70,7 +70,7 @@ fn page_about(page: Page) -> str {
         .Feedback => "Badges, dots, notices, tiles, metric cards and empty states.",
         .Rows => "Setting rows, item rows, monograms and wrapped name marks.",
         .Navigation => "Text and icon navigation rows, dividers and hairlines.",
-        .Activity => "Working dots, thinking orbs and the shared spinner.",
+        .Activity => "The working logo, thinking orbs and the shared spinner.",
         .Icons => "The shared Lucide outline set at interface sizes.",
     }
 }

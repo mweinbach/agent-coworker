@@ -18,10 +18,32 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - name: Smoke, three times
+      - name: Smoke
+        run: mkdir -p "$RUNNER_TEMP/out"; blood/native_shell/smoke.sh 2>&1 | tail -20
+      - name: Install the package as a person does
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "$RUNNER_TEMP/out"
-          for n in 1 2 3; do (sleep 60; p=$(pgrep -x pages) && sample $p 1 -file "$RUNNER_TEMP/out/hang$n.sample") >/dev/null 2>&1 & blood/native_shell/smoke.sh 2>&1 | tail -22 | tee "$RUNNER_TEMP/out/smoke$n.txt" || true; kill %% 2>/dev/null || true; done
+          out="$RUNNER_TEMP/out"
+          gh run download 52991586306 -R "$GITHUB_REPOSITORY" -n blood-dev-signed-mac -D "$RUNNER_TEMP/dmg"
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP"/dmg/*.dmg
+          cp -R "$RUNNER_TEMP/image/Cowork Blood.app" /Applications/
+          app="/Applications/Cowork Blood.app"
+          spctl --assess --type execute --verbose "$app" 2>&1; xcrun stapler validate "$app"
+          cat "$app/Contents/Resources/cowork-package.json"; ls -l "$app/Contents/Resources"
+          plutil -p "$app/Contents/Info.plist" | grep -i icon
+          cmp "$app/Contents/Resources/Assets.car" crates/cowork-desktop/packaging/icons/Assets.car
+          shoot() {
+            killall Dock Finder 2>/dev/null || true; sleep 4
+            open "$app"; sleep 10; screencapture -x "$out/$1-app.png"
+            open -R "$app"; sleep 4; screencapture -x "$out/$1-finder.png"
+            pkill -f "Cowork Blood.app/Contents/MacOS/Cowork" || true; sleep 2
+          }
+          shoot light-default
+          osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' || true
+          defaults write -g AppleIconAppearanceTheme -string RegularAutomatic
+          shoot dark-auto
       - uses: actions/upload-artifact@v4
         if: always()
         with:

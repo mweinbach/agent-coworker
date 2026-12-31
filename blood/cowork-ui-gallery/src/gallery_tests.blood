@@ -54,6 +54,10 @@ test "gallery state follows shared controls" {
     assert !s.switch_on
     update(mut s,Msg.Tick(false),mut cmds)
     assert !s.ticked
+    update(mut s,Msg.TickAlt(true),mut cmds)
+    assert s.tick_alt
+    update(mut s,Msg.TickCan(false),mut cmds)
+    assert !s.tick_can
     update(mut s,Msg.Seg(2),mut cmds)
     assert s.choice == 2
     update(mut s,Msg.Search("gamma"),mut cmds)
@@ -66,4 +70,77 @@ test "gallery state follows shared controls" {
     assert s.page == .Buttons
     update(mut s,Msg.Action("Pressed Primary"),mut cmds)
     assert s.last == "Pressed Primary"
+}
+
+test "activity motion advances and holds on pause, reduced motion, and other pages" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = GalleryState { page: .Activity }
+    let p0 = s.phase_s
+    let l0 = s.logo_s
+    advance_gallery_motion(mut s,0.05)
+    assert s.phase_s > p0 && s.logo_s > l0
+
+    s.page = .Theme
+    let p1 = s.phase_s
+    let l1 = s.logo_s
+    advance_gallery_motion(mut s,0.05)
+    assert s.phase_s == p1 && s.logo_s == l1
+    s.page = .Activity
+
+    update(mut s,Msg.TogglePlay,mut cmds)
+    assert !s.playing
+    advance_gallery_motion(mut s,0.05)
+    assert s.phase_s == p1 && s.logo_s == l1
+    update(mut s,Msg.TogglePlay,mut cmds)
+    assert s.playing
+
+    update(mut s,Msg.Lively(false),mut cmds)
+    advance_gallery_motion(mut s,0.05)
+    assert s.phase_s == p1 && s.logo_s == l1
+    update(mut s,Msg.Lively(true),mut cmds)
+
+    advance_gallery_motion(mut s,100.0)
+    assert s.logo_s <= LOGO_STORY_PERIOD
+    s.phase_s = 1.0
+    advance_gallery_motion(mut s,0.0/0.0)
+    assert s.phase_s == 1.0
+
+    s.playing = false
+    s.logo_s = 5.0
+    update(mut s,Msg.ReplayLogo,mut cmds)
+    assert s.logo_s == 0.0 && s.playing
+
+    match logo_story_moment(0.5) { desktop.LogoMoment.Enter(_) => (), _ => assert false }
+    match logo_story_moment(2.5) { desktop.LogoMoment.Drift(_) => (), _ => assert false }
+    match logo_story_moment(7.1) { desktop.LogoMoment.Pop(_) => (), _ => assert false }
+    match logo_story_moment(7.8) { desktop.LogoMoment.Gone => (), _ => assert false }
+    match logo_story_moment(8.5) { desktop.LogoMoment.Enter(t) => assert t > 0.49 && t < 0.51, _ => assert false }
+}
+
+priv fn snap_png(s: GalleryState, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    assert capture(s,1180.0,900.0,path) == 0
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+test "activity snapshots move with live time and stay identical when still" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let temp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+        let dir = host_path.join(temp,"cowork-gallery-motion-${std.sys.Clock.wall().ns}")
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir(dir)? }
+
+        let live_a = snap_png(GalleryState { page: .Activity, phase_s: 0.4, logo_s: 0.8 },host_path.join(dir,"live-a.png"))
+        let live_b = snap_png(GalleryState { page: .Activity, phase_s: 0.9, logo_s: 2.1 },host_path.join(dir,"live-b.png"))
+        assert live_a.len() > 10_000 && live_b.len() > 10_000
+        assert live_a != live_b
+
+        let paused_plane = GalleryState { page: .Activity, phase_s: 0.7, logo_s: 4.1, playing: false }
+        let paused_a = snap_png(paused_plane,host_path.join(dir,"paused-a.png"))
+        let paused_b = snap_png(paused_plane,host_path.join(dir,"paused-b.png"))
+        assert paused_a == paused_b
+
+        let rest_plane = GalleryState { page: .Activity, lively: false }
+        let rest_a = snap_png(rest_plane,host_path.join(dir,"rest-a.png"))
+        let rest_b = snap_png(rest_plane,host_path.join(dir,"rest-b.png"))
+        assert rest_a == rest_b
+    }
 }

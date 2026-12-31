@@ -8,7 +8,7 @@ enum Page { Theme, Type, Buttons, Controls, Inputs, Feedback, Rows, Navigation, 
 @derive(Eq)
 enum Msg {
     Page(Page), Dark(bool), Accent(desktop.Accent), Contrast(bool), Lively(bool),
-    Switch(bool), Seg(u64), Tick(bool), TickCan(bool), Search(str), Name(str), Note(str), Pick, Action(str),
+    Switch(bool), Seg(u64), Tick(bool), TickAlt(bool), TickCan(bool), Search(str), Name(str), Note(str), Pick, Action(str), TogglePlay, ReplayLogo,
 }
 
 struct GalleryState {
@@ -20,7 +20,14 @@ struct GalleryState {
     switch_on: bool = true,
     choice: u64 = 0,
     ticked: bool = true,
+    tick_alt: bool = false,
     tick_can: bool = true,
+    /// Seconds of continuous motion on the Activity page (thinking orbs and the working logo).
+    phase_s: f64 = 0.42,
+    /// Seconds into the 8 s logo story on the Activity page. Starts mid-drift so the mark is already on screen.
+    logo_s: f32 = 2.4,
+    /// Whether live playback is running. Pausing keeps the orbs and logo at their current pose rather than resting.
+    playing: bool = true,
     search: str = "",
     name: str = "Ada Lovelace",
     note: str = "Shared UI kit",
@@ -92,11 +99,14 @@ fn update(mut s: GalleryState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .Switch(on) => { s.switch_on = on; s.last = if on { "Switch: On" } else { "Switch: Off" } }
         .Seg(at) => { s.choice = at; s.last = "Segment: ${at+1}" }
         .Tick(on) => { s.ticked = on; s.last = if on { "Checked" } else { "Unchecked" } }
-        .TickCan(on) => s.tick_can = on,
+        .TickAlt(on) => s.tick_alt = on,
+        .TickCan(on) => { s.tick_can = on; s.last = if on { "Check rows: Enabled" } else { "Check rows: Disabled" } },
         .Search(text) => s.search = move text,
         .Name(text) => s.name = move text,
         .Note(text) => s.note = move text,
         .Pick => { s.pick = (s.pick+1)%PICKS.len(); s.last = "Selected ${PICKS[s.pick]}" }
+        .TogglePlay => { s.playing = !s.playing; s.last = if s.playing { "Motion: Playing" } else { "Motion: Paused" } }
+        .ReplayLogo => { s.logo_s = 0.0; s.playing = true; s.last = "Replayed logo story" }
         .Action(word) => s.last = move word,
     }
 }
@@ -322,16 +332,17 @@ fn controls_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
     })
     showcase(mut v,p,"ticks","Check rows","tick_row and tick share the same square mark for settings, prompts and generated UI.", { mut v, q =>
         v.col("rows",ui.Box { gap: 4.0, max_w: 360.0 }) { mut v =>
-            desktop.tick_row(mut v,q,"one","Checked option",desktop.Flip { on: s.ticked, can: true },Msg.Tick(!s.ticked))
-            desktop.tick_row(mut v,q,"two","Unchecked option",desktop.Flip { on: false, can: true },Msg.Action("Unchecked"))
-            desktop.tick_row(mut v,q,"three","Disabled option",desktop.Flip { on: true, can: false },Msg.Action("Ignored"))
+            desktop.tick_row(mut v,q,"one","Checked option",desktop.Flip { on: s.ticked, can: s.tick_can },Msg.Tick(!s.ticked))
+            desktop.tick_row(mut v,q,"two","Unchecked option",desktop.Flip { on: s.tick_alt, can: s.tick_can },Msg.TickAlt(!s.tick_alt))
+            desktop.tick_row(mut v,q,"three","Disabled (checked)",desktop.Flip { on: true, can: false },Msg.Action("Ignored"))
+            desktop.tick_row(mut v,q,"four","Disabled (unchecked)",desktop.Flip { on: false, can: false },Msg.Action("Ignored"))
         }
         v.row("marks",ui.Box { gap: 16.0, align: .Center }) { mut v =>
             desktop.tick(mut v,q,true)
             desktop.tick(mut v,q,false)
             desktop.caption(mut v,"hint","tick on / off",q.faint,12.0,0,false)
-            desktop.glyph(mut v,q,"can","check","Enable check row",s.tick_can,Msg.TickCan(!s.tick_can))
-            desktop.caption(mut v,"tick-can",if s.tick_can { "Enabled" } else { "Disabled" },q.dim,12.0,0,false)
+            desktop.switch(mut v,q,"can","Enable check rows",s.tick_can,Msg.TickCan(!s.tick_can))
+            desktop.caption(mut v,"tick-can","Enable check rows",q.dim,12.0,0,false)
         }
     })
 }
@@ -490,33 +501,95 @@ fn navigation_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
     })
 }
 
+/// Seconds of one full logo story: the balloon rises through the water and lands (1.7 s), the two halves glide past
+/// each other twice (2 x 2.6 s), they swell and burst (0.66 s), and a short beat passes before the next story (0.44 s).
+const LOGO_STORY_PERIOD: f32 = 8.0
+
+fn logo_period_time(seconds: f32) -> f32 { seconds - LOGO_STORY_PERIOD*std.f32.floor(seconds/LOGO_STORY_PERIOD) }
+
+fn logo_story_moment(seconds: f32) -> desktop.LogoMoment {
+    let t = logo_period_time(seconds)
+    if t < 1.7 { return .Enter(t) }
+    if t < 6.9 { return .Drift(t-1.7) }
+    if t < 7.56 { return .Pop(t-6.9) }
+    .Gone
+}
+
+priv fn logo_story_caption(seconds: f32) -> str {
+    let t = logo_period_time(seconds)
+    if t < 1.7 { return "Rising through the water and landing" }
+    if t < 6.9 { return "Halves trading places (2 rounds)" }
+    if t < 7.56 { return "Swell and burst" }
+    return "Brief pause before the next story"
+}
+
+/// Advances the Activity page clocks. Reduced motion (Lively motion off) or Pause holds them.
+fn advance_gallery_motion(mut s: GalleryState, dt: f64) {
+    if s.page != .Activity || !s.lively || !s.playing { return }
+    if !std.f64.is_finite(dt) || dt <= 0.0 { return }
+    let step = std.num.min(dt,0.1)
+    s.phase_s += step
+    s.logo_s += step.to_f32()
+    if s.logo_s >= LOGO_STORY_PERIOD { s.logo_s -= LOGO_STORY_PERIOD }
+}
+
 fn activity_page(s: GalleryState, mut v: ui.View<Msg>, p: desktop.Paint) {
-    desktop.section_header(mut v,p,"start","Activity", "The shared working indicators and nine thinking orbs.",0.0) { mut v => desktop.nothing(mut v) }
-    showcase(mut v,p,"indicators","Working indicators","working_row, working_logo and the ui.kit spinner.", { mut v, q =>
-        v.row("row",ui.Box { gap: 24.0, align: .Center }) { mut v =>
-            desktop.working_row(mut v,q,"Working")
-            desktop.working_logo(mut v,q,.Rest)
+    desktop.section_header(mut v,p,"start","Activity", "Logo moments in motion, working indicators and moving thinking orbs.",0.0) { mut v => desktop.nothing(mut v) }
+    let work_at: desktop.LogoMoment = if s.lively { .Work(s.phase_s.to_f32()) } else { .Rest }
+    let story_at: desktop.LogoMoment = if s.lively { logo_story_moment(s.logo_s) } else { .Rest }
+    let orb_elapsed: Option<f64> = if s.lively { .Some(s.phase_s) } else { .None }
+    showcase(mut v,p,"indicators","Working indicators","working_row, working_logo and the ui.kit spinner at work, as they run in a live turn.", { mut v, q =>
+        v.row("row",ui.Box { w: .Fill, gap: 36.0, align: .Center }) { mut v =>
+            v.row("a",ui.Box { w: .Fixed { pt: 236.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                desktop.working_row(mut v,q,"Working",work_at)
+                desktop.caption(mut v,"tag","working_row",q.faint,12.0,0,false)
+            }
+            v.row("b",ui.Box { w: .Fixed { pt: 170.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                desktop.working_logo(mut v,q,work_at)
+                desktop.caption(mut v,"tag","working_logo",q.faint,12.0,0,false)
+            }
             v.row("spin",ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 ui.kit.spinner(mut v,"spinner",16.0,q.accent)
-                desktop.caption(mut v,"label","ui.kit.spinner",q.dim,12.0,0,false)
+                desktop.caption(mut v,"label","ui.kit.spinner",q.faint,12.0,0,false)
             }
         }
     })
-    showcase(mut v,p,"logo","The logo, moment by moment","logo_mark: the balloon comes up and lands, the halves trade places, and it pops.", { mut v, q =>
-        v.row("row",ui.Box { h: .Fixed { pt: 76.0 }, gap: 26.0, align: .Center }) { mut v =>
+    showcase(mut v,p,"logo","The logo: live story and stills","Above, one live story from rise to pop. Below, nine fixed moments of logo_mark.", { mut v, q =>
+        v.row("live",ui.Box { h: .Fixed { pt: 92.0 }, gap: 20.0, align: .Center }) { mut v =>
+            v.stack("stage",ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 92.0 }, align: .Center, justify: .Center }) { mut v => desktop.logo_mark(mut v,q,56.0,story_at) }
+            v.col("words",ui.Box { w: .Fixed { pt: 256.0 }, gap: 4.0 }) { mut v =>
+                desktop.caption(mut v,"state",if !s.lively { "Reduced motion: at rest" } else if !s.playing { "Paused for inspection" } else { logo_story_caption(s.logo_s) },q.text,14.0,1,true)
+                desktop.caption(mut v,"hint","Enter 1.7 s · drift 5.2 s · pop 0.66 s · loops",q.faint,12.0,0,false)
+            }
+            desktop.small_button(mut v,q,"replay","rotate-ccw","Replay story",Msg.ReplayLogo)
+            desktop.small_button(mut v,q,"pause",if s.playing { "pause" } else { "play" },if s.playing { "Pause" } else { "Play" },Msg.TogglePlay)
+        }
+        desktop.hairline(mut v,"rule",q)
+        desktop.caption(mut v,"stills-label","Still key moments",q.faint,12.0,0,false)
+        v.row("row",ui.Box { h: .Fixed { pt: 56.0 }, gap: 26.0, align: .Center }) { mut v =>
             let moments: [desktop.LogoMoment; 9] = [.Enter(0.35),.Enter(0.6),.Enter(0.75),.Enter(1.05),.Rest,.Drift(0.7),.Drift(1.3),.Pop(0.19),.Pop(0.28)]
             for i in 0..9 { v.stack("at-$i",ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 } }) { mut v => desktop.logo_mark(mut v,q,40.0,moments[i]) } }
         }
     })
-    showcase(mut v,p,"orbs","Thinking orbs","The resting pose of every orb kind at 20, 32 and 64 points.", { mut v, q =>
+    showcase(mut v,p,"orbs","Thinking orbs","Every orb kind moving at 64, 32 and 20 points. Lively motion off rests them in one pose, as in reduced motion.", { mut v, q =>
+        v.row("controls",ui.Box { h: .Fixed { pt: 32.0 }, gap: 14.0, align: .Center }) { mut v =>
+            desktop.small_button(mut v,q,"toggle-play",if s.playing { "pause" } else { "play" },if s.playing { "Pause orbs" } else { "Play orbs" },Msg.TogglePlay)
+            desktop.caption(mut v,"motion-note",if !s.lively { "Lively motion is off: resting poses" } else if !s.playing { "Frozen at the current moment" } else { "Moving on the window clock" },q.faint,12.0,0,false)
+        }
+        v.row("headers",ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 16.0 }) { mut v =>
+            v.row("kind-head",ui.Box { w: .Fixed { pt: 120.0 } }) { mut v => desktop.caption(mut v,"word","Kind",q.faint,12.0,1,false) }
+            v.row("large-head",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.caption(mut v,"word","64 pt",q.faint,12.0,1,false) }
+            v.row("medium-head",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.caption(mut v,"word","32 pt",q.faint,12.0,1,false) }
+            v.row("inline-head",ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => desktop.caption(mut v,"word","20 pt · with a line of text",q.faint,12.0,1,false) }
+        }
         for (name,kind) in desktop.ORBS {
-            v.row("orb-$name",ui.Box { h: .Fixed { pt: 68.0 }, align: .Center, gap: 16.0 }) { mut v =>
+            v.row("orb-$name",ui.Box { h: .Fixed { pt: 74.0 }, align: .Center, gap: 16.0 }) { mut v =>
                 v.row("label",ui.Box { w: .Fixed { pt: 120.0 } }) { mut v => desktop.caption(mut v,"name",name,q.text,14.0,1,true) }
-                v.row("large",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Large) }
-                v.row("medium",ui.Box { w: .Fixed { pt: 76.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Medium) }
-                v.row("inline",ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                    desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Inline)
-                    desktop.caption(mut v,"size","20 pt",q.faint,12.0,0,false)
+                v.row("large",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Large,orb_elapsed) }
+                v.row("medium",ui.Box { w: .Fixed { pt: 100.0 }, justify: .Center }) { mut v => desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Medium,orb_elapsed) }
+                v.row("inline",ui.Box { w: .Fixed { pt: 170.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    desktop.orb(mut v,q,"orb",kind,desktop.OrbSize.Inline,orb_elapsed)
+                    desktop.caption(mut v,"line",name,q.dim,14.0,0,false)
                 }
             }
         }
@@ -602,7 +675,7 @@ pub fn main() -> u8 {
             let key = args[i]
             i += 1
             if key is "--help" | "-h" {
-                std.sys.Stdio.eprintln("Usage  cowork-ui-gallery [--page NAME] [--theme dark|light] [--snap PNG] [--size WxH]\n       cowork-ui-gallery --list-pages")
+                std.sys.Stdio.eprintln("Usage  cowork-ui-gallery [--page NAME] [--theme dark|light] [--at SECONDS] [--snap PNG] [--size WxH]\n       cowork-ui-gallery --list-pages")
                 return 0
             }
             if key == "--list-pages" {
@@ -618,6 +691,12 @@ pub fn main() -> u8 {
                 }
                 "--theme" => if args[i] is "dark" | "light" { state.dark = args[i] == "dark" } else { std.sys.Stdio.eprintln("Use --theme dark or light."); return 2 }
                 "--snap" => snap = args[i].clone()
+                "--at" => {
+                    let .Ok(secs) = try std.num.parse_f64(args[i]) else { std.sys.Stdio.eprintln("Use seconds for --at."); return 2 }
+                    if !std.f64.is_finite(secs) || secs < 0.0 { std.sys.Stdio.eprintln("Use a non-negative number of seconds for --at."); return 2 }
+                    state.phase_s = secs
+                    state.logo_s = (secs.to_f32()) - LOGO_STORY_PERIOD*std.f32.floor(secs.to_f32()/LOGO_STORY_PERIOD)
+                }
                 "--size" => {
                     let .Ok(pair) = try args[i].split_once("x") else { std.sys.Stdio.eprintln("Use --size WxH."); return 2 }
                     let w = std.num.parse_u64(pair.before) ?? return 2
@@ -634,9 +713,17 @@ pub fn main() -> u8 {
         let r = ui.app.Runner.open<u64,Msg>()
         defer r.close()
         r.set_quit_policy(.LastWindowClosed)
-        r.set_idle_wait_ms(120)
         r.set_fonts(desktop.interface_fonts(gallery_home()))
-        while r.next(mut state,shell_for,draw_window,update) {}
+        let prev_ms = std.sys.Clock.now()/1_000_000
+        while !r.should_exit() {
+            r.set_idle_wait_ms(if state.page == .Activity && state.lively && state.playing { 16 } else { 160 })
+            if !r.next(mut state,shell_for,draw_window,update) { break }
+            let now_ms = std.sys.Clock.now()/1_000_000
+            let dt = if now_ms > prev_ms { (now_ms-prev_ms).to_f64()/1000.0 } else { 0.0 }
+            prev_ms = now_ms
+            advance_gallery_motion(mut state,dt)
+            if state.page == .Activity && state.lively && state.playing { r.invalidate_all() }
+        }
         0
     }
 }

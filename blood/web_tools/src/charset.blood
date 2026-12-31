@@ -12,12 +12,25 @@ fn decode_text(bytes: [u8], mime: str, is_html: bool) -> str {
     if is_html {
         let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), META_BYTES)])
         // Who can read this as single bytes knows that the page isn't UTF-16, whatever it says.
-        if charset_in(head) is .Some(encoding) && !(encoding is .Utf16Le | .Utf16Be) { return code_pages.decode(bytes, encoding) }
+        if charset_of_meta(head) is .Some(encoding) && !(encoding is .Utf16Le | .Utf16Be) { return code_pages.decode(bytes, encoding) }
     }
     std.text.from_utf8_lossy(bytes)
 }
 
-/// What follows the first `charset=` with a name that we know, in a header or in `<meta>`.
+/// The first encoding that a `<meta>` names. Addresses, comments and forms can have the same word in them.
+priv fn charset_of_meta(head: str) -> Option<code_pages.Encoding> {
+    let page = read_page(head)
+    for i in 1..page.nodes.len() {
+        if page.nodes[i].tag != "meta" { continue }
+        if page.attr(i, "charset") is .Some(name) && code_pages.Encoding.of_name(name.trim()) is .Some(encoding) { return .Some(encoding) }
+        if std.text.eq_ignore_ascii_case(page.attr(i, "http-equiv") ?? "", "content-type") && charset_in(page.attr(i, "content") ?? "") is .Some(encoding) {
+            return .Some(encoding)
+        }
+    }
+    .None
+}
+
+/// What follows the first `charset=` with a name that we know, in a content type.
 priv fn charset_in(text: str) -> Option<code_pages.Encoding> {
     let lower = std.text.ascii_lower_str(text)
     let at: u64 = 0

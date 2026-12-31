@@ -11,6 +11,16 @@ test "the text of a page is in the encoding that it or the server names" {
     assert decode_text(page, "text/plain", false).ends_with("\u{fffd}")
 }
 
+test "only a meta tag names the encoding of a page" {
+    let page = std.bytes.of_str("""
+        <!-- charset=utf-16 --><link href="/x?charset=shift_jis"><meta property=og:url content="?charset=koi8-r"><form accept-charset=big5></form>
+        <META content="text/html; charset=windows-1251" http-equiv="Content-Type">
+        """)
+    page.push(0xC4)
+    assert decode_text(page, "text/html", true).trim_end().ends_with("Д")
+    assert decode_text(std.bytes.of_str("<a href='?charset=windows-1252'>é</a>"), "text/html", true).contains("é")
+}
+
 test "without a name that is known, text is UTF-8" {
     assert decode_text(std.bytes.of_str("naïve"), "text/html; charset=nonsense", true) == "naïve"
     assert decode_text(std.bytes.of_str("\u{feff}é"), "text/html; charset=windows-1252", true) == "é"

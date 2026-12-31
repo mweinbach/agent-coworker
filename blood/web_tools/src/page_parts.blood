@@ -28,6 +28,8 @@ const HAS_TABLE: u8 = 4
 const HAS_PRE: u8 = 8
 const HAS_PICTURE: u8 = 16
 const HAS_TITLE: u8 = 32
+/// Rows or cells.
+const HAS_CELL: u8 = 64
 
 fn Parts.has(parts: Parts, node: u64, what: u8) -> bool { parts.holds[node] & what != 0 }
 
@@ -56,6 +58,7 @@ priv fn Parts.count(mut parts: Parts, page: Page, own: [u64]) {
             "table" => HAS_BLOCK | HAS_TABLE
             "pre" => HAS_BLOCK | HAS_PRE
             "img" => HAS_PICTURE
+            "tr" | "td" | "th" => HAS_BLOCK | HAS_CELL
             other => if is_block(other) { HAS_BLOCK } else { 0 }
         }
     }

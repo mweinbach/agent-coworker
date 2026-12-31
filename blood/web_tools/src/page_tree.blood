@@ -194,6 +194,20 @@ priv fn Open.make_room(mut open: Open, page: Page, tag: str) {
     }
 }
 
+/// Whether a cell would be in a table, but in no row of it. Browsers put it in one.
+priv fn Open.needs_row(open: Open, page: Page) -> bool {
+    let i = open.stack.len()
+    while i > 1 {
+        i -= 1
+        match page.nodes[open.stack[i]].tag {
+            "tr" | "td" | "th" => return false
+            "table" | "thead" | "tbody" | "tfoot" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn Open.end_tag(mut open: Open, page: Page, tag: str) {
     if open.over > 0 {
         open.over -= 1
@@ -295,6 +309,9 @@ fn read_page(source: str) -> Page {
             _ => {}
         }
         open.make_room(page, tag)
+        if tag is "td" | "th" && open.needs_row(page) && open.stack.len() < MAX_DEPTH {
+            open.stack.push(page.add(open.stack[open.stack.len() - 1], Node { tag: "tr", from: end, to: end }))
+        }
         let node = page.add(open.stack[open.stack.len() - 1], Node { tag: tag.clone(), from: end, to: at })
         if is_void(tag) { continue }
         if open.stack.len() < MAX_DEPTH { open.stack.push(node) } else { open.over += 1 }

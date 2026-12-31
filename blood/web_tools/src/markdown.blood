@@ -422,6 +422,25 @@ priv fn is_line_number(page: Page, node: u64) -> bool {
     false
 }
 
+/// Some listings are in a table, with the numbers of their lines as a listing in the cell before.
+priv fn is_beside_listing(page: Page, parts: Parts, pre: u64) -> bool {
+    let cell = page.nodes[pre].parent
+    while cell != 0 && page.nodes[cell].tag != "td" { cell = page.nodes[cell].parent }
+    let next = page.nodes[cell].next
+    while next != 0 {
+        if parts.has(next, HAS_PRE) { return true }
+        next = page.nodes[next].next
+    }
+    false
+}
+
+priv fn are_line_numbers(lines: [str]) -> bool {
+    let first = std.num.parse_u64(lines[0].trim()) ?? 0
+    if first == 0 { return false }
+    for i in 0..lines.len() { if (std.num.parse_u64(lines[i].trim()) ?? 0) != first + i { return false } }
+    true
+}
+
 /// The language of a listing, which is in a class of it, of the code in it or of what is around it.
 priv fn language_of(page: Page, pre: u64) -> str {
     let places: Vec<u64> = [pre]
@@ -483,10 +502,7 @@ priv fn Writer.fenced(mut w: Writer, page: Page, parts: Parts, i: u64, name: str
     while lines.len() > 0 && lines[lines.len() - 1].is_empty() { let _ = lines.pop() ?? "" }
     let start: u64 = 0
     while start < lines.len() && lines[start].is_empty() { start += 1 }
-    // Next to some listings is another one, with nothing but the numbers of the lines.
-    let is_numbers = lines.len() > start + 1
-    for line in lines[start..] { if (std.num.parse_u64(line.trim()) ?? 0) == 0 { is_numbers = false } }
-    if start == lines.len() || is_numbers { return }
+    if start == lines.len() || (is_beside_listing(page, parts, i) && are_line_numbers(lines[start..])) { return }
     let code = std.text.join(lines[start..].to_vec(), "\n")
     let ticks = ticks_around(code, 3)
     w.put("$ticks$name\n$code\n$ticks")
@@ -572,8 +588,9 @@ priv fn rows_of(page: Page, parts: Parts, table: u64) -> Vec<u64> {
         if !parts.dropped[at] {
             match page.nodes[at].tag {
                 "tr" => rows.push(at)
-                "thead" | "tbody" | "tfoot" => for row in rows_of(page, parts, at) { rows.push(row) }
-                _ => {}
+                // A form can be around some of the rows.
+                "" | "td" | "th" | "table" | "caption" => {}
+                _ => if parts.has(at, HAS_CELL) { for row in rows_of(page, parts, at) { rows.push(row) } }
             }
         }
         at = page.nodes[at].next
@@ -585,15 +602,39 @@ priv fn cells_of(page: Page, parts: Parts, row: u64) -> Vec<u64> {
     let cells: Vec<u64> = []
     let at = page.nodes[row].first
     while at != 0 {
-        if !parts.dropped[at] && page.nodes[at].tag is "td" | "th" { cells.push(at) }
+        if !parts.dropped[at] {
+            match page.nodes[at].tag {
+                "td" | "th" => cells.push(at)
+                "" | "tr" | "table" | "caption" => {}
+                _ => if parts.has(at, HAS_CELL) { for cell in cells_of(page, parts, at) { cells.push(cell) } }
+            }
+        }
         at = page.nodes[at].next
     }
     cells
 }
 
+/// What is in a table but in none of its cells. Browsers show it before the table.
+priv fn Writer.strays(mut w: Writer, page: Page, parts: Parts, node: u64) {
+    let at = page.nodes[node].first
+    while at != 0 {
+        if !parts.dropped[at] {
+            match page.nodes[at].tag {
+                "td" | "th" | "caption" | "col" | "colgroup" => {}
+                "tr" | "thead" | "tbody" | "tfoot" => w.strays(page, parts, at)
+                "" | "table" => w.node(page, parts, at)
+                _ => if parts.has(at, HAS_CELL) { w.strays(page, parts, at) } else { w.node(page, parts, at) }
+            }
+        }
+        at = page.nodes[at].next
+    }
+}
+
 /// Old pages use tables to put things next to each other. Only a table of data becomes one here.
 priv fn Writer.table(mut w: Writer, page: Page, parts: Parts, table: u64) {
     if w.inline > 0 { return w.children(page, parts, table) }
+    w.end_line(2)
+    w.strays(page, parts, table)
     w.end_line(2)
     let rows = rows_of(page, parts, table)
     let has_names = false

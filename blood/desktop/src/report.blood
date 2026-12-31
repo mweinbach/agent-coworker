@@ -93,16 +93,7 @@ fn picture_in(v: std.json.Value) -> Picture {
 }
 
 fn card_style(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.edge), border_w: 1.0 })
-}
-
-/// A square in the colour of a state, with its icon.
-fn hue_tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str, h: Hue) {
-    let style = v.style(ui.Style { bg: .Some(p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 })), radius: 8.0 })
-    v.row(key,ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        symbol(mut v,"icon",name,19.0,hue(p,h))
-    }
+    outlined_surface(mut v,p,p.bg,p.edge,12.0)
 }
 
 /// Text inside a card has no actions of its own.
@@ -117,7 +108,7 @@ fn report_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: 
             v.col("card",ui.Box { style }) { mut v =>
                 if title != "" || subtitle != "" {
                     v.row("head",ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
-                        hue_tile(mut v,q,"tile",hue_icon(h),h)
+                        tile(mut v,q,"tile",hue_icon(h),h)
                         v.col("words",ui.Box { gap: 2.0 }) { mut v =>
                             if title != "" { passage(mut v,"title",title,Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text }); v.describe_heading() }
                             if subtitle != "" { passage(mut v,"subtitle",subtitle,Type { size: 13.0, height: 18.0, ink: q.dim }) }

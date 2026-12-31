@@ -1,0 +1,14 @@
+/// Cowork's shared desktop UI kit: theme tokens, typography, icons and reusable controls.
+/// Every desktop screen and the cowork-ui-gallery depend on this package instead of
+/// reimplementing buttons, fields, toggles, badges, cards and rows.
+Package {
+    name: "desktop_kit"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "host_path" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

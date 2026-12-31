@@ -4,16 +4,6 @@
 /// run of one style in a line becomes a node. A paragraph in one style stays one node.
 namespace desktop
 
-/// How a text is set.
-@derive(Copy)
-struct Type { size: f32 = 15.0, height: f32 = 22.4, face: u8 = 0, ink: ui.Color }
-
-fn Paint.body(p: Paint) -> Type { Type { ink: p.text } }
-/// The smaller text of cards and thoughts.
-fn Paint.small(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 21.0, ink } }
-
-fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_height: false, ..font(t.size,t.face) } }
-
 /// A paragraph in one style. macOS draws wrapped text with the pitch of the font, whatever the line height says, so the
 /// box must not measure with it. Where the width is known, [[set_text]] has the right pitch.
 fn passage(mut v: ui.View<Msg>, key: str, text: str, t: Type) {

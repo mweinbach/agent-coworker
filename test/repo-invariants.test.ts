@@ -312,6 +312,94 @@ describe("repository architecture and config invariants", () => {
     expect(portPlans).toEqual([]);
   });
 
+  test("Blood shared UI primitives live in desktop_kit, not per-screen copies", () => {
+    const shared = new Set([
+      "action",
+      "action_off",
+      "action_icon",
+      "press",
+      "glyph",
+      "glyph_off",
+      "glyph_sized",
+      "glyph_sized_with",
+      "small_glyph",
+      "small_glyph_with",
+      "quiet_button",
+      "small_button",
+      "badge",
+      "dot",
+      "tile",
+      "switch",
+      "limited_switch",
+      "segments",
+      "tick",
+      "tick_row",
+      "monogram",
+      "name_flow",
+      "item_row",
+      "setting",
+      "section_header",
+      "notice",
+      "empty_state",
+      "empty_within",
+      "stat_tile",
+      "page_text",
+      "middle_text",
+      "search_text",
+      "text_entry",
+      "choice_trigger",
+      "choice_trigger_with",
+      "floating",
+      "backdrop",
+      "surface",
+      "outlined_surface",
+      "hairline",
+      "divider",
+      "page_note",
+      "nav",
+      "nav_icon",
+      "wrapped_lines",
+      "working_logo",
+      "logo_mark",
+      "working_row",
+      "orb",
+    ]);
+    const roots = ["blood/desktop/src", "blood/cowork-ui-gallery/src"];
+    const offenders: string[] = [];
+    const walk = (rel: string) => {
+      const abs = path.join(REPO_ROOT, rel);
+      if (!fs.existsSync(abs)) return;
+      for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+        const child = `${rel}/${entry.name}`;
+        if (entry.isDirectory()) {
+          walk(child);
+          continue;
+        }
+        if (!entry.name.endsWith(".blood") || entry.name.endsWith("_tests.blood")) continue;
+        for (const [idx, line] of fs
+          .readFileSync(path.join(REPO_ROOT, child), "utf8")
+          .split("\n")
+          .entries()) {
+          const match = line.match(
+            /^(?:pub\s+)?(?:priv\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(/,
+          );
+          if (match && shared.has(match[1]))
+            offenders.push(`${child}:${idx + 1} defines ${match[1]}`);
+        }
+      }
+    };
+    for (const root of roots) walk(root);
+    expect(offenders).toEqual([]);
+    for (const rel of [
+      "blood/desktop_kit/package.blood",
+      "blood/desktop_kit/src/theme.blood",
+      "blood/desktop_kit/src/controls.blood",
+      "blood/cowork-ui-gallery/package.blood",
+    ]) {
+      expect(fs.existsSync(path.join(REPO_ROOT, rel))).toBe(true);
+    }
+  });
+
   test("Blood tests outside desktop live in dedicated test files to avoid caller widening", () => {
     // Passing a non-test `.blood` file to `blood test` runs 1-hop callers across downstream
     // packages (`scope=local`), pulling heavy packages like `desktop`, `delivery`, or

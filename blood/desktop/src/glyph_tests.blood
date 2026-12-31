@@ -94,3 +94,30 @@ test "the balloon comes up once in a turn and pops when the words come" {
         assert !s.glyph.moves
     }
 }
+
+test "the balloon also pops when the last step was not drawn yet, and the finished line keeps its room meanwhile" {
+    provide { ui.WindowHost } {
+        let s = fixture("activity")
+        let a = Pane.new(s)
+        let _ = s.tend_glyph(a.w,10_000)
+        s.glyph.group = .Some(7)
+        // The feed has a row that no picture has shown.
+        let blank = ui.Scene.open<Msg>(4096,1280.0,820.0)
+        let _ = s.tend_glyph(a.w,12_000)
+        s.glyph.group = .Some(7)
+        assert s.tend_glyph(blank,12_016)
+        assert s.glyph.last.is_some()
+        s.running = ""
+        assert s.tend_glyph(blank,12_032)
+        assert s.glyph.pop == 12_032 && s.glyph_room(7) == GLYPH_ROOM && s.glyph_room(8) == 0.0
+        let _ = s.tend_glyph(blank,12_600)
+        assert s.glyph_room(7) < GLYPH_ROOM/2.0
+        // What has been out of sight for longer leaves without a pop.
+        s = fixture("activity")
+        let _ = s.tend_glyph(a.w,20_000)
+        let _ = s.tend_glyph(blank,22_000)
+        s.running = ""
+        let _ = s.tend_glyph(blank,22_016)
+        assert s.glyph.pop == 0
+    }
+}

@@ -1,0 +1,13 @@
+/// Activity indicators shared by the chat, scene runner and gallery.
+namespace desktop
+
+/// The logo at work, in the size of a line.
+fn working_logo<Msg>(mut v: ui.View<Msg>, p: Paint, at: LogoMoment) { logo_mark(mut v,p,20.0,at) }
+
+/// Before the first step or word of an answer.
+fn working_row<Msg>(mut v: ui.View<Msg>, p: Paint, about: str, at: LogoMoment = .Rest) {
+    v.row("working",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        working_logo(mut v,p,at)
+        caption(mut v,"word",about,p.dim,15.0,0,false)
+    }
+}

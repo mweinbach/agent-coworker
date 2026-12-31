@@ -59,26 +59,6 @@ fn select_box(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, opt
     }
 }
 
-/// A box to tick, with its name.
-fn tick_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
-    let on = state.on
-    let enabled = state.can
-    let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
-    v.row(key,ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: hover, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
-        if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
-        tick(mut v,p,on)
-        caption(mut v,"label",label,p.text,13.0,0,true)
-    }
-}
-
-fn tick(mut v: ui.View<Msg>, p: Paint, on: bool) {
-    let style = v.style(ui.Style { bg: .Some(if on { p.strong } else { ui.Color.clear() }), border: .Some(if on { p.strong } else { p.edge_strong }), border_w: 1.0, radius: 4.0 })
-    v.row("tick",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        if on { symbol(mut v,"mark","check",12.0,p.on_strong) }
-    }
-}
-
 /// The parts of a page. They become a select in a narrow window.
 fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, open: u64 -> Msg) {
     if v.vp().w >= SETTINGS_WIDE { segments(mut v,p,key,labels,at) { i => open(i) }; return }
@@ -86,17 +66,6 @@ fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u6
         let items: Vec<MenuItem> = []
         for i in 0..labels.len() { items.push(MenuItem { label: labels[i].clone(), msg: open(i), checked: i == at }) }
         items
-    }
-}
-
-/// The name above a field in a dialog.
-fn field_name(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { caption(mut v,key,name,p.dim,12.0,1,true) }
-
-/// Several lines of a form with a name above.
-fn labelled(mut v: ui.View<Msg>, p: Paint, key: str, name: str, body: (mut ui.View<Msg>) -> ()) {
-    v.col(key,ui.Box { gap: 4.0 }) { mut v =>
-        field_name(mut v,p,"name",name)
-        body(mut v)
     }
 }
 
@@ -129,76 +98,3 @@ fn Pages.reset_text(mut o: Pages, name: str, value: str) {
     o.put(name,value)
     o.filled.insert(name.clone(),value.clone())
 }
-
-/// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
-/// The controls go below the words in a narrow window. `open` is for a click on the words.
-fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: (mut ui.View<Msg>) -> ()) {
-    let (name,about) = words
-    let whole = page_width(v)
-    let below = whole-needs < 300.0
-    let width = whole-16.0-44.0-if below { 0.0 } else { needs+12.0 }
-    let outer = if below { v.open_col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,12.0) }) } else { v.open_row(key,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0,12.0) }) }
-    let style = if open.is_some() { v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) }) } else { ui.Box {}.style }
-    v.row("words",ui.Box { style, gap: 12.0, align: .Center }) { mut v =>
-        if open is .Some(msg) { v.on_click(msg.clone()) }
-        monogram(mut v,p,"mark",name)
-        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            name_flow(mut v,p,name,marks,width)
-            if about != "" { page_text(mut v,"about",about,p.dim) }
-        }
-    }
-    v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: if below { 44.0 } else { 0.0 } } }) { mut v => controls(mut v) }
-    v.end(move outer)
-}
-
-/// A name and its marks, in more rows when they do not fit.
-fn name_flow(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, width: f32) {
-    let rows: Vec<Vec<u64>> = [[]]
-    let full = v.measure_text(name,font(14.0,0))+1.0
-    let x = std.num.min(width,full)
-    for i in 0..marks.len() {
-        let w = std.num.min(width,v.measure_text(marks[i].0,font(12.0,1))+22.0)
-        if x+w > width { rows.push([]); x = 0.0 }
-        x += w
-        let last = rows.len()-1
-        rows[last].push(i)
-    }
-    v.col("names",ui.Box { gap: 4.0 }) { mut v =>
-        for i in 0..rows.len() {
-            v.row_ix(i,ui.Box { h: .Fixed { pt: 21.0 }, gap: 8.0, align: .Center }) { mut v =>
-                if i == 0 && name != "" { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
-                for k in rows[i] { badge(mut v,p,"mark-$k",marks[k].0,marks[k].1) }
-            }
-        }
-    }
-}
-
-/// A colour and the letters that stand for a name.
-fn monogram(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
-    let h: i64 = 0
-    for ch in name.chars() { h = (h*31+ch.to_i64())%4294967296 }
-    if h >= 2147483648 { h -= 4294967296 }
-    let ink = match (if h < 0 { 0-h } else { h })%5 { 0 => p.dim, 1 => p.accent, 2 => p.info, 3 => p.warning, _ => p.green }
-    let style = v.style(ui.Style { bg: .Some(if h%5 == 0 { p.soft } else { p.tint(ink,0.14) }), radius: 8.0 })
-    v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        caption(mut v,"letters",name_letters(name),ink,12.0,1,false)
-    }
-}
-
-/// The first letters of the first two words.
-fn name_letters(name: str) -> str {
-    let out = ""
-    let words: Vec<str> = []
-    for w in std.text.replace(std.text.replace(name,"-"," "),"_"," ").split(" ") { if w.trim() != "" { words.push(w.trim()) } }
-    if words.is_empty() { return "?" }
-    for i in 0..std.num.min(2,words.len()) { out.push(first_letter(words[i])) }
-    out.upper()
-}
-
-priv fn first_letter(word: str) -> str {
-    let end: u64 = 1
-    while end < word.len() && !word.is_char_boundary(end) { end += 1 }
-    word[..end].clone()
-}
-

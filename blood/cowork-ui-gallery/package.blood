@@ -1,0 +1,13 @@
+/// Cowork's interactive UI gallery: every shared desktop_kit element in one window to design, test and review.
+Package {
+    name: "cowork-ui-gallery"
+    entry: "cowork_ui_gallery.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "desktop_kit", caps: [.Fs] }
+        Dep { name: "host_path" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

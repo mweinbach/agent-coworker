@@ -32,7 +32,8 @@ function makeGraph(
 const SAMPLE_GRAPH = makeGraph(
   {
     server: ["harness", "config", "protocol", "builtin_files"],
-    desktop: ["client", "config", "protocol", "documents", "host_path"],
+    desktop: ["client", "config", "protocol", "documents", "host_path", "desktop_kit"],
+    desktop_kit: ["host_path"],
     harness: ["tools", "config"],
     client: ["config", "protocol"],
     config: ["config_core"],
@@ -49,6 +50,7 @@ const SAMPLE_GRAPH = makeGraph(
   {
     server: "server",
     desktop: "desktop",
+    desktop_kit: "desktop_kit",
     harness: "harness",
     client: "client",
     config: "config",
@@ -256,11 +258,11 @@ describe("scripts/dev_blood_desktop helpers", () => {
     expect(skillAsset.rebuildDesktop).toBe(false);
 
     const interFont = classifyBloodChanges(
-      { ...none, modified: ["blood/desktop/fonts/Inter-Regular.ttf"] },
+      { ...none, modified: ["blood/desktop_kit/fonts/Inter-Regular.ttf"] },
       SAMPLE_GRAPH,
       { watchServer: true },
     );
-    expect(interFont.embedScripts).toEqual(["blood/desktop/embed.sh"]);
+    expect(interFont.embedScripts).toEqual(["blood/desktop_kit/embed.sh"]);
     expect(interFont.rebuildDesktop).toBe(true);
     expect(interFont.rebuildServer).toBe(false);
 
@@ -275,7 +277,7 @@ describe("scripts/dev_blood_desktop helpers", () => {
     const generated = classifyBloodChanges(
       {
         ...none,
-        modified: ["blood/config_core/src/bundled.blood", "blood/desktop/src/inter.blood"],
+        modified: ["blood/config_core/src/bundled.blood", "blood/desktop_kit/src/inter.blood"],
       },
       SAMPLE_GRAPH,
       { watchServer: true },

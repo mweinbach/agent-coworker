@@ -5,6 +5,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "desktop_kit", caps: [.Fs] }
         Dep { name: "host_path" }
         Dep { name: "model_pictures" }
         Dep { name: "pdf", source: .Blood }

@@ -131,37 +131,6 @@ priv fn has_rgb(look: vba_projects.Look) -> bool { look.back_color is .Rgb { .. 
 
 priv fn form_msg(move what: MacroFormDo) -> Msg { .Sheet(.Macro(.Form(move what))) }
 
-/// Cuts words where a line of `wide` is full. `most` lines are enough.
-fn wrapped_lines(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    // A space alone can measure as nothing.
-    let space = v.measure_text("a a",face)-v.measure_text("aa",face)
-    for line in text.split("\n") {
-        let now = ""
-        let used: f32 = 0.0
-        let fresh = true
-        for word in line.split(" ") {
-            let own = v.measure_text(word,face)
-            if !fresh && used+space+own > wide { out.push(std.mem.take(mut now)); used = 0.0; fresh = true }
-            if !fresh { now.push(" "); used += space }
-            fresh = false
-            if own <= wide { now.push(word); used += own; continue }
-            // A word that is longer than a line goes on in the next.
-            for c in word.chars() {
-                let letter = ""
-                std.text.push_char(mut letter,std.text.Char(c))
-                let each = v.measure_text(letter,face)
-                if used+each > wide && now != "" { out.push(std.mem.take(mut now)); used = 0.0; if out.len() >= most { return out } }
-                now.push(letter)
-                used += each
-            }
-        }
-        out.push(now)
-        if out.len() >= most { return out }
-    }
-    out
-}
-
 /// Words that fit, with dots in place of the rest.
 fn cut_to_fit(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32) -> str {
     let all = shorten(text,1000)

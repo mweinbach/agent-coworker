@@ -26,7 +26,7 @@ const LOCAL_BLOOD_EMBED_SCRIPTS = [
   "blood/config_core/embed.sh",
   "blood/prompts/embed.sh",
   "blood/builtin_files/embed.sh",
-  "blood/desktop/embed.sh",
+  "blood/desktop_kit/embed.sh",
 ] as const;
 
 const KNOWN_EMBED_SCRIPTS = new Set<string>([
@@ -41,8 +41,8 @@ const GENERATED_BLOOD_FILES = new Set([
   "blood/prompts/src/.bundled.blood.sha256",
   "blood/builtin_files/src/bundled.blood",
   "blood/builtin_files/src/.bundled.blood.sha256",
-  "blood/desktop/src/inter.blood",
-  "blood/desktop/src/.inter.blood.sha256",
+  "blood/desktop_kit/src/inter.blood",
+  "blood/desktop_kit/src/.inter.blood.sha256",
   "blood/drawing_fonts/src/noto_sans.blood",
   "blood/drawing_fonts/src/.noto_sans.blood.sha256",
 ]);
@@ -405,8 +405,8 @@ export function classifyBloodChanges(
       const pkg = graph.pkgByDir.get(top);
       if (!pkg) continue;
 
-      if (rel.startsWith("blood/desktop/fonts/")) {
-        embedScripts.add("blood/desktop/embed.sh");
+      if (rel.startsWith("blood/desktop_kit/fonts/")) {
+        embedScripts.add("blood/desktop_kit/embed.sh");
       }
       applyPkg(pkg, rel);
     }

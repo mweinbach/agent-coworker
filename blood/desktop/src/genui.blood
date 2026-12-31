@@ -163,7 +163,7 @@ priv fn State.run_live(mut s: State) {
     for name in s.live.blocks[i].graphics { if s.shots.get(name).is_some() { known.push(name.clone()) } }
     s.serial += 1
     let run = LiveRun {
-        source: s.live.blocks[i].source.clone(), done: s.live.blocks[i].done, theme: s.paint().ui_theme(),
+        source: s.live.blocks[i].source.clone(), done: s.live.blocks[i].done, theme: ui_theme(s.paint()),
         state: s.live.blocks[i].state.clone(), events: std.mem.take(mut s.live.blocks[i].events), known,
     }
     s.live.blocks[i].stale = false
@@ -315,7 +315,7 @@ fn hex(c: ui.Color) -> str {
 }
 
 /// The colours that programs draw with.
-fn Paint.ui_theme(p: Paint) -> protocol.genui.UiTheme {
+fn ui_theme(p: Paint) -> protocol.genui.UiTheme {
     protocol.genui.UiTheme {
         dark: p.dark, bg: hex(p.bg), surface: hex(p.bg), well: hex(p.soft), border: hex(p.edge), text: hex(p.text), muted: hex(p.dim), faint: hex(p.faint),
         accent: hex(p.accent), accent_soft: hex(p.accent_soft), success: hex(p.green), warning: hex(p.warning), danger: hex(p.danger), info: hex(p.info),

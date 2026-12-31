@@ -138,9 +138,6 @@ priv fn provider_card(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     }
 }
 
-/// Small text of a form.
-fn page_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
-
 /// Controls beside each other, or below in a narrow window.
 fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: (mut ui.View<Msg>) -> ()) {
     let whole = if page_width(v)-32.0 < needs { v.open_col(key,ui.Box { gap: 8.0 }) } else { v.open_row(key,ui.Box { gap: 8.0, align: .End }) }

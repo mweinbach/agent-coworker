@@ -114,7 +114,7 @@ copy_tree_atomic() {
 
 run_embeds() {
   local pids=() script failed=0 pid
-  for script in config_core/embed.sh prompts/embed.sh builtin_files/embed.sh drawing_fonts/embed.sh desktop/embed.sh; do
+  for script in config_core/embed.sh prompts/embed.sh builtin_files/embed.sh drawing_fonts/embed.sh desktop_kit/embed.sh; do
     "$script" &
     pids+=("$!")
   done
@@ -146,7 +146,7 @@ elif [ -n "$main_repo" ] && [ "$main_blood" != "$blood_dir" ] &&
     config_core/src/bundled.blood \
     prompts/src/bundled.blood \
     drawing_fonts/src/noto_sans.blood \
-    desktop/src/inter.blood; do
+    desktop_kit/src/inter.blood; do
     if [ ! -e "$rel" ] && [ -e "$main_blood/$rel" ]; then
       copy_tree_atomic "$main_blood/$rel" "$rel"
       stamp="$(dirname "$rel")/.$(basename "$rel").sha256"

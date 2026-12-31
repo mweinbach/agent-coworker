@@ -130,7 +130,7 @@ fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
 
 priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
     v.row("hello",ui.Box { w: .Hug, align: .Center, justify: .Center, gap: if compact { 10.0 } else { 14.0 } }) { mut v =>
-        if !compact { greeting_glyph(s,mut v,p,40.0) }
+        if !compact { logo_mark(mut v,p,40.0,s.logo_at_greeting()) }
         let size: f32 = if width < 272.0 { 19.0 } else if width < 328.0 { 22.0 } else if compact { 25.0 } else { 35.0 }
         line(mut v,"What should we work on?",p.text,size,FACE_DISPLAY)
         v.describe_heading()

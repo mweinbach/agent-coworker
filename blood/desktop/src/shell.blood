@@ -29,7 +29,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
-    if s.chat.orbs { orb_gallery(s,mut v,p); return }
+    if s.chat.orbs { orb_gallery(mut v,p); return }
     if s.mode == .Utility { overview(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
     if !s.slides.gallery.is_empty() { slides_gallery(s,mut v,p); return }
@@ -76,6 +76,18 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
             app_menu_button(s,mut v,if now.side > 0.0 { p.on(p.well) } else { p })
             glyph(mut v,if now.side > 0.0 { p.on(p.well) } else { p },"show","side-left",if f.side > 0.0 { "Hide sidebar" } else { "Show sidebar" },false,.Sidebar)
             sidebar_history(s,mut v,if now.side > 0.0 { p.on(p.well) } else { p })
+        }
+        // The right toggle also stays put and clickable while the right column slides and clips below it.
+        if !(s.screen is .Projects | .Workspace) && s.has_rail() {
+            let open = f.rail > 0.0 || f.file_fills
+            let surface = if now.rail > 0.0 { p.on(p.panel) } else { p }
+            v.row("right-corner",ui.Box {
+                w: .Fill, h: .Fixed { pt: BAR }, align: .Center, justify: .End,
+                pad: ui.Insets { right: right_gap(12.0) },
+                style: v.style(ui.Style { overlay: true, blocks_input: false }),
+            }) { mut v =>
+                glyph(mut v,surface,"files","side-right",if open { "Hide sidebar" } else { "Show sidebar" },open,s.rail_toggle(f))
+            }
         }
     }
     drawers(s,mut v,p,f)

@@ -119,7 +119,7 @@ test "a page goes where the chat has it, and only what the chat shows of it" {
 test "pages get the colours of the chat, and a link in one asks before it opens" {
     for dark in [true,false] {
         let s = State { dark }
-        let theme = std.json.Value.parse(s.paint().page_theme())?
+        let theme = std.json.Value.parse(page_theme(s.paint()))?
         assert string(theme,"appearance") == if dark { "dark" } else { "light" }
         let names = get(theme,"variables")
         assert string(names,"--background") == if dark { "#262624" } else { "#ffffff" }

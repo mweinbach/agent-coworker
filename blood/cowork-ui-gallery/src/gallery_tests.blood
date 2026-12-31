@@ -1,0 +1,69 @@
+namespace cowork_ui_gallery
+
+/// The first accessible node that has the id of an earlier one, or no finite place in the window.
+priv fn first_bad_node(w: ui.Scene<Msg>) -> str {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let text: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes,mut removed,mut text)
+    let keys: std.BTreeSet<u64> = std.BTreeSet.new()
+    for n in nodes {
+        let end = n.label_at.to_u64()+n.label_len.to_u64()
+        let sized = n.w >= 0.0 && n.h >= 0.0 && n.x.is_finite() && n.y.is_finite() && n.w.is_finite() && n.h.is_finite()
+        if keys.insert(n.id) && end <= text.len() && sized { continue }
+        let label = if end <= text.len() { std.text.from_utf8_slice(text.view_of()[n.label_at.to_u64()..end]) ?? "" } else { "" }
+        return "node \"$label\" at ${n.x},${n.y} ${if sized { "repeats an id" } else { "has no size, ${n.w} x ${n.h}" }}"
+    }
+    ""
+}
+
+test "every gallery page renders in both themes with unique semantic ids" {
+    for (page,_,_) in PAGES {
+        for dark in [false,true] {
+            let s = GalleryState { page, dark }
+            let w = ui.Scene.open<Msg>(16384,1180.0,840.0)
+            let host = ui.FakeShell {}
+            let ready = false
+            for _ in 0..8 {
+                let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+                if w.node_count() > 20 && w.a11y_count() > 8 { ready = true; break }
+            }
+            assert ready
+            assert w.node_count() < 16384
+            let bad = first_bad_node(w)
+            assert bad == ""
+            if page == .Icons { assert w.node_count() > 500 }
+            if !dark { assert page_theme_light(s) }
+        }
+    }
+}
+
+priv fn page_theme_light(s: GalleryState) -> bool { !theme_paint(s).dark }
+
+test "gallery state follows shared controls" {
+    let s = GalleryState {}
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,Msg.Dark(false),mut cmds)
+    assert !s.dark && theme_paint(s).dark == false
+    update(mut s,Msg.Accent(desktop.Accent.KhakiSand),mut cmds)
+    assert s.accent == desktop.Accent.KhakiSand && s.last == "Accent: Khaki Sand"
+    update(mut s,Msg.Contrast(true),mut cmds)
+    let high = theme_paint(s)
+    assert s.contrast && high.contrast
+    update(mut s,Msg.Switch(false),mut cmds)
+    assert !s.switch_on
+    update(mut s,Msg.Tick(false),mut cmds)
+    assert !s.ticked
+    update(mut s,Msg.Seg(2),mut cmds)
+    assert s.choice == 2
+    update(mut s,Msg.Search("gamma"),mut cmds)
+    assert s.search == "gamma"
+    update(mut s,Msg.Name("Grace Hopper"),mut cmds)
+    assert s.name == "Grace Hopper"
+    update(mut s,Msg.Pick,mut cmds)
+    assert s.pick == 1
+    update(mut s,Msg.Page(.Buttons),mut cmds)
+    assert s.page == .Buttons
+    update(mut s,Msg.Action("Pressed Primary"),mut cmds)
+    assert s.last == "Pressed Primary"
+}

@@ -1,0 +1,317 @@
+/// The logo that moves: a balloon comes up through water, lands and splits into the two halves of the desk. While the
+/// assistant works, they trade places. When its words come, the balloon pops.
+///
+/// Every frame is worked out from the time alone, in the 1024 units of the logo (`scripts/make_app_icons.py`).
+namespace desktop
+
+priv const MID: f32 = 512.0
+/// The radius of a half, and how far it stands from the middle.
+priv const ROUND: f32 = 162.0
+priv const APART: f32 = 158.0
+/// Seconds from nothing to the logo: the balloon breaks the surface, is at its highest, and lands.
+const GLYPH_ENTER: f32 = 1.7
+priv const BREACH: f32 = 0.58
+priv const APEX: f32 = 0.8
+priv const LAND: f32 = 1.02
+/// Seconds of one round of the halves.
+const GLYPH_DRIFT: f32 = 2.6
+/// The room for the logo at work and the gap beside it, in points.
+const GLYPH_ROOM: f32 = 30.0
+/// Seconds until the balloon bursts, and until its scraps are gone.
+const GLYPH_SWELL: f32 = 0.20
+const GLYPH_POP: f32 = 0.66
+
+/// The three colors of the logo, and what it stands on.
+@derive(Copy)
+priv struct GlyphInk { bar: ui.Color, top: ui.Color, low: ui.Color, ground: ui.Color }
+
+priv fn glyph_ink(p: Paint) -> GlyphInk {
+    if p.dark { GlyphInk { bar: color(0xf6ece0), top: color(0x3a8c9b), low: color(0xe0a070), ground: p.ground } }
+    else { GlyphInk { bar: color(0x2f2318), top: color(0x17616f), low: color(0xc8783c), ground: p.ground } }
+}
+
+/// Where the parts are at one moment.
+@derive(Copy)
+struct Pose {
+    bar_w: f32 = 640.0, bar_h: f32 = 144.0, bar_ink: f32 = 1.0,
+    top_x: f32 = 354.0, top_y: f32 = 406.0, low_x: f32 = 670.0, low_y: f32 = 618.0,
+    /// Both halves have the same size.
+    wide: f32 = ROUND, high: f32 = ROUND, ink: f32 = 1.0,
+    /// How far the halves push into the bar, the bump under the balloon, and the ripples since it came up.
+    press: f32 = 0.0, bump: f32 = 0.0, ripple: f32 = 0.0, ripple_t: f32 = 0.0,
+    /// How much of the balloon the water dims.
+    sunk: f32 = 0.0,
+}
+
+priv fn within_one(x: f32) -> f32 { std.num.clamp(x,0.0,1.0) }
+priv fn ease_out(x: f32) -> f32 { let r = 1.0-within_one(x); 1.0-r*r*r }
+fn ease_both(at: f32) -> f32 {
+    let x = within_one(at)
+    let r = 2.0-2.0*x
+    if x < 0.5 { 4.0*x*x*x } else { 1.0-r*r*r/2.0 }
+}
+priv fn settling(t: f32) -> f32 { if t <= 0.0 { 0.0 } else { 1.0-std.f32.exp(-9.0*t)*(std.f32.cos(14.0*t)+9.0/14.0*std.f32.sin(14.0*t)) } }
+priv fn tween(a: f32, b: f32, k: f32) -> f32 { a+(b-a)*k }
+priv fn hill(x: f32) -> f32 { std.f32.exp(-x*x) }
+
+priv fn Pose.toward(a: Pose, b: Pose, k: f32) -> Pose {
+    Pose {
+        bar_w: tween(a.bar_w,b.bar_w,k), bar_h: tween(a.bar_h,b.bar_h,k), bar_ink: tween(a.bar_ink,b.bar_ink,k),
+        top_x: tween(a.top_x,b.top_x,k), top_y: tween(a.top_y,b.top_y,k), low_x: tween(a.low_x,b.low_x,k), low_y: tween(a.low_y,b.low_y,k),
+        wide: tween(a.wide,b.wide,k), high: tween(a.high,b.high,k), ink: tween(a.ink,b.ink,k),
+        press: tween(a.press,b.press,k), bump: tween(a.bump,b.bump,k), ripple: tween(a.ripple,b.ripple,k), ripple_t: a.ripple_t,
+        sunk: tween(a.sunk,b.sunk,k),
+    }
+}
+
+/// The logo at rest. A small one has a slimmer bar, so that the gaps stay open.
+fn pose_rest(tiny: bool) -> Pose { Pose { bar_h: if tiny { 124.0 } else { 144.0 } } }
+
+/// Both halves as one balloon.
+priv fn Pose.balloon(mut p: Pose, x: f32, y: f32) { p.top_x = x; p.low_x = x; p.top_y = y; p.low_y = y }
+
+/// Up from the deep, out of the water, and down on it as the logo.
+fn pose_enter(t: f32, tiny: bool) -> Pose {
+    let full = pose_rest(tiny)
+    let p = Pose { bar_w: 640.0*ease_out(t/0.4), bar_h: 30.0, bar_ink: within_one(t/0.15), ink: within_one((t-0.1)/0.12), sunk: 1.0 }
+    let u = within_one((t-0.1)/(BREACH-0.1))
+    let rises = t < BREACH
+    let fall = (t-APEX)/(LAND-APEX)
+    let y = if rises { MID+330.0*(1.0-std.f32.pow(u,3.3)) } else { MID-250.0*(1.0-fall*fall) }
+    let speed = if rises { std.f32.pow(u,2.3) } else { std.f32.abs(fall) }
+    let size = if rises { 0.25+0.75*ease_out(u) } else { 1.0 }
+    p.balloon(MID+std.f32.sin(u*3.0*std.f32.PI)*30.0*(1.0-u),y)
+    p.wide = ROUND*size*(1.0-0.15*speed)
+    p.high = ROUND*size*(1.0+0.15*speed)
+    p.bump = -95.0*hill((t-BREACH)/0.075)
+    if !rises { p.ripple_t = t-BREACH; p.ripple = 34.0*std.f32.exp(-4.0*p.ripple_t) }
+    if t < LAND { return p }
+    // The surface thickens into the bar and parts the balloon.
+    let d = t-LAND
+    let k = settling(d)
+    let side = settling(d-0.05)
+    let squash = 1.0-0.38*std.f32.exp(-d/0.06)
+    p.bar_w = 640.0
+    p.bar_h = tween(30.0,full.bar_h,k)
+    p.bar_ink = 1.0
+    p.ink = 1.0
+    p.sunk = 1.0-within_one(d/0.08)
+    p.top_x = MID-APART*side
+    p.low_x = MID+APART*side
+    p.top_y = MID-106.0*k
+    p.low_y = MID+106.0*k
+    p.wide = ROUND*std.f32.pow(2.0-squash,0.7)
+    p.high = ROUND*squash
+    p.bump = 60.0*std.f32.exp(-9.0*d)*std.f32.sin(26.0*d)
+    p.toward(full,within_one((t-1.5)/0.2))
+}
+
+priv fn drift_side(t: f32) -> f32 { ease_both(t-0.2)-ease_both(t-1.5) }
+
+/// The halves glide past each other along the desk and back, `t` seconds after they stood at rest.
+fn pose_drift(at: f32, tiny: bool) -> Pose {
+    let t = at-GLYPH_DRIFT*std.f32.floor(at/GLYPH_DRIFT)
+    let p = pose_rest(tiny)
+    let s = drift_side(t)
+    let speed = std.num.min(1.0,std.f32.abs(drift_side(t+0.01)-drift_side(t-0.01))/0.06)
+    p.top_x += 2.0*APART*s
+    p.low_x -= 2.0*APART*s
+    p.high -= 34.0*speed
+    p.wide += 16.0*speed
+    p.press = 26.0*speed
+    p
+}
+
+/// What shows `t` seconds after a turn began, or nothing yet.
+fn pose_work(t: f32, tiny: bool) -> Option<Pose> {
+    if t <= 0.0 { .None } else if t < GLYPH_ENTER { .Some(pose_enter(t,tiny)) } else { .Some(pose_drift(t-GLYPH_ENTER,tiny)) }
+}
+
+/// The halves join and swell until they burst.
+fn pose_pop(t: f32, tiny: bool) -> Option<Pose> {
+    if t < 0.0 || t >= GLYPH_SWELL { return .None }
+    let k = ease_both(t/(GLYPH_SWELL*0.75))
+    let i = within_one((t-GLYPH_SWELL*0.5)/(GLYPH_SWELL*0.5))
+    let s = 1.0+0.34*i*i
+    let ball = Pose { bar_w: 210.0, bar_h: 0.0, wide: ROUND*s, high: ROUND*s }
+    ball.balloon(MID+std.f32.sin(t*90.0)*7.0*i,480.0-30.0*i)
+    .Some(pose_rest(tiny).toward(ball,k))
+}
+
+/// How far the bar is bent down at `x`.
+priv fn Pose.bend(p: Pose, x: f32) -> f32 {
+    let far = std.f32.abs(x-MID)
+    p.bump*hill((x-MID)/120.0)+p.press*(hill((x-p.top_x)/150.0)-hill((x-p.low_x)/150.0))
+        +p.ripple*std.f32.sin(far/48.0-p.ripple_t*24.0)*std.f32.exp(-far/300.0)
+}
+
+/// Draws in the units of the logo into a square of `size` points.
+@derive(Copy)
+priv struct GlyphPen { size: f32, k: f32 }
+
+priv fn GlyphPen.of(size: f32) -> GlyphPen { GlyphPen { size, k: 0.9*size/640.0 } }
+priv fn GlyphPen.at(g: GlyphPen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new((x-MID)*g.k+g.size/2.0,(y-MID)*g.k+g.size/2.0) }
+
+/// A place in the middle of the bar.
+priv fn GlyphPen.on(g: GlyphPen, p: Pose, x: f32) -> ui.canvas.Pt { g.at(x,MID+p.bend(x)) }
+
+/// A line in points.
+priv fn mark(mut d: ui.engine.Decl, a: ui.canvas.Pt, b: ui.canvas.Pt, width: f32, ink: ui.Color, caps: u32) {
+    // A line without a length has no direction, and shows nothing.
+    let end = if ui.canvas.Pt.dist(a,b) > 0.01 { b } else { ui.canvas.Pt.new(a.x+0.01,a.y) }
+    curve(mut d,a,ui.canvas.Pt.mid(a,end),end,width,ink,caps,ui.engine.STROKE_LINE)
+}
+
+priv fn curve(mut d: ui.engine.Decl, a: ui.canvas.Pt, mid: ui.canvas.Pt, b: ui.canvas.Pt, width: f32, ink: ui.Color, caps: u32, kind: u32) {
+    if width <= 0.05 || ink.a <= 0.0 { return }
+    d.strokes.push(ui.engine.stroke_inst(a.x,a.y,mid.x,mid.y,b.x,b.y,width/2.0,ui.canvas.Pt.dist(a,b),0.0,1.0,0.0,0.0,0,kind,caps,ink,1.0,ui.engine.NO_CLIP))
+    d.canvas_clip.push(ui.Rect.zero())
+    d.drift.push(.Still)
+}
+
+/// How far the lines that fill a half lap over each other, in points.
+priv const LAP: f32 = 1.0
+
+/// Half a disc with its flat side at `y`, on top of it or below. Under water it has the other color.
+priv fn half_disc(mut d: ui.engine.Decl, g: GlyphPen, x: f32, y: f32, p: Pose, up: bool, dry: ui.Color, wet: ui.Color) {
+    // The rim is a line, for its smooth edge, and upright lines fill what is inside.
+    let rim = std.num.min(0.9,p.high*g.k*0.6)
+    let wide = p.wide*g.k-rim/2.0
+    if wide <= 0.2 { return }
+    let sign: f32 = if up { -1.0 } else { 1.0 }
+    let mid = g.at(x,y)
+    // The two halves of the balloon lap over each other a little, or a line shows between them.
+    let is_whole = std.f32.abs(p.top_x-p.low_x)+std.f32.abs(p.top_y-p.low_y) < 1.0
+    let flat = mid.y+sign*(rim/2.0-if is_whole { 0.4 } else { 0.0 })
+    let high = std.num.max(0.1,p.high*g.k-rim)
+    let surface = g.size/2.0
+    let n = std.num.clamp((2.0*wide/0.7).to_u64(),4,48)
+    let step = 2.0*wide/n.to_f32()
+    for i in 0..n {
+        let left = -wide+step*i.to_f32()
+        // Lines that only just meet show a seam, so they lap over each other by the width of a soft edge.
+        let edge = std.num.min(1.0,(std.num.max(std.f32.abs(left),std.f32.abs(left+step))+0.2)/wide)
+        let end = flat+sign*high*std.f32.sqrt(std.num.max(0.0,1.0-edge*edge))
+        let at = mid.x+left+step/2.0
+        let (a,b) = (std.num.min(flat,end),std.num.max(flat,end))
+        if b-a < 0.05 { continue }
+        if p.sunk > 0.0 && a < surface && b > surface {
+            mark(mut d,ui.canvas.Pt.new(at,surface),ui.canvas.Pt.new(at,b),step+LAP,wet,0u32)
+            mark(mut d,ui.canvas.Pt.new(at,a),ui.canvas.Pt.new(at,surface),step+LAP,dry,0u32)
+        } else { mark(mut d,ui.canvas.Pt.new(at,a),ui.canvas.Pt.new(at,b),step+LAP,(if p.sunk > 0.0 && (a+b)/2.0 > surface { wet } else { dry }),0u32) }
+    }
+    mark(mut d,ui.canvas.Pt.new(mid.x-wide,flat),ui.canvas.Pt.new(mid.x+wide,flat),rim,(if p.sunk > 0.0 && flat > surface { wet } else { dry }),ui.CAP_ROUND)
+    let from = ui.canvas.Pt.new(mid.x-wide,flat)
+    for i in 1..=20 {
+        let turn = std.f32.PI*i.to_f32()/20.0
+        let to = ui.canvas.Pt.new(mid.x-wide*std.f32.cos(turn),flat+sign*high*std.f32.sin(turn))
+        mark(mut d,from,to,rim,(if p.sunk > 0.0 && (from.y+to.y)/2.0 > surface { wet } else { dry }),ui.CAP_ROUND)
+        from = to
+    }
+}
+
+/// The desk, which is also the surface of the water. It bends, and its ends stay round.
+priv fn desk_bar(mut d: ui.engine.Decl, g: GlyphPen, p: Pose, ink: ui.Color) {
+    if p.bar_w < 2.0 || p.bar_h < 0.5 { return }
+    let (w,h) = (p.bar_w,p.bar_h)
+    let r = std.num.min(36.0,std.num.min(h,w)/2.0)
+    let left = MID-w/2.0
+    let inside = std.num.min(h,w)/2.0
+    let (from,to) = (left+inside,left+w-inside)
+    if std.f32.abs(p.press)+std.f32.abs(p.bump)+std.f32.abs(p.ripple) < 0.5 { mark(mut d,g.on(p,from),g.on(p,to),h*g.k,ink,ui.CAP_ROUND) }
+    else {
+        // Round ends that lap over each other show as beads, so the pieces of a bent bar only just meet.
+        let step = (to-from)/16.0
+        for i in 0..16 {
+            let (x,y) = (from+step*i.to_f32()-3.0,from+step*(i+1).to_f32()+3.0)
+            let (a,m,b) = (g.on(p,x),g.on(p,(x+y)/2.0),g.on(p,y))
+            curve(mut d,a,ui.canvas.Pt.new(2.0*m.x-(a.x+b.x)/2.0,2.0*m.y-(a.y+b.y)/2.0),b,h*g.k,ink,0u32,ui.engine.STROKE_BEZIER)
+        }
+        for x in [from,to] { mark(mut d,g.on(p,x),g.on(p,x),h*g.k,ink,ui.CAP_ROUND) }
+    }
+    if h/2.0-r < 1.0 { return }
+    for side in [-1.0f32,1.0] {
+        let end = MID+side*w/2.0
+        // Where the end points, and across it.
+        let (a,b) = (g.on(p,end-side*r),g.on(p,end))
+        let far = std.num.max(0.001,ui.canvas.Pt.dist(a,b))
+        let (dx,dy) = ((b.x-a.x)/far,(b.y-a.y)/far)
+        mark(mut d,g.on(p,end-side*(inside+8.0)),a,h*g.k,ink,0u32)
+        mark(mut d,g.on(p,end-side*(r+8.0)),b,(h-2.0*r)*g.k,ink,0u32)
+        for across in [-1.0f32,1.0] {
+            let off = across*(h/2.0-r)*g.k
+            let spot = ui.canvas.Pt.new(a.x-dy*off,a.y+dx*off)
+            mark(mut d,spot,spot,2.0*r*g.k,ink,ui.CAP_ROUND)
+        }
+    }
+}
+
+/// Lines that lap over each other must not be clear, so what fades goes to the color of the ground.
+priv fn GlyphInk.faded(ink: GlyphInk, c: ui.Color, k: f32) -> ui.Color { ui.Color.mix_srgb(ink.ground,c,within_one(k)) }
+
+priv fn draw_pose(mut d: ui.engine.Decl, size: f32, p: Pose, ink: GlyphInk) {
+    let g = GlyphPen.of(size)
+    let deep = p.ink*(1.0-0.62*p.sunk)
+    if p.sunk <= 0.0 { desk_bar(mut d,g,p,ink.faded(ink.bar,p.bar_ink)) }
+    half_disc(mut d,g,p.low_x,p.low_y,p,false,ink.faded(ink.low,p.ink),ink.faded(ink.low,deep))
+    half_disc(mut d,g,p.top_x,p.top_y,p,true,ink.faded(ink.top,p.ink),ink.faded(ink.top,deep))
+    if p.sunk > 0.0 { desk_bar(mut d,g,p,ink.faded(ink.bar,p.bar_ink)) }
+}
+
+/// Drops that the balloon throws up: the side, the speed and the size of each.
+priv const DROPS: [(f32,f32,f32); 5] = [(-1.0,620.0,24.0),(-0.5,860.0,30.0),(0.12,700.0,20.0),(0.55,900.0,26.0),(1.05,560.0,22.0)]
+
+priv fn draw_splash(mut d: ui.engine.Decl, size: f32, t: f32, ink: ui.Color) {
+    if t < 0.0 || t > 0.5 { return }
+    let g = GlyphPen.of(size)
+    for (side,speed,fat) in DROPS {
+        let y = MID-speed*t+2300.0*t*t
+        if y > MID { continue }
+        let at = g.at(MID+(if side < 0.0 { -110.0 } else { 110.0 })+side*420.0*t,y)
+        mark(mut d,at,at,2.0*fat*(1.0-t)*g.k,ink,ui.CAP_ROUND)
+    }
+}
+
+/// Scraps of the balloon: the turn, how far and how fat, and the part of the logo it comes from.
+/// They are uneven on purpose, since an even ring looks like something that loads.
+priv const SCRAPS: [(f32,f32,f32,u8); 9] = [
+    (0.03,1.0,60.0,0),(0.13,0.6,40.0,2),(0.25,0.95,70.0,2),(0.37,0.7,46.0,2),(0.47,1.05,58.0,0),(0.58,0.65,44.0,1),(0.69,1.1,68.0,1),(0.78,0.6,40.0,0),(0.9,0.9,62.0,1),
+]
+
+priv fn draw_burst(mut d: ui.engine.Decl, size: f32, t: f32, ink: GlyphInk) {
+    let u = t/(GLYPH_POP-GLYPH_SWELL)
+    if u < 0.0 || u >= 1.0 { return }
+    let g = GlyphPen.of(size)
+    for (turn,far,fat,part) in SCRAPS {
+        let (cs,sn) = (std.f32.cos(turn*2.0*std.f32.PI),std.f32.sin(turn*2.0*std.f32.PI))
+        let near = 175.0+235.0*ease_out(u)*far
+        let end = near+130.0*std.f32.pow(1.0-u,1.4)*far
+        let drop = 450.0+150.0*u*u
+        let c = if part == 0 { ink.bar } else if part == 1 { ink.top } else { ink.low }
+        mark(mut d,g.at(MID+cs*near,drop+sn*near),g.at(MID+cs*end,drop+sn*end),fat*(1.0-u)*g.k,c.with_alpha(within_one(3.0*(1.0-u))),ui.CAP_ROUND)
+    }
+}
+
+/// A moment in the life of the logo, in seconds since the part began.
+@derive(Copy)
+enum LogoMoment { Rest, Gone, Enter(f32), Drift(f32), Work(f32), Pop(f32) }
+
+/// The logo at one moment, in a square of `size` points. Water, drops and scraps reach a little over its edges.
+fn logo_mark<Msg>(mut v: ui.View<Msg>, p: Paint, size: f32, at: LogoMoment) {
+    let ink = glyph_ink(p)
+    let tiny = size < 28.0
+    let (pose,splash,burst): (Option<Pose>,f32,f32) = match at {
+        .Rest => (.Some(pose_rest(tiny)),-1.0,-1.0)
+        .Gone => (.None,-1.0,-1.0)
+        .Enter(t) => (if t <= 0.0 { .None } else { .Some(pose_enter(std.num.min(t,GLYPH_ENTER),tiny)) },t-BREACH,-1.0)
+        .Drift(t) => (.Some(pose_drift(t,tiny)),-1.0,-1.0)
+        .Work(t) => (pose_work(t,tiny),t-BREACH,-1.0)
+        .Pop(t) => (pose_pop(t,tiny),-1.0,t-GLYPH_SWELL)
+    }
+    outlines(mut v,"glyph",size) { mut d =>
+        if pose is .Some(now) { draw_pose(mut d,size,now,ink) }
+        draw_splash(mut d,size,splash,ink.bar)
+        draw_burst(mut d,size,burst,ink)
+    }
+    v.decorative()
+}

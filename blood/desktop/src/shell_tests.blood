@@ -221,3 +221,44 @@ test "shell commits once, then does no work while idle" {
     w.input_with(mut s,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
     assert s.screen == .Chat
 }
+
+test "the right column toggle keeps its place and click through the open and close animation" {
+    provide { ui.WindowHost } {
+        let s = frame_state()
+        s.files_open = false
+        assert s.has_rail() && !s.files_open
+        let a = Pane.new(s)
+        a.w.prefer(.Full)
+        a.show(s)
+        let toggle = in_window("right-corner").child("files")
+        let rail_id = in_window("shell").child("rail")
+        let .Some(home_rect) = a.w.rect_of(toggle) else { assert false; return }
+        assert a.w.rect_of(rail_id).is_none()
+
+        let _ = a.press(mut s,toggle,0u32)
+        assert s.files_open
+        let opening_mid: u64 = 0
+        for i in 1..=80 {
+            a.w.input_with(mut s,.Tick { now_ns: i*8*1_000_000 },draw,on_scene)
+            let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
+            let .Some(r) = a.w.rect_of(toggle) else { assert false; return }
+            assert std.f32.abs(r.x-home_rect.x) < 0.5 && std.f32.abs(r.y-home_rect.y) < 0.5
+            if a.w.rect_of(rail_id) is .Some(rw) && rw.w > 4.0 && rw.w < 250.0 { opening_mid += 1 }
+        }
+        assert opening_mid > 5
+        assert a.w.rect_of(rail_id).is_some()
+
+        let _ = a.press(mut s,toggle,0u32)
+        assert !s.files_open
+        let closing_mid: u64 = 0
+        for i in 81..=160 {
+            a.w.input_with(mut s,.Tick { now_ns: i*8*1_000_000 },draw,on_scene)
+            let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
+            let .Some(r) = a.w.rect_of(toggle) else { assert false; return }
+            assert std.f32.abs(r.x-home_rect.x) < 0.5 && std.f32.abs(r.y-home_rect.y) < 0.5
+            if a.w.rect_of(rail_id) is .Some(rw) && rw.w > 4.0 && rw.w < 250.0 { closing_mid += 1 }
+        }
+        assert closing_mid > 3
+        assert a.w.rect_of(rail_id).is_none()
+    }
+}

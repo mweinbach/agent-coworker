@@ -134,6 +134,11 @@ static double seen_width(NSWindow *win) {
 
 // A window follows the mouse that drags its edge, between the turns of the app.
 static void check_edges(void) {
+    // Without this, macOS drops the events of `mouse` and says nothing.
+    if (!CGPreflightPostEventAccess()) {
+        check(NO, @"this program may move the mouse (allow the terminal under Privacy & Security, Accessibility)");
+        return;
+    }
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
     NSRect usual = NSMakeRect(300, 300, 500, 300);
     NSWindow *win = [[NSWindow alloc] initWithContentRect:usual styleMask:mask backing:NSBackingStoreBuffered defer:NO];
@@ -200,9 +205,13 @@ static void check_edges(void) {
 }
 
 int main(int argc, char **argv) {
-    // A test that waits for good ends here, and the log shows how far it came.
+    // A test that waits for good ends here, without a pressed button, and the log shows how far it came.
     setvbuf(stdout, NULL, _IOLBF, 0);
-    alarm(120);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        mouse(kCGEventLeftMouseUp, NSEvent.mouseLocation);
+        printf("FAIL  it hangs after the last line above\n");
+        _exit(1);
+    });
     @autoreleasepool {
         if (argc < 2) return 2;
         [NSApplication sharedApplication];

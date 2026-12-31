@@ -204,6 +204,13 @@ function parseTextSections(text: string): RichBlock[] {
   return blocks;
 }
 
+/** Replies of the Blood server name their web pages between `<sources>` tags. */
+function withPlainSources(text: string): string {
+  return text
+    .replace(/^[ \t]*<sources>[ \t]*$/gm, "\nSources:")
+    .replace(/^[ \t]*<\/sources>[ \t]*$/gm, "");
+}
+
 export function parseRichBlocks(text: string): RichBlock[] {
   const richBlocks: RichBlock[] = [];
 
@@ -217,7 +224,7 @@ export function parseRichBlocks(text: string): RichBlock[] {
         richBlocks.push(block);
         continue;
       }
-      richBlocks.push(...parseTextSections(block.content));
+      richBlocks.push(...parseTextSections(withPlainSources(block.content)));
     }
   }
 

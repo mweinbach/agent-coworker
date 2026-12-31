@@ -1,0 +1,49 @@
+/// How a reply names the web pages it rests on.
+///
+/// The templates ask for a visible "Sources:" section, which the Rust app shows. The Blood desktop takes a tagged block
+/// out of the reply instead (`desktop/src/named_sources.blood`).
+namespace prompts
+
+priv const ABOUT_SOURCES: str = """
+When a reply rests on web pages, or on messages and documents that have a web address, end it with a `<sources>` block:
+
+<sources>
+- [Page title](https://example.com/page)
+</sources>
+
+The app takes this block out of the reply and lists the pages beside the chat.
+
+- List only the pages that support what you wrote, each once and with its full address. Leave out search results you didn't use.
+- Write nothing after the block, and no visible heading or list of sources in the reply.
+- Link a local file where you mention it, not in the block.
+- Leave the block out when no web page supports the reply.
+- This is about replies. A document you write keeps its own list of sources.
+"""
+
+priv fn with_our_citing(template: str) -> str {
+    if !template.contains("\"Sources:\"") { return template.clone() }
+    let ours = ABOUT_SOURCES.trim()
+    let out = with_section(template, ("<citation_requirements>", "</citation_requirements>"), "<citing>\n${ours}\n</citing>")
+    out = with_section(out, ("<citations>", "</citations>"), "<citing>\n${ours}\n</citing>")
+    if (try out.find("## Citation Requirements\n")) is .Ok(start) {
+        let end = out.find_from("\n## ", start + 1) ?? out.len()
+        out = "${out[0..start]}## Citing Sources\n\n${ours}\n${out[end..out.len()]}"
+    }
+    out = without_old_citing(out)
+    if out.contains(ours) { out } else { "${out}\n\n## Citing Sources\n\n${ours}" }
+}
+
+/// Leaves out each sentence about a "Sources:" section, and the line when nothing else is in it. Lines that trust in the
+/// citations of Codex go too, because its marks don't lead to a page here. What to search with is in [[WebSearch.explain]].
+priv fn without_old_citing(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.contains("\"Sources:\"") { lines.push(line.clone()); continue }
+        if line.contains("provider-native") { continue }
+        let kept = [s.clone() for s in line.split(". ") if !s.contains("\"Sources:\"")]
+        if kept.is_empty() { continue }
+        let left = std.text.join(kept, ". ")
+        lines.push(if left.ends_with(".") { left } else { "${left}." })
+    }
+    std.text.join(lines, "\n")
+}

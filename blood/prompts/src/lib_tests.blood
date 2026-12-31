@@ -36,6 +36,10 @@ test "every template is filled in completely, with and without what a session ma
                 if text.contains(old) { std.test.fail_msg("${name} still says ${old}") }
             }
         }
+        for text in [bare.clone(), full.clone()] {
+            if text.contains("Sources:") || text.split("- [Page title](https://").len() != 2 { std.test.fail_msg("${name} doesn't ask once for the hidden list of sources") }
+            assert !text.contains("<citation") && !text.contains("## Citation Requirements")
+        }
         assert full.contains("permission: \"read\"") && full.contains("A call needs two things")
     }
 }

@@ -95,8 +95,8 @@ priv fn Writer.flush(mut w: Writer) {
     w.put(text)
 }
 
-priv fn Writer.put(mut w: Writer, text: str) {
-    let text = text.trim()
+priv fn Writer.put(mut w: Writer, raw: str) {
+    let text = raw.trim()
     if text.is_empty() { return }
     if !w.out.is_empty() {
         for n in 0..w.gap {
@@ -314,11 +314,11 @@ priv fn plain_address(address: str) -> str {
 
 /// The whole address that a link or a picture leads to. None for what isn't on the web.
 priv fn Writer.address(w: Writer, raw: str) -> Option<str> {
-    let raw = raw.trim()
-    if raw.is_empty() || raw.len() > MAX_ADDRESS || raw.starts_with("data:") { return .None }
-    let to = raw.clone()
+    let link = raw.trim()
+    if link.is_empty() || link.len() > MAX_ADDRESS || link.starts_with("data:") { return .None }
+    let to = link.clone()
     if w.base is .Some(base) {
-        let .Ok(url) = try base.resolve(raw) else { return .None }
+        let .Ok(url) = try base.resolve(link) else { return .None }
         to = url.text.clone()
     }
     let lower = std.text.ascii_lower_str(to[0..to.floor_char_boundary(std.num.min(to.len(), 8))].clone())
@@ -663,7 +663,7 @@ priv fn Writer.grid(mut w: Writer, page: Page, parts: Parts, rows: [u64]) {
         if is_empty { continue }
         let is_first = columns == 0
         if is_first { columns = line.len() }
-        while line.len() < columns { line.push("") }
+        for _ in line.len()..columns { line.push("") }
         if !out.is_empty() { out.push("\n") }
         out.push("|")
         for part in line { out.push(if part.is_empty() { " |" } else { " $part |" }) }

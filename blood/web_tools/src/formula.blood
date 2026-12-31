@@ -40,7 +40,7 @@ priv fn as_tex(page: Page, node: u64) -> str {
         if !page.nodes[at].tag.is_empty() { parts.push(as_tex(page, at)) }
         at = page.nodes[at].next
     }
-    while parts.len() < 3 { parts.push("") }
+    for _ in parts.len()..3 { parts.push("") }
     match tag {
         "mfrac" => "\\frac{${parts[0]}}{${parts[1]}}"
         "mroot" => "\\sqrt[${parts[1]}]{${parts[0]}}"

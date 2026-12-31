@@ -98,6 +98,7 @@ test "a table of data has all of its columns in each row" {
 
         after
         """.trim()
+    assert shown("<table><tr><th>A<tr><td>1<td>2<td>3</table>") == "| A |\n| --- |\n| 1 | 2 | 3 |"
 }
 
 test "lists keep their numbers and what is in their items" {

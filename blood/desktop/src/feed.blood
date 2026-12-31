@@ -109,7 +109,7 @@ struct Row {
     group_fold: Fold = .Usual,
     fold: Fold = .Usual,
     hidden: bool = false,
-    /// The web pages that it cites or found, and how many sources its turn has.
+    /// The web pages that it cites, and how many sources its turn has.
     pages: Vec<Source> = [],
     sources: u64 = 0,
     /// When it was written, in seconds, and the day of that at this place. 0 when unknown.
@@ -181,13 +181,20 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     if row.finalized && !done { return }
     let space = std.num.min(MAX_ROW, MAX_TEXT - f.total + row.text.len() + row.details.len())
     let body = if text == "" && row.role == role { row.text.clone() } else { text.clone() }
+    // A reply that comes again without its text keeps the pages that its list named.
+    let named = if text == "" { row.pages.clone() } else { [] }
+    if role is .Agent && done {
+        let (words,pages) = without_sources(body)
+        body = move words
+        if !pages.is_empty() { named = move pages }
+    }
     let n = body.floor_char_boundary(std.num.min(space,body.len()))
     let m = details.floor_char_boundary(std.num.min(space - n, details.len()))
     if n != body.len() || m != details.len() { f.skipped = true }
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         files: if !(role is .User) { [] } else if row.files.is_empty() { sent_parts(body[..n]).paths } else { row.files.clone() }, text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), live: row.live.clone(), drawn_h: row.drawn_h,
+        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), pages: move named, live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
@@ -306,7 +313,6 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             let status = string(data,"state")
             f.record(turn,id,.Tool,string(data,"toolName"),kept_json(get(data,"args")),kept_json(get(data,"result")),done,.Some(step_in(data)))
             f.keep_page(turn,id,data)
-            if done { f.cite(turn,id,data) }
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
         "todos" => {

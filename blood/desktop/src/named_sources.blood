@@ -1,0 +1,156 @@
+/// The list of sources that ends a reply.
+///
+/// The system prompt asks for it between `<sources>` and `</sources>`. It isn't shown in the reply: its pages stand in
+/// the sources beside the chat. Older replies, and models that forget the tags, end with a heading and a list of links,
+/// which is taken the same way when it holds nothing but links.
+namespace desktop
+
+priv const LIST_OPENS: str = "<sources>"
+priv const LIST_CLOSES: str = "</sources>"
+
+/// A finished reply without its list of sources, and the pages in that list.
+fn without_sources(text: str) -> (str,Vec<Source>) {
+    let found = Sources {}
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let out = ""
+    let from: u64 = 0
+    while tag_from(text,from) is .Some(start) {
+        let inner = start+LIST_OPENS.len()
+        let end = text.find_from(LIST_CLOSES,inner) ?? text.len()
+        out.push(text[from..start])
+        let rest = found.take_list(text[inner..end],mut seen)
+        // What has no web page, such as a file, would be lost beside the chat.
+        if rest != "" { out.push("Sources:\n\n$rest") }
+        from = std.num.min(end+LIST_CLOSES.len(),text.len())
+    }
+    out.push(text[from..])
+    let tagged = from > 0
+    if link_list(out,0,.Finished) is .Some(start) {
+        let rest = found.take_list(out[start..],mut seen)
+        if rest == "" && !found.pages.is_empty() { out = out[..before_rule(out,start)].clone(); tagged = true }
+    }
+    if !tagged { return (text.clone(),[]) }
+    (out.trim_end(),found.pages)
+}
+
+/// How far a reply that is still being written can show: up to where its list of sources begins, or may be about to.
+/// No list begins before `from`.
+fn before_sources(text: str, from: u64) -> u64 {
+    let end = tag_from(text,from) ?? half_written(text,from)
+    if link_list(text[..end],from,if end < text.len() { .Finished } else { .Running }) is .Some(start) { end = before_rule(text,start) }
+    std.num.max(end,from)
+}
+
+@derive(Copy)
+priv enum Writing { Running, Finished }
+
+/// Where a line outside of code begins with the tag.
+priv fn tag_from(text: str, from: u64) -> Option<u64> {
+    if (try text.find_from(LIST_OPENS,from)).is_err() { return .None }
+    let fence = ""
+    let at = from
+    while at < text.len() {
+        let stop = text.find_from("\n",at) ?? text.len()
+        let line = text[at..stop].trim_view()
+        if !in_fence(line,mut fence) && line.starts_with(LIST_OPENS) { return .Some(text.find_from(LIST_OPENS,at) ?? at) }
+        at = stop+1
+    }
+    .None
+}
+
+/// Whether a line belongs to a block of code, whose fence is kept in `fence`.
+priv fn in_fence(line: str, mut fence: str) -> bool {
+    if fence != "" {
+        if line.starts_with(fence) && only_marks(line,fence) { fence = "" }
+        return true
+    }
+    if !line.starts_with("```") && !line.starts_with("~~~") { return false }
+    fence = line[..run_length(line,0)].clone()
+    true
+}
+
+/// Where the last line begins if it can still become the tag or the heading, or else the end.
+priv fn half_written(text: str, from: u64) -> u64 {
+    let start = std.num.max(from,if (try text.rfind("\n")) is .Ok(i) { i+1 } else { 0 })
+    let line = text[start..].trim_view()
+    if line.is_empty() { return text.len() }
+    if LIST_OPENS.starts_with(line) { return start }
+    let word = heading_word(line)
+    if line.byte(0) is '#' | '*' && word != "" && "sources".starts_with(word) { return start }
+    text.len()
+}
+
+/// The words of a line in small letters, without the signs that make it a heading.
+priv fn heading_word(line: str) -> str {
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && line.byte(from) is '#' | '*' | '_' | ' ' { from += 1 }
+    while to > from && line.byte(to-1) is '#' | '*' | '_' | ' ' | ':' { to -= 1 }
+    std.text.ascii_lower_str(line[from..to].clone())
+}
+
+/// Where a heading "Sources" begins that has only links below it, up to the end. A running reply can end in half a link.
+priv fn link_list(text: str, from: u64, writing: Writing) -> Option<u64> {
+    let start: Option<u64> = .None
+    let fence = ""
+    let at = from
+    while at < text.len() {
+        let stop = text.find_from("\n",at) ?? text.len()
+        let line = text[at..stop].trim_view()
+        let half = stop == text.len() && writing is .Running
+        if in_fence(line,mut fence) { start = .None }
+        else if heading_word(line) == "sources" { start = .Some(at) }
+        else if start.is_some() && !half && !line.is_empty() && !is_only_links(line) { start = .None }
+        at = stop+1
+    }
+    start
+}
+
+/// Without the rule that set the list apart.
+priv fn before_rule(text: str, start: u64) -> u64 {
+    let above = text[..start].trim_end()
+    let line = if (try above.rfind("\n")) is .Ok(i) { i+1 } else { 0 }
+    if above[line..].trim_view() is "---" | "***" | "___" { line } else { start }
+}
+
+priv fn is_only_links(line: str) -> bool {
+    if bare_address(line) != "" { return true }
+    let linked = false
+    for b in rich_text(line) {
+        if !b.cells.is_empty() { return false }
+        for s in b.spans {
+            if safe_link(s.link) { linked = true; continue }
+            for c in std.bytes.of_str(s.text) { if c >= 128 || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { return false } }
+        }
+    }
+    linked
+}
+
+/// The address in an item that is nothing else.
+priv fn bare_address(line: str) -> str {
+    let at = line.find("http") ?? return ""
+    for i in 0..at { if !(line.byte(i) is '-' | '*' | '+' | ' ' | '.' | ')' | '<') && !(line.byte(i) >= '0' && line.byte(i) <= '9') { return "" } }
+    let url = line[at..].trim().replace(">","")
+    if safe_link(url) { url } else { "" }
+}
+
+/// Adds the pages of a list, and gives back the lines that have none.
+priv fn Sources.take_list(mut out: Sources, list: str, mut seen: std.BTreeMap<str,bool>) -> str {
+    let rest: Vec<str> = []
+    for line in list.lines() {
+        let words = line.trim()
+        if words.is_empty() || heading_word(words) == "sources" { continue }
+        let url = bare_address(words)
+        if url != "" {
+            if source(url,"","") is .Some(page) { out.add_page(page,mut seen) }
+            continue
+        }
+        let linked = false
+        for b in rich_text(words) {
+            if b.spans.any({ s => safe_link(s.link) }) { linked = true }
+            out.add_links(b.spans,mut seen)
+        }
+        if !linked { rest.push(move words) }
+    }
+    std.text.join(rest,"\n")
+}

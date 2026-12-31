@@ -598,10 +598,11 @@ fn only_marks(line: str, fence: str) -> bool {
 /// Reads what arrived since the last time. Only the block that is still open is read twice.
 fn Row.advance(mut row: Row) {
     if row.finalized { return }
-    let end = settled_end(row.text[..row.shown],row.preview_end)
+    let shown = if row.role is .Agent { before_sources(row.text[..row.shown],row.preview_end) } else { row.shown }
+    let end = settled_end(row.text[..shown],row.preview_end)
     if end > row.preview_end {
         for b in rich_text(row.text[row.preview_end..end].clone()) { row.blocks.push(b.clone()) }
         row.preview_end = end
     }
-    row.tail = if row.preview_end < row.shown { read_blocks(row.text[row.preview_end..row.shown].clone(),true) } else { [] }
+    row.tail = if row.preview_end < shown { read_blocks(row.text[row.preview_end..shown].clone(),true) } else { [] }
 }

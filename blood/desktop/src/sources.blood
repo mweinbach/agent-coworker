@@ -1,5 +1,6 @@
-/// What a reply rests on: the web pages that it cites or that a search found, the servers that it asked, and pictures
-/// that it made. The words and rules are those of `crates/cowork-desktop/src/views/chat/sources_drawer.rs`.
+/// What a reply rests on: the web pages that it cites, the servers that it asked, and pictures that it made. The words
+/// are those of `crates/cowork-desktop/src/views/chat/sources_drawer.rs`. Unlike there, a page that a search found and
+/// the reply doesn't name is left out.
 namespace desktop
 
 /// A web page. Google hides the address of a page behind its own, and then one site can have several links.
@@ -12,7 +13,6 @@ struct Sources { pages: Vec<Source> = [], links: u64 = 0, searched: bool = false
 const CITED: str = "cowork-cite:"
 
 priv const MAX_CITED: u64 = 64
-priv const MAX_FOUND: u64 = 30
 priv const MAX_PAGES: u64 = 200
 priv const GOOGLE: str = "vertexaisearch.cloud.google.com"
 
@@ -44,41 +44,18 @@ priv fn cited_in(message: std.json.Value) -> Vec<Source> {
     out
 }
 
-/// The pages in what a web tool was asked and answered.
-fn found_in(asked: std.json.Value, answer: std.json.Value) -> Vec<Source> {
-    let out: Vec<Source> = []
-    if source(string(asked,"url"),string(asked,"title"),"") is .Some(page) { out.push(move page) }
-    find_pages(answer,0,mut out)
-    out
-}
-
-priv fn find_pages(v: std.json.Value, depth: u64, mut out: Vec<Source>) {
-    if depth > 6 || out.len() >= MAX_FOUND { return }
-    match v {
-        .List { items } => for i in 0..items.len() { if out.len() >= MAX_FOUND { return }; find_pages(items[i],depth+1,mut out) }
-        .Object { values, .. } => {
-            let url = pick(v,["url","uri","sourceUrl","source_url","href"])
-            if source(url,pick(v,["title","name","label"]),"") is .Some(page) && !out.any({ s => s.urls[0] == page.urls[0] }) { out.push(move page) }
-            for i in 0..values.len() { if values[i] is .List { .. } | .Object { .. } { find_pages(values[i],depth+1,mut out) } }
-        }
-        _ => {}
-    }
-}
-
-/// Keeps the pages of a finished message or web search, and turns the links to them into marks.
+/// Keeps the pages that a finished message cites, before those that its own list names, and turns the links to them into
+/// marks. Links to pages of the list stay links.
 fn Feed.cite(mut f: Feed, turn: str, item: str, data: std.json.Value) {
     let .Some(i) = f.by_item.get_cloned("${turn.len()}:$turn$item") else { return }
-    if f.rows[i].step is .Some(step) {
-        if step.kind is .WebSearch | .Fetch || step.tool == "nativeGoogleMaps" { f.rows[i].pages = found_in(get(data,"args"),get(data,"result")) }
-        return
-    }
-    f.rows[i].pages = cited_in(data)
-    if !f.rows[i].pages.is_empty() {
-        let pages = f.rows[i].pages.clone()
+    let pages = cited_in(data)
+    if !pages.is_empty() {
         for b in mut f.rows[i].blocks {
             mark_links(mut b.spans,pages,i)
             for line in mut b.cells { for cell in mut line { mark_links(mut cell,pages,i) } }
         }
+        for named in f.rows[i].pages { if !pages.any({ s => s.urls[0] == named.urls[0] }) { pages.push(named.clone()) } }
+        f.rows[i].pages = move pages
     }
     if !f.loading { f.count_sources(i) }
 }
@@ -112,18 +89,11 @@ fn Feed.sources_of(f: Feed, at: u64) -> Sources {
     out
 }
 
-/// The sources of the whole chat, and what its replies link to.
+/// The sources of the whole chat.
 fn State.sources(s: State) -> Sources {
     let out = Sources {}
     let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
-    for row in s.feed.rows {
-        out.add(row,mut seen)
-        if !(row.role is .Agent) { continue }
-        for b in row.blocks {
-            out.add_links(b.spans,mut seen)
-            for line in b.cells { for cell in line { out.add_links(cell,mut seen) } }
-        }
-    }
+    for row in s.feed.rows { out.add(row,mut seen) }
     out
 }
 
@@ -134,7 +104,12 @@ priv fn Sources.add(mut out: Sources, row: Row, mut seen: std.BTreeMap<str,bool>
         let server = server_of(step)
         if server != "" && out.servers.len() < 64 && !out.servers.any({ s => std.text.ascii_lower_str(s) == std.text.ascii_lower_str(server) }) { out.servers.push(move server) }
     }
+    if !(row.role is .Agent) { return }
     for page in row.pages { out.add_page(page,mut seen) }
+    for b in row.blocks {
+        out.add_links(b.spans,mut seen)
+        for line in b.cells { for cell in line { out.add_links(cell,mut seen) } }
+    }
 }
 
 fn Sources.add_page(mut out: Sources, page: Source, mut seen: std.BTreeMap<str,bool>) {
@@ -149,7 +124,7 @@ fn Sources.add_page(mut out: Sources, page: Source, mut seen: std.BTreeMap<str,b
     out.pages.push(page.clone())
 }
 
-priv fn Sources.add_links(mut out: Sources, spans: Vec<Span>, mut seen: std.BTreeMap<str,bool>) {
+fn Sources.add_links(mut out: Sources, spans: Vec<Span>, mut seen: std.BTreeMap<str,bool>) {
     for i in 0..spans.len() {
         let url = spans[i].link
         if !safe_link(url) || seen.contains(url) { continue }
@@ -250,10 +225,10 @@ fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
             if from.pictures || !from.servers.is_empty() { hairline(mut v,"above-web",p) }
             let n = from.pages.len()
             let count = if n == 0 { "" } else if n < from.links { "$n sites · ${from.links} links" } else if n == 1 { "1 site" } else { "$n sites" }
-            class_row(mut v,p,"web",("globe",.Plain),"Web Search",count) { mut v => nothing(mut v) }
+            class_row(mut v,p,"web",("globe",.Plain),if from.searched { "Web Search" } else { "Web pages" },count) { mut v => nothing(mut v) }
             for i in 0..n { page_row(mut v,p,i,from.pages[i]) }
         }
-        if from.count() == 0 { empty_within(mut v,p,"none","globe",("No sources","The pages and servers that the replies used appear here."),180.0) { mut v => nothing(mut v) } }
+        if from.count() == 0 { empty_within(mut v,p,"none","globe",("No sources","The pages that the replies cite and the servers that they asked appear here."),180.0) { mut v => nothing(mut v) } }
     }
 }
 

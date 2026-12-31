@@ -6,6 +6,17 @@ import {
 } from "../apps/mobile/src/components/thread/markdownParser";
 
 describe("mobile markdown parser", () => {
+  test("shows a tagged list of sources as sources, and leaves code alone", () => {
+    const list = "<sources>\n- [Reference](https://example.com)\n</sources>";
+    expect(parseRichBlocks(`Done.\n${list}`)).toEqual([
+      { type: "paragraph", content: "Done." },
+      { type: "sources", items: [{ label: "Reference", href: "https://example.com" }] },
+    ]);
+    expect(parseRichBlocks(`\`\`\`xml\n${list}\n\`\`\``)).toEqual([
+      { type: "code", language: "xml", content: `${list}\n` },
+    ]);
+  });
+
   test("keeps prose mixed into a Sources section instead of discarding it", () => {
     const text = [
       "Before the sources.",

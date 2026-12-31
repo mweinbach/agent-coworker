@@ -149,6 +149,12 @@ window. All tabs have the same width: the column gets wider when the first file 
 and stays so until the last one closes. A right click on a file attaches, renames or reveals it. Choosing files for starter
 ideas only uses filenames. It never attaches their contents.
 
+**Sources** lists the pages that a reply cites, not all that a search returned. The
+prompt asks for them in a `<sources>` block at the end, which
+`src/named_sources.blood` takes out of the reply. Citations of the provider and links
+in the text count too. A closing "Sources" heading with nothing but links below it is
+taken out the same way, so older chats look alike.
+
 An agent goes on when you open another project. Its folder then stays open next
 to the new one, and its chats show in the sidebar when they work, ask something
 or are done. Go back to answer. Two folders that share files can't be open at

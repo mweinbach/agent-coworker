@@ -10,6 +10,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         draw_page(s,mut v)
         page_keys(mut v)
         if s.screen == .Onboarding { setup_dialog(s,mut v,p) }
+        pop_layer(s,mut v,p)
         picture_layer(s,mut v,p)
         let asks = s.verifying_exit
         let card = Paint { shown: openness(mut v,p,"card-open",asks || !(s.chrome.sheet is .None),.Dialog), ..p }
@@ -28,7 +29,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
-    if s.chat.orbs { orb_gallery(mut v,p); return }
+    if s.chat.orbs { orb_gallery(s,mut v,p); return }
     if s.mode == .Utility { overview(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
     if !s.slides.gallery.is_empty() { slides_gallery(s,mut v,p); return }

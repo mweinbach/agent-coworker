@@ -426,7 +426,7 @@ priv fn step_length(path: [(f64,f64)], i: u64) -> f64 {
 }
 
 /// Every kind and size side by side, for a picture.
-fn orb_gallery(mut v: ui.View<Msg>, p: Paint) {
+fn orb_gallery(s: State, mut v: ui.View<Msg>, p: Paint) {
     let width = std.num.min(560.0,v.width()-48.0)
     let part = width/4.0
     let page = fill(mut v,p.bg)
@@ -434,7 +434,7 @@ fn orb_gallery(mut v: ui.View<Msg>, p: Paint) {
         v.row("heading",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
             caption(mut v,"title","Thinking orbs",p.text,18.0,2,true)
             caption(mut v,"word","Original",p.dim,13.0,0,false)
-            working_row(mut v,p,"Working")
+            working_row(s,mut v,p,"Working")
         }
         v.row("names",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
             caption(mut v,"kind","Variant",p.dim,13.0,0,true)

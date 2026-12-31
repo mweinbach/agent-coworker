@@ -129,6 +129,7 @@ struct State {
     previous_lines: str = "",
     following_lines: str = "",
     wrap: DraftWrap = DraftWrap {},
+    glyph: GlyphClock = GlyphClock {},
     places: Vec<FieldPlaces> = [],
     /// The composer that had the keyboard.
     seat: ui.Id = ui.Id.none(),

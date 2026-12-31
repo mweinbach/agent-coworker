@@ -1,0 +1,96 @@
+namespace desktop
+
+test "the balloon lands as the logo, the halves trade places and come back, and every moment can be drawn" {
+    assert pose_work(0.0,true).is_none() && pose_work(-1.0,true).is_none()
+    for tiny in [true,false] {
+        let rest = pose_rest(tiny)
+        let landed = pose_enter(GLYPH_ENTER,tiny)
+        assert (landed.top_x-rest.top_x).abs() < 0.1 && (landed.low_y-rest.low_y).abs() < 0.1 && (landed.bar_h-rest.bar_h).abs() < 0.1
+        assert landed.sunk == 0.0 && landed.ink == 1.0
+        let traded = pose_drift(1.35,tiny)
+        assert (traded.top_x-rest.low_x).abs() < 0.1 && (traded.low_x-rest.top_x).abs() < 0.1
+        let back = pose_drift(GLYPH_DRIFT*3.0,tiny)
+        assert (back.top_x-rest.top_x).abs() < 0.1
+    }
+    // The balloon starts below the water and leaves it.
+    assert pose_enter(0.2,true).top_y > 700.0 && pose_enter(0.8,true).top_y < 300.0
+    for i in 1..400 {
+        let p = pose_work(i.to_f32()*0.02,true) ?? { assert false; return }
+        for x in [p.top_x,p.top_y,p.low_x,p.low_y,p.wide,p.high,p.bar_w,p.bar_h,p.press,p.bump,p.ripple] { assert std.f32.is_finite(x) }
+        assert p.wide > 0.0 && p.high > 0.0 && p.wide < 260.0 && p.high < 260.0
+    }
+    assert pose_pop(0.1,true).is_some() && pose_pop(GLYPH_POP,true).is_none()
+}
+
+test "the logo beside the greeting comes up once, rests, and plays again when the pointer comes" {
+    provide { ui.WindowHost } {
+        let s = fixture("default")
+        let a = Pane.new(s)
+        assert s.tend_glyph(a.w,10_000)
+        assert s.glyph.moves && s.glyph.hello > 10_000
+        a.show(s)
+        assert s.tend_glyph(a.w,11_000)
+        // One last picture at rest, and then nothing draws again.
+        assert s.tend_glyph(a.w,13_000)
+        assert !s.glyph.moves
+        assert !s.tend_glyph(a.w,13_016)
+        let r = a.w.rect_of(greeting_key()) ?? { assert false; return }
+        a.w.eph.pointer_x = r.x+r.w/2.0
+        a.w.eph.pointer_y = r.y+r.h/2.0
+        assert s.tend_glyph(a.w,14_000)
+        assert s.glyph.moves && s.glyph.played == 14_000
+        // A pointer that stays doesn't start it again.
+        let _ = s.tend_glyph(a.w,17_000)
+        assert !s.tend_glyph(a.w,17_016)
+        // With reduced motion it never moves.
+        s.pages.options.still = true
+        s.glyph = GlyphClock {}
+        assert !s.tend_glyph(a.w,20_000)
+    }
+}
+
+test "the balloon comes up once in a turn and pops when the words come" {
+    provide { ui.WindowHost } {
+        let s = fixture("activity")
+        let a = Pane.new(s)
+        assert s.running != ""
+        assert s.tend_glyph(a.w,10_000)
+        let since = s.glyph.since
+        assert since > 10_000 && s.glyph.moves && s.glyph.last.is_some()
+        a.show(s)
+        assert s.tend_glyph(a.w,15_000)
+        assert s.glyph.since == since && s.glyph.pop == 0
+        let turn = s.running.clone()
+        // The turn ends.
+        s.running = ""
+        a.show(s)
+        assert s.tend_glyph(a.w,15_016)
+        assert s.glyph.pop == 15_016 && s.glyph.pop_at.w == 20.0
+        a.show(s)
+        assert a.w.rect_of(in_window("pop").child("glyph")).is_some()
+        assert s.tend_glyph(a.w,16_000)
+        assert s.glyph.pop == 0
+        assert !s.tend_glyph(a.w,16_016)
+        // What showed for a moment only leaves without a pop, and so does another chat.
+        s.running = turn.clone()
+        a.show(s)
+        let _ = s.tend_glyph(a.w,20_000)
+        s.running = ""
+        let _ = s.tend_glyph(a.w,20_500)
+        assert s.glyph.pop == 0
+        s.running = turn.clone()
+        let _ = s.tend_glyph(a.w,30_000)
+        let _ = s.tend_glyph(a.w,35_000)
+        s.running = ""
+        s.active = "another"
+        let _ = s.tend_glyph(a.w,35_016)
+        assert s.glyph.pop == 0
+        // Reduced motion leaves the logo at rest.
+        s.running = turn.clone()
+        s.pages.options.still = true
+        s.glyph = GlyphClock {}
+        a.show(s)
+        assert !s.tend_glyph(a.w,40_000)
+        assert !s.glyph.moves
+    }
+}

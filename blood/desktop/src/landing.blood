@@ -115,7 +115,7 @@ fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let inner = std.num.min(696.0,width-2.0*pad)
     v.scroll("chat",ui.Box { h: .Fill, pad: ui.Insets.all(pad) }) { mut v =>
         v.col("home",ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v =>
-            greeting(mut v,p,compact,inner)
+            greeting(s,mut v,p,compact,inner)
             spacer(mut v,"above-composer",if compact { 16.0 } else { 24.0 })
             composer(s,mut v,p,true,width,inner)
             spacer(mut v,"above-meta",if compact { 6.0 } else { 8.0 })
@@ -128,33 +128,9 @@ fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     }
 }
 
-/// A warm terracotta burst beside the serif greeting, drawn like the outline icons on a 24-unit grid.
-priv fn burst(mut v: ui.View<Msg>, p: Paint, size: f32) {
-    let clay = color(if p.dark { 0xd4936d } else { 0xb87a55 })
-    outlines(mut v,"burst",size) { mut d =>
-        let pts: Vec<f32> = []
-        for i in 0..12 {
-            let angle = -std.f32.HALF_PI+(i.to_f32()+0.5)*(2.0*std.f32.PI/12.0)
-            let sn = std.f32.sin(angle)
-            let cs = std.f32.cos(angle)
-            let inner: f32 = 4.8
-            let outer: f32 = 10.2
-            pts.push(12.0+inner*cs)
-            pts.push(12.0+inner*sn)
-            pts.push(12.0+inner*cs)
-            pts.push(12.0+inner*sn)
-            pts.push(12.0+outer*cs)
-            pts.push(12.0+outer*sn)
-            pts.push(1.0)
-        }
-        trace_outline(mut d,pts.view_of(),size,clay,2.2)
-    }
-    v.decorative()
-}
-
-priv fn greeting(mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
+priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
     v.row("hello",ui.Box { w: .Hug, align: .Center, justify: .Center, gap: if compact { 10.0 } else { 14.0 } }) { mut v =>
-        if !compact { burst(mut v,p,32.0) }
+        if !compact { greeting_glyph(s,mut v,p,40.0) }
         let size: f32 = if width < 272.0 { 19.0 } else if width < 328.0 { 22.0 } else if compact { 25.0 } else { 35.0 }
         line(mut v,"What should we work on?",p.text,size,FACE_DISPLAY)
         v.describe_heading()

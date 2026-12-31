@@ -42,35 +42,10 @@ priv fn trace_words(mut v: ui.View<Msg>, p: Paint, line: TraceLine, room: f32) {
 
 priv fn words(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { caption(mut v,key,text,ink,15.0,0,false) }
 
-/// The three dots of a turn that works. They take turns to light up and swell a little, like those of someone typing in Messages.
-fn working_dots(mut v: ui.View<Msg>, p: Paint) {
-    let (turn,wheel,wide) = (2.0944f32,60.0f32,4.6f32)
-    let rest = ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.35), caps: ui.CAP_ROUND }
-    // The light is on the rim of a wheel that turns behind the dots, too big to see it move. Two arcs that meet head to
-    // head, each with a fading tail, make it come and go softly. A third of a turn lies between two dots.
-    let light = ui.canvas.StrokeStyle { width: 8.0, ink: p.accent, tail_feather_px: 1.5*wheel*turn, drift: .Spin { rad_per_s: 3.0*turn/1.2 } }
-    let round = v.style(ui.Style { corners: .Circle, clip_children: true })
-    v.row("dots",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, gap: 1.8 }) { mut v =>
-        v.decorative()
-        for i in 0..3 {
-            v.stack("dot-$i",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: wide }, style: round }) { mut v =>
-                v.canvas_static("light",ui.Size { w: wide, h: wide }) { mut c =>
-                    let mid = wide/2.0
-                    c.line(ui.canvas.Pt.new(mid,mid),ui.canvas.Pt.new(mid+0.01,mid),rest)
-                    let at = -turn*i.to_f32()
-                    let hub = ui.canvas.Pt.new(mid,mid+wheel)
-                    c.arc(hub,wheel,at-turn,at,light)
-                    c.arc(hub,wheel,at+turn,at,light)
-                }
-            }
-        }
-    }
-}
-
 /// Before the first step or word of an answer.
-fn working_row(mut v: ui.View<Msg>, p: Paint, about: str) {
+fn working_row(s: State, mut v: ui.View<Msg>, p: Paint, about: str) {
     v.row("working",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
-        working_dots(mut v,p)
+        working_glyph(s,mut v,p)
         words(mut v,"word",about,p.dim)
     }
 }
@@ -84,9 +59,10 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
     let open = s.feed.is_open(head)
     let line = group_line(s,head,live)
     let can_retry = !live && !(g.retry is .None) && s.can_retry_tool()
-    let room = width-(if live { 30.0 } else { 0.0 })-21.0-if can_retry { 86.0 } else { 0.0 }
-    v.row("head",ui.Box { align: .Center, h: .Fixed { pt: 26.0 }, gap: 10.0 }) { mut v =>
-        if live { working_dots(mut v,p) }
+    let room = width-(if live { GLYPH_ROOM } else { s.glyph_room(head) })-21.0-if can_retry { 86.0 } else { 0.0 }
+    let lead = if live { 0.0 } else { s.glyph_room(head) }
+    v.row("head",ui.Box { align: .Center, h: .Fixed { pt: 26.0 }, gap: 10.0, pad: ui.Insets { left: lead } }) { mut v =>
+        if live { working_glyph(s,mut v,p) }
         let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
         v.row("line",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, style }) { mut v =>
             v.on_click(.Chat(.Group(s.row_number(head))))

@@ -22,7 +22,10 @@ priv fn charset_of_meta(head: str) -> Option<code_pages.Encoding> {
     let page = read_page(head)
     for i in 1..page.nodes.len() {
         if page.nodes[i].tag != "meta" { continue }
-        if page.attr(i, "charset") is .Some(name) && code_pages.Encoding.of_name(name.trim()) is .Some(encoding) { return .Some(encoding) }
+        if page.attr(i, "charset") is .Some(name) {
+            if code_pages.Encoding.of_name(name.trim()) is .Some(encoding) { return .Some(encoding) }
+            continue
+        }
         if std.text.eq_ignore_ascii_case(page.attr(i, "http-equiv") ?? "", "content-type") && charset_in(page.attr(i, "content") ?? "") is .Some(encoding) {
             return .Some(encoding)
         }

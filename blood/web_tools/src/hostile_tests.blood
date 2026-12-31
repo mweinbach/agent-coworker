@@ -58,3 +58,27 @@ test "no part of a page can end the frame around it" {
         assert text.split(END).len() == 2 && text.ends_with(END)
     }
 }
+
+test "no page stops the program" {
+    let pieces = [
+        "<table>", "</table>", "<tr>", "</tr>", "<td>", "<th colspan=18446744073709551615 rowspan=18446744073709551615>", "<td colspan=0 rowspan=-1>", "<caption>",
+        "<tbody>", "<form>", "</form>", "<pre>", "</pre>", "<code class='language-'>", "<code class=language-c>", "</code>", "18446744073709551615\n",
+        "18446744073709551614\n", "1\n2\n", "<ol start=18446744073709551615>", "<li value=18446744073709551615>", "<ul>", "<li>", "</ul>", "</ol>", "<blockquote>",
+        "</blockquote>", "<h1>", "</h1>", "<h6>", "<a href='//['>", "<a href=/x#y>", "<a href=#>", "</a>", "<img src=x alt='é'>", "<img alt=x src='data:'>", "<b>", "</b>",
+        "<sup>", "</sup>", "<sup>[1]</sup>", "<math>", "<mfrac>", "<msubsup>", "<mi>x</mi>", "</math>", "<br>", "<hr>", "<svg>", "</svg>", "<svg/>", "<template>", "</template>",
+        "<title>é", "</title>", "<base href='http://'>", "<div class='toc é' style=display:none>", "<div hidden>", "<div>", "</div>", "<main>", "</main>", "<article>",
+        "<summary>", "<dl><dt>", "<dd>", "<p>", "</p>", "<", ">", "</", "<!--", "-->", "&#x110000;", "&", "é", "\u{a0}", " ", "word ", "\x60", "\x60\x60\x60", "[", "]", "|", "\\", "\0",
+    ]
+    // Always the same pages. The next number is small enough to multiply.
+    let random: u64 = 2026
+    for _ in 0..4000 {
+        let page = ""
+        random = (random * 1103515245 + 12345) % 2147483648
+        for _ in 0..(random / 65536) % 60 {
+            random = (random * 1103515245 + 12345) % 2147483648
+            page.push(pieces[(random / 65536) % pieces.len()])
+        }
+        let text = page_text(page, try std.url.parse("https://site.example/a?b"), 500)
+        assert text.len() < 100_000
+    }
+}

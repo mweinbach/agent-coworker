@@ -167,6 +167,7 @@ test "tables keep what is not where it should be" {
     assert shown("<table><th>a<th>b<tr><td>1<td>2</table>") == "| a | b |\n| --- | --- |\n| 1 | 2 |"
     assert shown("<table><tbody><td>only<td>cells</table>") == "only cells"
     assert shown("<table><form><tr><th>a<td>b<tr><form><th>c<td>d</form></form></table>") == "| a | b |\n| --- | --- |\n| c | d |"
+    assert shown("<table><form><caption>C</caption><tr><th>a<td>b</form></table>") == "**C**\n\n| a | b |\n| --- | --- |"
     assert shown("<table>before<tr><div>also</div><th>a<td>b</table>") == "before\n\nalso\n\n| a | b |\n| --- | --- |"
 }
 
@@ -174,6 +175,10 @@ test "numbers in a listing are only left out beside the lines that they count" {
     assert shown("<pre>1\n2\n3</pre>") == "```\n1\n2\n3\n```"
     assert shown("<table><tr><td><pre>9\n10</pre><td><pre>a\nb</pre></table>") == "```\na\nb\n```"
     assert shown("<table><tr><td><pre>1\n1\n2</pre><td><pre>a</pre></table>") == "```\n1\n1\n2\n```\n\n```\na\n```"
+    // Only the next cell counts, and no cell around the table.
+    assert shown("<table><tr><td><pre>1\n2</pre><td>text<td><pre>a</pre></table>").contains("```\n1\n2\n```")
+    assert shown("<table><tr><td><table><tr><th><pre>1\n2</pre></table><td><pre>a</pre></table>").contains("```\n1\n2\n```")
+    assert shown("<table><tr><td><pre>18446744073709551615\n1</pre><td><pre>a</pre></table>").contains("18446744073709551615\n1")
 }
 
 test "a list that starts an item is nested in it" {

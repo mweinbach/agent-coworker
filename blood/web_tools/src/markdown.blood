@@ -425,19 +425,24 @@ priv fn is_line_number(page: Page, node: u64) -> bool {
 /// Some listings are in a table, with the numbers of their lines as a listing in the cell before.
 priv fn is_beside_listing(page: Page, parts: Parts, pre: u64) -> bool {
     let cell = page.nodes[pre].parent
-    while cell != 0 && page.nodes[cell].tag != "td" { cell = page.nodes[cell].parent }
+    while cell != 0 && !(page.nodes[cell].tag is "td" | "th") { cell = page.nodes[cell].parent }
+    if cell == 0 { return false }
     let next = page.nodes[cell].next
     while next != 0 {
-        if parts.has(next, HAS_PRE) { return true }
+        if page.nodes[next].tag is "td" | "th" { return parts.has(next, HAS_PRE) }
         next = page.nodes[next].next
     }
     false
 }
 
 priv fn are_line_numbers(lines: [str]) -> bool {
-    let first = std.num.parse_u64(lines[0].trim()) ?? 0
-    if first == 0 { return false }
-    for i in 0..lines.len() { if (std.num.parse_u64(lines[i].trim()) ?? 0) != first + i { return false } }
+    let last: u64 = 0
+    for line in lines {
+        let number = std.num.parse_u64(line.trim()) ?? 0
+        // Not `last + 1`, which can be more than fits.
+        if number == 0 || (last != 0 && number - 1 != last) { return false }
+        last = number
+    }
     true
 }
 
@@ -614,15 +619,15 @@ priv fn cells_of(page: Page, parts: Parts, row: u64) -> Vec<u64> {
     cells
 }
 
-/// What is in a table but in none of its cells. Browsers show it before the table.
+/// The caption of a table, and what else is in none of its cells. Browsers show that before the table.
 priv fn Writer.strays(mut w: Writer, page: Page, parts: Parts, node: u64) {
     let at = page.nodes[node].first
     while at != 0 {
         if !parts.dropped[at] {
             match page.nodes[at].tag {
-                "td" | "th" | "caption" | "col" | "colgroup" => {}
+                "td" | "th" | "col" | "colgroup" => {}
                 "tr" | "thead" | "tbody" | "tfoot" => w.strays(page, parts, at)
-                "" | "table" => w.node(page, parts, at)
+                "" | "table" | "caption" => w.node(page, parts, at)
                 _ => if parts.has(at, HAS_CELL) { w.strays(page, parts, at) } else { w.node(page, parts, at) }
             }
         }
@@ -646,11 +651,6 @@ priv fn Writer.table(mut w: Writer, page: Page, parts: Parts, table: u64) {
     }
     let is_layout = (page.attr(table, "role") ?? "") is "presentation" | "none" || parts.has(table, HAS_TABLE | HAS_PRE | HAS_HEADING) ||
         (!has_names && (w.in_layout || most < 2 || rows.len() < 2))
-    let at = page.nodes[table].first
-    while at != 0 {
-        if page.nodes[at].tag == "caption" && !parts.dropped[at] { w.node(page, parts, at) }
-        at = page.nodes[at].next
-    }
     if is_layout { w.layout(page, parts, rows) } else { w.grid(page, parts, rows) }
     w.end_line(2)
 }

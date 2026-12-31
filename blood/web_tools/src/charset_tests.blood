@@ -18,6 +18,9 @@ test "only a meta tag names the encoding of a page" {
         """)
     page.push(0xC4)
     assert decode_text(page, "text/html", true).trim_end().ends_with("Д")
+    // An unknown name decides for its tag too.
+    let unknown = std.bytes.of_str("<meta charset=nonsense http-equiv=content-type content='text/html; charset=windows-1251'>é")
+    assert decode_text(unknown, "text/html", true).ends_with("é")
     assert decode_text(std.bytes.of_str("<a href='?charset=windows-1252'>é</a>"), "text/html", true).contains("é")
 }
 

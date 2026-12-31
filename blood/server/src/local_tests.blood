@@ -10,7 +10,7 @@ test "local development accepts only an explicit loopback Responses endpoint" {
 }
 
 test "one HTTP id cannot initialize another client's peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
         let clients = Clients {}
         let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
         let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
@@ -53,7 +53,7 @@ test "native app null query options behave like omitted fields and required valu
 }
 
 test "either RPC transport can acknowledge initialization with a request and ping a ready peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
         let peers = Clients {}
         let home = test_session()
         let start = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#

@@ -5,7 +5,7 @@ priv fn test_session() -> harness.Home {
 }
 
 test "interrupt is targeted, immediate and idempotent across initialized peers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
         let registry = Clients {}
         let home = test_session()
         let peer = Peer { initialized: true, ready: true }

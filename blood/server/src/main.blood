@@ -150,7 +150,7 @@ pub fn main() -> u8 {
         let given = std.os.args()
         if given.len() == 1 && given[0] == html_preview.HELPER { return html_preview.serve() }
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, MoveSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, MoveSys } {
         let argv = std.os.args()
         run(argv.view_of())
     }

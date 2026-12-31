@@ -212,7 +212,7 @@ pub struct MeasuredHeight {
     pub height: u32,
 }
 
-pub impl wire.Json for MeasuredHeight {
+impl wire.Json for MeasuredHeight {
     fn schema(rules: wire.Rules) -> std.json.Value {
         let o = std.json.object()
         o.push("type", json_str("array"))
@@ -252,7 +252,7 @@ pub struct HtmlRenderRef {
     pub heights: Option<Vec<MeasuredHeight>> = .None,
 }
 
-pub impl wire.Json for HtmlRenderRef {
+impl wire.Json for HtmlRenderRef {
     fn schema(rules: wire.Rules) -> std.json.Value {
         let list = std.json.object()
         list.push("type", json_str("array"))

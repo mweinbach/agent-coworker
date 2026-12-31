@@ -29,7 +29,7 @@ priv fn provider_env_test(root: str) -> config.CoworkPaths {
 }
 
 test "only the server may activate settings and choose the store" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("rpc-provider")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -61,7 +61,7 @@ test "only the server may activate settings and choose the store" {
 }
 
 test "API keys, OAuth methods and structured credentials are not interchangeable" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-fields")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -92,7 +92,7 @@ test "API keys, OAuth methods and structured credentials are not interchangeable
 }
 
 test "subscriptions never enter settings, even as another service's key, a field or pasted code" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-refusals")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -126,7 +126,7 @@ priv fn in_catalog(event: protocol.ProviderCatalogEvent, p: protocol.ProviderId,
 }
 
 test "a refused key stays refused after a restart, until there is another key or the provider takes it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-refused")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -162,7 +162,7 @@ test "a refused key stays refused after a restart, until there is another key or
 }
 
 test "an edit returns the saved catalog on the same workspace and survives another Home" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-choices")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -194,7 +194,7 @@ test "an edit returns the saved catalog on the same workspace and survives anoth
 }
 
 test "a provider offers every model that comes with Cowork, before anybody asks it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-picked")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -218,7 +218,7 @@ test "a refused key says so, in our own words" {
 }
 
 test "hostile model IDs and oversized batches fail atomically" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-ids")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -242,7 +242,7 @@ test "hostile model IDs and oversized batches fail atomically" {
 }
 
 test "a URL hint is never an authority, even on loopback, with a refresh and a saved key" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-policy")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -310,7 +310,7 @@ priv fn app_fixture(tmp: str) -> harness.Home needs { std.sys.Fs } fails { std.M
 
 test "the Codex challenge stays alive for one matching callback and never returns account details" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-codex")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -343,7 +343,7 @@ test "the Codex challenge stays alive for one matching callback and never return
 
 test "the private Codex is the only owner of the connector list and config changes" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-connectors")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -364,7 +364,7 @@ test "the private Codex is the only owner of the connector list and config chang
 
 test "Claude status is from the explicitly installed CLI and only returns a boolean" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-claude")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -404,7 +404,7 @@ test "Claude status is from the explicitly installed CLI and only returns a bool
 
 test "the user's own sign-in with Antigravity counts, and a key stays out of the question" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-agy")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -435,7 +435,7 @@ priv fn connected_now(home: harness.Home, id: protocol.ProviderId) -> (bool, boo
 
 test "the server learns the models of a signed-in program by itself, and a chat may use them" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-learns")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -469,7 +469,7 @@ test "the server learns the models of a signed-in program by itself, and a chat 
 
 test "the user's own sign-in with Claude Code counts, with their folder and without a key" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-own-claude")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -494,7 +494,7 @@ test "the user's own sign-in with Claude Code counts, with their folder and with
 
 test "the user's own ChatGPT sign-in with Codex counts until somebody signs in through Cowork" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-own-codex")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -526,7 +526,7 @@ test "the user's own ChatGPT sign-in with Codex counts until somebody signs in t
 }
 
 test "the settings boundary rejects broken, oversized or linked private stores without rewriting them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-inputs")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -578,7 +578,7 @@ test "the settings boundary rejects broken, oversized or linked private stores w
 }
 
 test "an installed program in the workspace cannot become a trusted provider helper" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-programs")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -607,7 +607,7 @@ test "an installed program in the workspace cannot become a trusted provider hel
 }
 
 test "the RPC refuses invalid credential names, control characters and callback data without echoing them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-input")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -636,7 +636,7 @@ priv fn studio_fixture(loopback: model_http.Loopback, marker: str) needs { std.s
 }
 
 test "LM Studio status can use just the startup port and sends no saved key" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-lm")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -690,7 +690,7 @@ test "LM Studio status can use just the startup port and sends no saved key" {
 
 test "provider runtimes do not publish commands, application arguments or login paths" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-runtime")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -711,7 +711,7 @@ test "provider runtimes do not publish commands, application arguments or login 
 }
 
 test "connection errors carry neither values nor a file path and hostile method keys are bounded before decoding" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("provider-methods")?
             defer std.r#test.TempDir.close_quiet(move tmp)

@@ -13,7 +13,7 @@ priv fn local() -> Setup {
 }
 
 test "direct calls use the actual checked workspace, preserve order and reject unregistered helpers" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("dispatcher")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let setup = local()

@@ -294,7 +294,7 @@ pub enum RawValue {
 }
 
 /// Told apart by the type of the JSON value. Whole numbers are written without a point, as Rust and JavaScript write them.
-pub impl wire.Json for RawValue {
+impl wire.Json for RawValue {
     fn schema(rules: wire.Rules) -> std.json.Value { wire.union([wire.schema<str>(), wire.schema<f64>(), wire.schema<bool>()]) }
     fn decode(v: std.json.Value, rules: wire.Rules) -> RawValue fails { wire.Invalid } {
         match v {

@@ -7,7 +7,7 @@ priv fn targeted(id: str, body: str) -> protocol.SessionDefaultsApplyParams fail
 }
 
 test "target defaults keep the same transcript, apply atomically to idle threads and survive a fresh reader" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-defaults-thread")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let h = settings_fixture(tmp.path())?

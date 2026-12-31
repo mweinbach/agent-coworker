@@ -183,7 +183,7 @@ pub fn push_cell_name(mut s: str, row: u32, col: u32) {
 }
 
 /// `B2`, `A1:C9`, `A:C`, or `2:5`.
-pub impl std.Show for Area {
+impl std.Show for Area {
     fn show(a: Area, mut s: str) {
         if a.is_all_rows() {
             push_col_name(mut s, a.left)

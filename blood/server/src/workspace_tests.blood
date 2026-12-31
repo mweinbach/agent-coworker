@@ -20,7 +20,7 @@ priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { W
 }
 
 test "workspace explorer lists folders first and serves a bounded text read and binary preview" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-explorer")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -65,7 +65,7 @@ test "workspace explorer lists folders first and serves a bounded text read and 
 }
 
 test "workspace refuses traversal, sibling prefixes, bad encoding and multi-component directory names" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-paths")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -92,7 +92,7 @@ test "workspace refuses traversal, sibling prefixes, bad encoding and multi-comp
 
 test "workspace files keep names that end in a space or have a backslash" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-names")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -109,7 +109,7 @@ test "workspace files keep names that end in a space or have a backslash" {
 }
 
 test "workspace links confer neither access nor metadata and cannot redirect mkdir" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -149,7 +149,7 @@ priv fn mutate_entry(home: harness.Home, action: str, form: str) -> WorkspaceRep
 }
 
 test "workspace explorer moves single entries without overwriting and keeps trash in the pinned project" {
-    provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-move")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -178,7 +178,7 @@ test "workspace explorer moves single entries without overwriting and keeps tras
 }
 
 test "workspace trash creation refuses an external alias without moving a source" {
-    provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-trash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -274,7 +274,7 @@ test "workspace grants reject home overlap, links, duplicates and arbitrary sibl
 }
 
 test "workspace listing and preview refuse ambiguous controls and keep bounds independent of key spelling" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-query")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -290,7 +290,7 @@ test "workspace listing and preview refuse ambiguous controls and keep bounds in
 }
 
 test "a folder with too many entries shows its folders and its first files" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-many")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?

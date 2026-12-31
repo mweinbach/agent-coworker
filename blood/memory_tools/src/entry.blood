@@ -95,7 +95,7 @@ fn parse_entry(slug: str, scope: str, raw: str, modified: std.time.Timestamp) ->
         scope: scope.clone(), body, updated_at: config.iso_millis(modified),
     }
     let .Some(front) = header else { return entry }
-    let .Ok(doc) = try yaml.parse_with(front, yaml.Options {
+    let .Ok(doc) = try yaml.Doc.parse(front, yaml.Options {
         max_depth: 32, max_nodes: 8_192, max_input_bytes: MAX_MEMORY_FILE_BYTES,
         max_alias_expansions: 64, max_decoded_bytes: MAX_MEMORY_FILE_BYTES,
     }) else { return entry }

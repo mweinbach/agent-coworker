@@ -105,11 +105,14 @@ static void check_buttons(void) {
     [win close];
 }
 
-// The mouse, at a place on the screen.
-static void mouse(NSWindow *win, NSEventType type, NSPoint at, NSInteger clicks) {
-    NSPoint inside = [win convertPointFromScreen:at];
-    [NSApp postEvent:[NSEvent mouseEventWithType:type location:inside modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                                    windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1] atStart:NO];
+// The mouse, at a place on the screen, as the system reports a real one. AppKit waits inside of a press on an edge until the
+// mouse moves, and misses events that the app posts to itself.
+static void mouse(CGEventType type, NSPoint at) {
+    CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+    CGEventRef raw = CGEventCreateMouseEvent(NULL, type, CGPointMake(at.x, top - at.y), kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(raw, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, raw);
+    CFRelease(raw);
 }
 
 // Runs the app until it has nothing to do. Says how long its longest event took, in seconds.
@@ -145,6 +148,7 @@ static void check_edges(void) {
     Shell *shell = [Shell new];
     shell.shellHandle = 7;
     win.delegate = shell;
+    win.level = NSFloatingWindowLevel;
     [win makeKeyAndOrderFront:nil];
     check(cowork_shell_adopt(7, 3, NULL, 0) == 1, @"a window with edges is known");
     cowork_shell_ground(3, 0x262624);
@@ -161,22 +165,29 @@ static void check_edges(void) {
         [win setFrame:usual display:YES];
         settle();
         NSPoint from = drags[i].at, by = drags[i].by;
-        // AppKit holds a press on an edge until the mouse moves or goes up, so the first step has to be there already.
-        mouse(win, NSEventTypeLeftMouseDown, from, 1);
+        __block BOOL moved = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            mouse(kCGEventMouseMoved, from);
+            usleep(100000);
+            mouse(kCGEventLeftMouseDown, from);
+            for (int k = 1; k <= 10; k++) {
+                usleep(20000);
+                mouse(kCGEventLeftMouseDragged, NSMakePoint(from.x + by.x * k / 10, from.y + by.y * k / 10));
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{ moved = YES; });
+        });
         double longest = 0;
-        for (int k = 1; k <= 10; k++) {
-            mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x + by.x * k / 10, from.y + by.y * k / 10), 1);
-            longest = MAX(longest, settle());
-        }
+        while (!moved) longest = MAX(longest, settle());
+        longest = MAX(longest, settle());
         if (i == 0) check(seen_width(win) == 500, @"a new size waits for its picture");
         cowork_shell_resized();
         [CATransaction flush];
         if (i == 0) { usleep(50000); check(seen_width(win) == 560, @"and shows with it"); }
         BOOL there = NSEqualRects(win.frame, drags[i].to);
-        mouse(win, NSEventTypeLeftMouseUp, NSMakePoint(from.x + by.x, from.y + by.y), 1);
+        mouse(kCGEventLeftMouseUp, NSMakePoint(from.x + by.x, from.y + by.y));
         settle();
         cowork_shell_resized();
-        mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x, from.y), 1);
+        mouse(kCGEventLeftMouseDragged, from);
         settle();
         cowork_shell_resized();
         if (!there) printf("frame %s\n", NSStringFromRect(win.frame).UTF8String);

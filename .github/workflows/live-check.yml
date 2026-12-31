@@ -21,7 +21,7 @@ jobs:
       - name: Smoke, three times
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          for n in 1 2 3; do blood/native_shell/smoke.sh 2>&1 | tail -22 | tee "$RUNNER_TEMP/out/smoke$n.txt" || true; done
+          for n in 1 2 3; do (sleep 60; p=$(pgrep -x pages) && sample $p 1 -file "$RUNNER_TEMP/out/hang$n.sample") >/dev/null 2>&1 & blood/native_shell/smoke.sh 2>&1 | tail -22 | tee "$RUNNER_TEMP/out/smoke$n.txt" || true; kill %% 2>/dev/null || true; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

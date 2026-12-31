@@ -1,0 +1,60 @@
+name: Live check
+on:
+  push:
+    branches: [claude/project-thread-0me0ov]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: live-check
+  cancel-in-progress: true
+jobs:
+  edges:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Smoke, with a sample when it hangs
+        working-directory: blood/native_shell
+        run: |
+          sw_vers; mkdir -p "$RUNNER_TEMP/out"; out="$RUNNER_TEMP/out"
+          sed 's/@autoreleasepool {/setbuf(stdout, NULL); @autoreleasepool {/' smoke/pages.m > smoke/pages_now.m
+          clang -std=c11 -fobjc-arc src/c/mac.m src/c/pages_mac.m smoke/pages_now.m -framework AppKit -framework CoreGraphics -framework Foundation -framework ImageIO -framework QuartzCore -framework UserNotifications -framework WebKit -o "$out/pages"
+          python3 smoke/server.py > "$out/port" & server=$!
+          sleep 2
+          "$out/pages" "$(cat "$out/port")" smoke/photo.heic > "$out/pages.txt" 2>&1 & pages=$!
+          for _ in $(seq 60); do kill -0 $pages 2>/dev/null || break; sleep 1; done
+          if kill -0 $pages 2>/dev/null; then echo "HANGS"; sample $pages 2 -file "$out/pages.sample" >/dev/null; kill -9 $pages; fi
+          kill $server || true
+          cat "$out/pages.txt"
+          sed -n '/Call graph/,/Total number/p' "$out/pages.sample" 2>/dev/null | head -60 || true
+      - name: Drag the edge of the real app
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out="$RUNNER_TEMP/out"
+          clang -fobjc-arc blood/.live/drag.m -framework AppKit -o "$out/drag"
+          gh run download 52847961968 -R "$GITHUB_REPOSITORY" -n blood-dev-signed-mac -D "$RUNNER_TEMP/dmg"
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP"/dmg/*.dmg
+          cp -R "$RUNNER_TEMP/image/Cowork Blood.app" "$RUNNER_TEMP/"
+          mkdir -m 700 "$RUNNER_TEMP/home"; mkdir "$RUNNER_TEMP/project"
+          printf '{"format":"desktop-1","setup":{"status":"completed","reached":5},"projectsEnabled":true,"projects":["%s"],"lastProject":"%s","tools":true,"autoStart":true}' "$RUNNER_TEMP/project" "$RUNNER_TEMP/project" > "$RUNNER_TEMP/home/desktop-preferences.json"
+          chmod 600 "$RUNNER_TEMP/home/desktop-preferences.json"
+          open -n "$RUNNER_TEMP/Cowork Blood.app" --args --dir "$RUNNER_TEMP/project" --home "$RUNNER_TEMP/home"
+          sleep 20
+          pid="$(pgrep -f 'Cowork Blood.app/Contents/MacOS/Cowork' | head -1)"
+          screencapture -x "$out/before.png"
+          "$out/drag" "$pid" | tee "$out/drag.txt" || true
+          screencapture -x "$out/after.png"
+          sample "$pid" 2 -file "$out/app.sample" >/dev/null
+          sed -n '/Call graph/,/Total number/p' "$out/app.sample" | head -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-${{ matrix.os }}
+          path: ${{ runner.temp }}/out

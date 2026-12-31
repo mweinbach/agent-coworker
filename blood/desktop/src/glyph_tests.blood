@@ -121,3 +121,30 @@ test "the balloon also pops when the last step was not drawn yet, and the finish
         assert s.glyph.pop == 0
     }
 }
+
+test "an answer that comes whole pops the balloon at the line of its steps, not below the answer" {
+    provide { ui.WindowHost } {
+        let s = fixture("chat")
+        s.feed = Feed {}
+        s.running = "run"
+        s.feed.record("run","read",.Tool,"read","{\"input\":{\"filePath\":\"Notes.md\"},\"output\":\"x\"}","",true)
+        let a = Pane.new(s)
+        let _ = s.tend_glyph(a.w,10_000)
+        a.show(s)
+        let _ = s.tend_glyph(a.w,12_000)
+        let head = s.glyph.group ?? { assert false; return }
+        let line = a.w.rect_of(steps_key(head)) ?? { assert false; return }
+        s.feed.record("run","answer",.Agent,"Cowork","Three points are open.","",true)
+        assert s.waits_for_words()
+        a.show(s)
+        let _ = s.tend_glyph(a.w,12_016)
+        assert s.glyph.group == .Some(head) && s.glyph_room(head) == GLYPH_ROOM
+        s.running = ""
+        a.show(s)
+        let _ = s.tend_glyph(a.w,12_032)
+        assert s.glyph.pop == 12_032
+        let _ = s.tend_glyph(a.w,13_000)
+        assert s.glyph.pop == 0 && s.glyph_room(head) == 0.0
+        assert s.glyph.pop_at.y >= line.y && s.glyph.pop_at.y+20.0 <= line.y+line.h
+    }
+}

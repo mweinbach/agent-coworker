@@ -46,21 +46,32 @@ fn State.logo_at_greeting(s: State) -> LogoMoment {
     if t < GLYPH_ENTER { .Enter(t) } else if s.glyph.played != 0 && round < GLYPH_DRIFT { .Drift(round) } else { .Rest }
 }
 
-/// The balloon that pops where the logo was, over what came in its place.
+/// The balloons that pop where the logo was, over what came in its place: in the chat, and in the transcript of a helper.
 fn pop_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    pop_at_work(s,mut v,p,"pop")
+    for h in s.helper { pop_at_work(h,mut v,p,"pop-helper") }
+}
+
+priv fn pop_at_work(s: State, mut v: ui.View<Msg>, p: Paint, name: str) {
     if s.glyph.pop == 0 { return }
     let r = s.glyph.pop_at
     let style = v.style(ui.Style { overlay: true })
-    v.col("pop",ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(0.0,r.x), top: std.num.max(0.0,r.y) }, style }) { mut v =>
+    v.col(name,ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(0.0,r.x), top: std.num.max(0.0,r.y) }, style }) { mut v =>
         logo_mark(mut v,p,20.0,.Pop(seconds(s.glyph.now,s.glyph.pop)))
     }
 }
 
+/// The group of steps whose line keeps the logo a moment longer. An answer that comes whole is there just before its turn ends,
+/// and the logo would jump below it only to pop.
+fn State.logo_lingers(s: State) -> Option<u64> {
+    let g = s.glyph
+    if s.glyph_rests() || g.seen == 0 || g.pop != 0 || !s.waits_for_words() || g.waits != 0 && g.now >= g.waits+STILL_THERE { return .None }
+    g.group
+}
+
 /// The room that a finished group of steps still keeps for the balloon in front of its line. The line glides over after the pop.
 fn State.glyph_room(s: State, head: u64) -> f32 {
-    if s.glyph.group != .Some(head) || s.is_still() { return 0.0 }
-    // Between the last step and the pop the line waits where it is.
-    if s.glyph.pop == 0 { return if s.glyph.seen != 0 { GLYPH_ROOM } else { 0.0 } }
+    if s.glyph.pop == 0 || s.glyph.group != .Some(head) { return 0.0 }
     GLYPH_ROOM*(1.0-ease_both((seconds(s.glyph.now,s.glyph.pop)-GLYPH_SWELL-0.06)/(GLYPH_POP-GLYPH_SWELL-0.06)))
 }
 
@@ -74,9 +85,9 @@ priv fn State.glyph_row(s: State) -> Option<(Option<u64>,bool)> {
     if s.feed.rows[i].is_step() { .Some((.Some(s.feed.rows[i].head),true)) } else { .None }
 }
 
-priv fn State.glyph_key(s: State) -> Option<ui.Id> {
+/// `chat` is the pane that the feed is in.
+priv fn State.glyph_key(s: State, chat: ui.Id) -> Option<ui.Id> {
     let (row,leads) = s.glyph_row() ?? return .None
-    let chat = in_window("shell").child("main").child("chat")
     let i = row ?? return .Some(chat.child("wait").child("working").child("glyph"))
     .Some(chat.child("feed").child("transcript").index(i).child(if leads { "head" } else { "working" }).child("glyph"))
 }
@@ -88,16 +99,54 @@ priv fn GlyphClock.follow_turn(mut g: GlyphClock, running: str, now: u64) {
     g.now = now
 }
 
+/// Follows the logo at work in the feed of `pane`, and starts the pop when it leaves. `shows` is false when another page covers it.
+priv fn State.follow_work(mut s: State, w: ui.Scene<Msg>, now: u64, pane: ui.Id, shows: bool) {
+    let running = s.running.clone()
+    s.glyph.follow_turn(running,now)
+    let chat = s.glyph_chat()
+    let key = s.glyph_key(pane)
+    if key is .Some(id) {
+        if s.glyph.seen == 0 || s.glyph.chat != chat { s.glyph.seen = now; s.glyph.chat = chat; s.glyph.last = .None; s.glyph.group = .None; s.glyph.waits = 0 }
+        let leads = s.glyph_row() is .Some((_,true))
+        if leads { s.glyph.waits = 0 } else if s.glyph.waits == 0 { s.glyph.waits = now }
+        if !leads && s.logo_lingers().is_some() {
+            s.glyph.last_at = now
+            s.glyph.moves = true
+        } else if w.rect_of(id) is .Some(r) {
+            s.glyph.last = .Some(r)
+            s.glyph.last_at = now
+            s.glyph.group = if s.glyph_row() is .Some((row,true)) { row } else { .None }
+            s.glyph.moves = true
+        } else if now > s.glyph.last_at+STILL_THERE {
+            // Between two steps the row may be new and not drawn yet. For that moment the logo still counts as where it was.
+            s.glyph.last = .None
+        } else { s.glyph.moves = true }
+    } else if s.glyph.seen != 0 {
+        // Another chat, or a page over it, takes the logo away without a sound.
+        let stood = now >= s.glyph.seen+LEAST_SEEN
+        if stood && s.glyph.chat == chat && shows && s.glyph.last is .Some(r) { s.glyph.pop = now; s.glyph.pop_at = r }
+        s.glyph.seen = 0
+        s.glyph.last = .None
+    }
+    if s.glyph.pop != 0 { if s.glyph.chat != chat || seconds(now,s.glyph.pop) >= GLYPH_POP { s.glyph.pop = 0 } else { s.glyph.moves = true } }
+    // The balloon stays at the line of its steps, wherever the answer moves that.
+    if s.glyph.pop != 0 && s.glyph.group is .Some(head) && w.rect_of(steps_key(pane,head)) is .Some(r) { s.glyph.pop_at = ui.Rect.new(r.x,r.y+(r.h-20.0)/2.0,20.0,20.0) }
+    if s.is_still() { s.glyph.moves = false; s.glyph.pop = 0 }
+}
+
 /// Moves the logo on. Runs once in each turn of the event loop, and says whether to draw again.
 fn State.tend_glyph(mut s: State, w: ui.Scene<Msg>, now: u64) -> bool {
     let was = s.glyph.moves
-    let running = s.running.clone()
-    s.glyph.follow_turn(running,now)
     s.glyph.moves = false
+    let shows = s.screen is .Chat
+    s.follow_work(w,now,chat_key(),shows)
+    let still = s.is_still()
     for h in mut s.helper {
-        let running = h.running.clone()
-        h.glyph.follow_turn(running,now)
-        if h.glyph_row().is_some() { s.glyph.moves = true }
+        // A helper has no settings of its own.
+        h.pages.ease.still = still
+        h.glyph.moves = false
+        h.follow_work(w,now,helper_key(w),shows)
+        if h.glyph.moves { s.glyph.moves = true }
     }
     let home = greeting_key()
     match w.rect_of(home) {
@@ -113,40 +162,12 @@ fn State.tend_glyph(mut s: State, w: ui.Scene<Msg>, now: u64) -> bool {
             if !is_up || plays { s.glyph.moves = true }
         }
     }
-    let chat = s.glyph_chat()
-    let key = s.glyph_key()
-    if key is .Some(id) {
-        if s.glyph.seen == 0 || s.glyph.chat != chat { s.glyph.seen = now; s.glyph.chat = chat; s.glyph.last = .None; s.glyph.group = .None; s.glyph.waits = 0 }
-        let leads = s.glyph_row() is .Some((_,true))
-        if leads { s.glyph.waits = 0 } else if s.glyph.waits == 0 { s.glyph.waits = now }
-        if !leads && s.glyph.group.is_some() && now < s.glyph.waits+STILL_THERE {
-            // An answer that comes whole stands here for a moment before its turn ends. The logo doesn't count as below it yet.
-            s.glyph.last_at = now
-            s.glyph.moves = true
-        } else if w.rect_of(id) is .Some(r) {
-            s.glyph.last = .Some(r)
-            s.glyph.last_at = now
-            s.glyph.group = if s.glyph_row() is .Some((row,true)) { row } else { .None }
-            s.glyph.moves = true
-        } else if now > s.glyph.last_at+STILL_THERE {
-            // Between two steps the row may be new and not drawn yet. For that moment the logo still counts as where it was.
-            s.glyph.last = .None
-        } else { s.glyph.moves = true }
-    } else if s.glyph.seen != 0 {
-        // Another chat, or a page over it, takes the logo away without a sound.
-        let stood = now >= s.glyph.seen+LEAST_SEEN
-        if stood && s.glyph.chat == chat && s.screen is .Chat && s.glyph.last is .Some(r) { s.glyph.pop = now; s.glyph.pop_at = r }
-        s.glyph.seen = 0
-        s.glyph.last = .None
-    }
-    if s.glyph.pop != 0 { if s.glyph.chat != chat || seconds(now,s.glyph.pop) >= GLYPH_POP { s.glyph.pop = 0 } else { s.glyph.moves = true } }
-    // The balloon stays at the line of its steps, wherever the answer moves that.
-    if s.glyph.pop != 0 && s.glyph.group is .Some(head) && w.rect_of(steps_key(head)) is .Some(r) { s.glyph.pop_at = ui.Rect.new(r.x,r.y+(r.h-20.0)/2.0,20.0,20.0) }
-    if s.is_still() { s.glyph.moves = false; s.glyph.pop = 0 }
+    if still { s.glyph.moves = false }
     // Once more after the end, so that the last picture is the one at rest.
     s.glyph.moves || was
 }
 
 priv fn State.glyph_chat(s: State) -> u64 { ui.key(s.active).bits }
-priv fn greeting_key() -> ui.Id { in_window("shell").child("main").child("chat").child("home").child("hello").child("glyph") }
-priv fn steps_key(head: u64) -> ui.Id { in_window("shell").child("main").child("chat").child("feed").child("transcript").index(head).child("head") }
+priv fn greeting_key() -> ui.Id { chat_key().child("home").child("hello").child("glyph") }
+priv fn chat_key() -> ui.Id { in_window("shell").child("main").child("chat") }
+priv fn steps_key(pane: ui.Id, head: u64) -> ui.Id { pane.child("feed").child("transcript").index(head).child("head") }

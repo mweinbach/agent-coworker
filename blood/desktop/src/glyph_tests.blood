@@ -133,12 +133,25 @@ test "an answer that comes whole pops the balloon at the line of its steps, not 
         a.show(s)
         let _ = s.tend_glyph(a.w,12_000)
         let head = s.glyph.group ?? { assert false; return }
-        let line = a.w.rect_of(steps_key(head)) ?? { assert false; return }
+        let line = a.w.rect_of(steps_key(chat_key(),head)) ?? { assert false; return }
         s.feed.record("run","answer",.Agent,"Cowork","Three points are open.","",true)
         assert s.waits_for_words()
         a.show(s)
         let _ = s.tend_glyph(a.w,12_016)
-        assert s.glyph.group == .Some(head) && s.glyph_room(head) == GLYPH_ROOM
+        assert s.logo_lingers() == .Some(head)
+        a.show(s)
+        // The logo still leads the steps, and nothing shows below the answer.
+        assert a.w.rect_of(steps_key(chat_key(),head).child("glyph")).is_some()
+        let below = chat_key().child("feed").child("transcript").index(1).child("working")
+        assert a.w.rect_of(below).is_none()
+        // A turn that goes on after its words gets the row below them, and the steps let go of the logo.
+        let on = Pane.new(s)
+        let kept = s.glyph.clone()
+        let _ = s.tend_glyph(on.w,12_300)
+        assert s.logo_lingers().is_none()
+        on.show(s)
+        assert on.w.rect_of(below).is_some() && on.w.rect_of(steps_key(chat_key(),head).child("glyph")).is_none()
+        s.glyph = move kept
         s.running = ""
         a.show(s)
         let _ = s.tend_glyph(a.w,12_032)
@@ -146,5 +159,30 @@ test "an answer that comes whole pops the balloon at the line of its steps, not 
         let _ = s.tend_glyph(a.w,13_000)
         assert s.glyph.pop == 0 && s.glyph_room(head) == 0.0
         assert s.glyph.pop_at.y >= line.y && s.glyph.pop_at.y+20.0 <= line.y+line.h
+    }
+}
+
+test "the logo in the transcript of a helper pops too, and stands still when motion is reduced" {
+    provide { ui.WindowHost } {
+        let s = fixture("helper-transcript")
+        for h in mut s.helper { h.feed = Feed { helper: true }; h.running = "helper-run"; h.feed.record("helper-run","read",.Tool,"read","{}","",true) }
+        assert !s.helper.is_empty()
+        let a = Pane.new(s)
+        let _ = s.tend_glyph(a.w,10_000)
+        a.show(s)
+        let _ = s.tend_glyph(a.w,12_000)
+        assert s.helper[0].glyph.last.is_some() && s.glyph.moves
+        for h in mut s.helper { h.running = "" }
+        a.show(s)
+        let _ = s.tend_glyph(a.w,12_016)
+        assert s.helper[0].glyph.pop == 12_016 && s.glyph.pop == 0
+        let place = s.helper_place(a.w) ?? { assert false; return }
+        assert s.helper[0].glyph.pop_at.x >= place.x
+        a.show(s)
+        assert a.w.rect_of(in_window("pop-helper").child("glyph")).is_some()
+        s.pages.options.still = true
+        for h in mut s.helper { h.running = "helper-run" }
+        let _ = s.tend_glyph(a.w,20_000)
+        assert !s.glyph.moves && s.helper[0].logo_at_work() is .Rest && s.helper[0].glyph.pop == 0
     }
 }

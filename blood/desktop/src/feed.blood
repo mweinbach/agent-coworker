@@ -508,10 +508,13 @@ fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 }
 
 /// Where the transcript of a helper is in the window.
-fn State.helper_place(s: State, scene: ui.Scene<Msg>) -> Option<ui.Rect> {
+fn State.helper_place(s: State, scene: ui.Scene<Msg>) -> Option<ui.Rect> { scene.rect_of(helper_key(scene)) }
+
+/// The transcript of a helper, in the right column or in its drawer.
+fn helper_key(scene: ui.Scene<Msg>) -> ui.Id {
     let docked = in_window("shell").child("rail")
     let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
-    scene.rect_of(rail.child("body").child("helper"))
+    rail.child("body").child("helper")
 }
 
 /// Says whether another drawing is needed, for another width. While a panel slides, the old heights do.

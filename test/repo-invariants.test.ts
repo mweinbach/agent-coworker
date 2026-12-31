@@ -438,7 +438,7 @@ describe("repository architecture and config invariants", () => {
       .sort()
       .map((rel) => {
         const bytes = fs.readFileSync(path.join(REPO_ROOT, rel));
-        const name = path.posix.relative("crates/cowork-desktop/packaging/icons", rel);
+        const name = rel.slice("crates/cowork-desktop/packaging/icons/".length);
         return `${createHash("sha256").update(bytes).digest("hex")}  ${name}`;
       });
     expect(now.length).toBeGreaterThan(0);

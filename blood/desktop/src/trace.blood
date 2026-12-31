@@ -48,10 +48,11 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
     let open = s.feed.is_open(head)
     let line = group_line(s,head,live)
     let can_retry = !live && !(g.retry is .None) && s.can_retry_tool()
-    let room = width-(if live { GLYPH_ROOM } else { s.glyph_room(head) })-21.0-if can_retry { 86.0 } else { 0.0 }
-    let lead = if live { 0.0 } else { s.glyph_room(head) }
+    let leads = live || s.logo_lingers() == .Some(head)
+    let room = width-(if leads { GLYPH_ROOM } else { s.glyph_room(head) })-21.0-if can_retry { 86.0 } else { 0.0 }
+    let lead = if leads { 0.0 } else { s.glyph_room(head) }
     v.row("head",ui.Box { align: .Center, h: .Fixed { pt: 26.0 }, gap: 10.0, pad: ui.Insets { left: lead } }) { mut v =>
-        if live { working_logo(mut v,p,s.logo_at_work()) }
+        if leads { working_logo(mut v,p,s.logo_at_work()) }
         let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
         v.row("line",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, style }) { mut v =>
             v.on_click(.Chat(.Group(s.row_number(head))))

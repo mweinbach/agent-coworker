@@ -126,7 +126,7 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let at = s.feed.list.shown()
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
     // While nothing else shows that a turn runs, its last message does. A line below the list would move all of it.
-    let waits = s.waits_for_words()
+    let waits = s.waits_for_words() && s.logo_lingers().is_none()
     v.stack("feed",ui.Box { h: .Fill, max_w: 768.0 }) { mut v =>
         v.list("transcript",ui.Box { h: .Fill },at) { mut v =>
             for i in at.first..std.num.min(at.end,s.feed.rows.len()) {

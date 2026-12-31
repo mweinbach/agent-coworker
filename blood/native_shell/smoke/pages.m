@@ -161,10 +161,9 @@ static void check_edges(void) {
         [win setFrame:usual display:YES];
         settle();
         NSPoint from = drags[i].at, by = drags[i].by;
+        // AppKit holds a press on an edge until the mouse moves or goes up, so the first step has to be there already.
         mouse(win, NSEventTypeLeftMouseDown, from, 1);
-        double longest = settle();
-        BOOL still = NSEqualRects(win.frame, usual);
-        // AppKit begins its loop with the first steps, and drops those that wait by then.
+        double longest = 0;
         for (int k = 1; k <= 10; k++) {
             mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x + by.x * k / 10, from.y + by.y * k / 10), 1);
             longest = MAX(longest, settle());
@@ -180,8 +179,8 @@ static void check_edges(void) {
         mouse(win, NSEventTypeLeftMouseDragged, NSMakePoint(from.x, from.y), 1);
         settle();
         cowork_shell_resized();
-        if (!there || !still) printf("frame %s\n", NSStringFromRect(win.frame).UTF8String);
-        check(still && there && NSEqualRects(win.frame, drags[i].to), [NSString stringWithFormat:@"the mouse drags %s", drags[i].what]);
+        if (!there) printf("frame %s\n", NSStringFromRect(win.frame).UTF8String);
+        check(there && NSEqualRects(win.frame, drags[i].to), [NSString stringWithFormat:@"the mouse drags %s", drags[i].what]);
         check(longest < 0.2, [NSString stringWithFormat:@"without holding up the app (%.0f ms)", longest * 1000]);
     }
     cowork_shell_forget(3);
@@ -189,6 +188,9 @@ static void check_edges(void) {
 }
 
 int main(int argc, char **argv) {
+    // A test that waits for good ends here, and the log shows how far it came.
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    alarm(120);
     @autoreleasepool {
         if (argc < 2) return 2;
         [NSApplication sharedApplication];

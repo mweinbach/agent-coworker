@@ -15,11 +15,13 @@ fn fetch(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs
                 if hop == MAX_REDIRECTS { fail tool_core.error("Exceeded maximum redirects (${MAX_REDIRECTS}) while fetching '${first.text}'.") }
                 url = redirect(url, location)?
             }
-            .Text { html } => {
-                let text = std.text.from_utf8_lossy(response.bytes)
-                let rendered = if html { page_text(text, .Some(url.clone()), limit) } else { text }
+            .Text { html, mime } => {
+                let rendered = decode_text(response.bytes, mime, html)
                 if html {
-                    let title = title_of(text)
+                    let page = read_page(rendered)
+                    let title = page.title.clone()
+                    rendered = text_of(page, .Some(url.clone()), limit)
+                    if rendered.is_empty() { rendered = "[No readable text. The page may need JavaScript, which webFetch does not run.]" }
                     if title != "" && !rendered.starts_with("# $title\n") { rendered = "Page title: $title\n\n$rendered" }
                 }
                 interrupted("webFetch")?

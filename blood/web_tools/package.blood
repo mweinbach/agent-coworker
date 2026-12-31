@@ -4,12 +4,13 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "code_pages" }
         Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
+        Dep { name: "html" }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "office_html" }
         Dep { name: "runtime_core" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }

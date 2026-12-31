@@ -12,9 +12,11 @@
 /// - For DNS pinning, HTTPS uses model_http.BloodTls on every platform. The Apple layer would do a
 ///   separate lookup. Blood TLS supports TLS 1.3 only and is unaudited. A system DNS lookup already
 ///   in progress may outlast cancellation or the deadline.
-/// - The first main, article or body is read with office_html's bounded document reader. Markdown
-///   is for reading. It can differ in spacing, tables, links and malformed markup. The request asks
-///   for identity encoding. Unknown compressed content is refused. Text is decoded as lossy UTF-8.
+/// - The page is read into a tree of limited size and depth. Menus, notices and what people can't see
+///   are left out of the first main, article or body. The Markdown has fences with a language, tables
+///   of data, pictures with their description, and formulas as TeX, so it differs from Rust's.
+/// - Text is decoded from the encoding that the server or the page names, else as lossy UTF-8. The
+///   request asks for identity encoding. Unknown compressed content is refused. No scripts are run.
 /// - Web input is capped at 5 MiB, downloads at 50 MiB. Inline text defaults to 30,000 Unicode
 ///   characters with an explicit maximum of 200,000. Five redirects and 1,000 download names at most.
 namespace web_tools

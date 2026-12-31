@@ -1,0 +1,19 @@
+namespace web_tools
+
+test "the text of a page is in the encoding that it or the server names" {
+    assert decode_text([0x63, 0x61, 0x66, 0xE9], "text/html; charset=ISO-8859-1", true) == "café"
+    assert decode_text([0x93, 0xFA, 0x96, 0x7B], "text/plain; charset=\"Shift_JIS\"", false) == "日本"
+    let page = std.bytes.of_str("<html><head><meta charset=windows-1251></head>")
+    page.push(0xC4)
+    assert decode_text(page, "text/html", true).ends_with("Д")
+    // The server knows better, and only HTML has such a tag.
+    assert decode_text(page, "text/html; charset=windows-1252", true).ends_with("Ä")
+    assert decode_text(page, "text/plain", false).ends_with("\u{fffd}")
+}
+
+test "without a name that is known, text is UTF-8" {
+    assert decode_text(std.bytes.of_str("naïve"), "text/html; charset=nonsense", true) == "naïve"
+    assert decode_text(std.bytes.of_str("\u{feff}é"), "text/html; charset=windows-1252", true) == "é"
+    assert decode_text([0x61, 0xFF], "", true) == "a\u{fffd}"
+    assert decode_text([], "text/html", true) == ""
+}

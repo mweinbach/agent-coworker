@@ -1,0 +1,36 @@
+/// Text from the bytes of a page, in the encoding that the page names, as browsers find it.
+namespace web_tools
+
+/// How much of a page browsers look at for its `<meta>`.
+priv const META_BYTES: u64 = 1024
+
+fn decode_text(bytes: [u8], mime: str, is_html: bool) -> str {
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return std.text.from_utf8_lossy(bytes[3..]) }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { return code_pages.decode(bytes[2..], .Utf16Le) }
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return code_pages.decode(bytes[2..], .Utf16Be) }
+    if charset_in(mime) is .Some(encoding) { return code_pages.decode(bytes, encoding) }
+    if is_html {
+        let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), META_BYTES)])
+        // Who can read this as single bytes knows that the page isn't UTF-16, whatever it says.
+        if charset_in(head) is .Some(encoding) && !(encoding is .Utf16Le | .Utf16Be) { return code_pages.decode(bytes, encoding) }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What follows the first `charset=` with a name that we know, in a header or in `<meta>`.
+priv fn charset_in(text: str) -> Option<code_pages.Encoding> {
+    let lower = std.text.ascii_lower_str(text)
+    let at: u64 = 0
+    while (try lower.find_from("charset", at)) is .Ok(found) {
+        at = found + 7
+        let from = at
+        while from < lower.len() && std.text.is_ascii_space(lower.byte(from)) { from += 1 }
+        if from >= lower.len() || lower.byte(from) != '=' { continue }
+        from += 1
+        while from < lower.len() && (std.text.is_ascii_space(lower.byte(from)) || lower.byte(from) is '"' | '\'') { from += 1 }
+        let to = from
+        while to < lower.len() && (std.text.is_ascii_alnum(lower.byte(to)) || lower.byte(to) is '-' | '_' | ':' | '.') { to += 1 }
+        if code_pages.Encoding.of_name(lower[from..to]) is .Some(encoding) { return .Some(encoding) }
+    }
+    .None
+}

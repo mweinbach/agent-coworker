@@ -1,0 +1,54 @@
+/// Formulas of a page as the TeX that models know.
+namespace web_tools
+
+/// Pages often keep the source for programs that read aloud. Without it, the formula is put together from its parts.
+fn formula_of(page: Page, node: u64) -> str {
+    let source = page.attr(node, "alttext") ?? ""
+    let note = page.find(node, "annotation")
+    if source.trim().is_empty() && note != 0 && (page.attr(note, "encoding") ?? "").contains("tex") { source = parts_as_tex(page, note) }
+    if source.trim().is_empty() { source = parts_as_tex(page, node) }
+    std.text.join(std.text.split_whitespace(source), " ")
+}
+
+priv fn parts_as_tex(page: Page, node: u64) -> str {
+    let out = ""
+    let at = page.nodes[node].first
+    while at != 0 {
+        out.push(as_tex(page, at))
+        at = page.nodes[at].next
+    }
+    out
+}
+
+priv fn as_tex(page: Page, node: u64) -> str {
+    let tag = page.nodes[node].tag
+    if tag.is_empty() { return std.text.join(std.text.split_whitespace(page.text(node)), " ") }
+    match tag {
+        "annotation" | "annotation-xml" => return ""
+        "msqrt" => return "\\sqrt{${parts_as_tex(page, node)}}"
+        "mtext" => return "\\text{${parts_as_tex(page, node)}}"
+        "mspace" => return " "
+        "mtr" => return "${parts_as_tex(page, node)} \\\\ "
+        "mtd" => return "${parts_as_tex(page, node)} & "
+        "msup" | "msub" | "msubsup" | "mfrac" | "mroot" | "munder" | "mover" | "munderover" => {}
+        _ => return parts_as_tex(page, node)
+    }
+    let parts: Vec<str> = []
+    let at = page.nodes[node].first
+    while at != 0 {
+        // White space between the tags is no part.
+        if !page.nodes[at].tag.is_empty() { parts.push(as_tex(page, at)) }
+        at = page.nodes[at].next
+    }
+    while parts.len() < 3 { parts.push("") }
+    match tag {
+        "mfrac" => "\\frac{${parts[0]}}{${parts[1]}}"
+        "mroot" => "\\sqrt[${parts[1]}]{${parts[0]}}"
+        "msup" | "mover" => "${parts[0]}${small("^", parts[1])}"
+        "msub" | "munder" => "${parts[0]}${small("_", parts[1])}"
+        _ => "${parts[0]}${small("_", parts[1])}${small("^", parts[2])}"
+    }
+}
+
+/// What is raised or lowered, in brackets when it is more than a letter.
+priv fn small(mark: str, text: str) -> str { if text.is_empty() { "" } else if text.len() == 1 { "$mark$text" } else { "$mark{$text}" } }

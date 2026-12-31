@@ -166,7 +166,7 @@ fn classify(content_type: str, url: std.url.Url, disposition: str) -> Content fa
     if !suffix.is_empty() {
         return .Download { kind: "document", name: with_suffix(name, suffix), mime: content_type.clone() }
     }
-    if mime == "" || mime.starts_with("text/") || structured { return .Text { html: mime.contains("html") } }
+    if mime == "" || mime.starts_with("text/") || structured { return .Text { html: mime.contains("html"), mime: content_type.clone() } }
     fail tool_core.error("Blocked non-text content type: ${content_type}")
 }
 

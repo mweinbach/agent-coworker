@@ -1,0 +1,60 @@
+namespace desktop
+
+priv fn titles(pages: Vec<Source>) -> str { std.text.join([p.title.clone() for p in pages],"|") }
+
+test "the list of sources leaves the reply and names its pages" {
+    let cases: Vec<(str,str,str)> = [
+        ("Done.\n\n<sources>\n- [A *b*](https://a.org/x_(y))\n- https://b.org/z\n1. [A again](https://a.org/x_(y))\n</sources>","Done.","A b|b.org"),
+        ("Done.\n<sources>[A](https://a.org), [B](https://b.org)</sources>\nMore.","Done.\n\nMore.","A|B"),
+        // Cut off before its end.
+        ("Done.\n\n<sources>\n- [A](https://a.org)","Done.","A"),
+        ("Done.\n\n**Sources:**\n\n<sources>\n- [A](https://a.org)\n</sources>","Done.","A"),
+        // A file has no page to show beside the chat.
+        ("Done.\n\n<sources>\n- [A](https://a.org)\n- [Plan](out/plan.pdf)\n</sources>","Done.\n\nSources:\n\n- [Plan](out/plan.pdf)","A"),
+        // As models write it without the tags.
+        ("Done.\n\n---\n\n## Sources\n\n* [A — b](https://a.org)\n* [C](https://c.org)\n","Done.","A — b|C"),
+        ("Done.\n\nSources:\n1. https://a.org/x\n2. <https://b.org/x>","Done.","a.org|b.org"),
+    ]
+    for (text,words,pages) in cases {
+        let (left,found) = without_sources(text)
+        assert left == words
+        assert titles(found) == pages
+    }
+}
+
+test "what only looks like a list of sources stays in the reply" {
+    for text in [
+        "Use this:\n\n```xml\n<sources>\n- [A](https://a.org)\n</sources>\n```",
+        "The `<sources>` tag holds links.",
+        "Done.\n\n## Sources\n\n- [A](https://a.org) says that it costs five",
+        "Done.\n\n## Sources\n\n- [Plan](out/plan.pdf)",
+        "## Sources\n\n- [A](https://a.org)\n\n## Next\n\nMore.",
+        "Done.\n\nSources:",
+    ] {
+        let (left,found) = without_sources(text)
+        assert left == text && found.is_empty()
+    }
+}
+
+test "a running reply never shows its list of sources" {
+    for list in ["<sources>\n- [Alpha](https://a.org/x)\n\n- [Beta](https://b.org/x)\n</sources>\n","---\n\n## Sources\n\n- [Alpha](https://a.org/x)\n- [Beta](https://b.org/x)\n","**Sources:**\n1. [Alpha](https://a.org/x)\n"] {
+        let f = Feed {}
+        let text = "First words.\n\nLast words.\n\n$list"
+        for i in 0..text.len() {
+            f.stream("t","m",.Agent,text[i..i+1].clone())
+            for b in f.rows[0].blocks { assert !plain(b.spans).contains("ources") && !plain(b.spans).contains("lpha") }
+            for b in f.rows[0].tail { assert !plain(b.spans).contains("ources") && !plain(b.spans).contains("lpha") }
+        }
+        f.record("t","m",.Agent,"Cowork","","",true)
+        assert f.rows[0].text == "First words.\n\nLast words." && f.rows[0].pages[0].title == "Alpha"
+        // The same end once more changes nothing.
+        f.record("t","m",.Agent,"Cowork","","",true)
+        assert f.rows[0].pages[0].title == "Alpha"
+    }
+}
+
+test "a running reply shows on when the heading was not one of a list" {
+    let f = Feed {}
+    f.stream("t","m",.Agent,"## Sources\n\nThe river has two of them.\n")
+    assert f.rows[0].blocks.len()+f.rows[0].tail.len() == 2
+}

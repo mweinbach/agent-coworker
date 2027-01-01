@@ -4,7 +4,16 @@
 /// they are ready.
 namespace desktop
 
-struct Steer { tag: str, turn: str, text: str, refs: Vec<Mention> = [], files: Vec<str> = [], accepted: bool = false }
+struct Steer {
+    tag: str, turn: str, text: str, refs: Vec<Mention> = [], files: Vec<str> = [], accepted: bool = false,
+    /// The request that carries it. Its answer counts wherever the user is by then.
+    asked: str = "",
+    /// It waited out of view, so the transcript that is read next tells whether it arrived.
+    away: bool = false,
+}
+
+const STEER_ENDED: str = "The reply ended before this could be added."
+const STEER_CUT: str = "The connection was lost before the model took it."
 
 /// A message that did not arrive, and why.
 struct Unsent { text: str, refs: Vec<Mention>, reason: str, files: Vec<str> = [] }
@@ -109,7 +118,7 @@ fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>, carried: SteerF
     // The message shows at the end of the chat.
     s.feed.follow = true
     s.feed.settle()
-    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone(), files: carried.files.clone() })
+    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone(), files: carried.files.clone(), asked: "desktop-${s.serial}" })
     s.chat.unsent = .None
     true
 }
@@ -129,14 +138,24 @@ fn Steer.files_beside(m: Steer) -> str {
 
 fn State.steer_accepted(mut s: State, tag: str) {
     for m in mut s.chat.steers { if m.tag == tag { m.accepted = true } }
+    for k in mut s.kept_steers { for m in mut k.steers { if m.tag == tag { m.accepted = true } } }
 }
 
 /// The message is in the transcript now.
-fn State.steer_arrived(mut s: State, tag: str) { if tag != "" { s.chat.steers = s.chat.steers.filter { m => m.tag != tag } } }
+fn State.steer_arrived(mut s: State, tag: str) {
+    if tag == "" { return }
+    s.chat.steers = s.chat.steers.filter { m => m.tag != tag }
+    if s.kept_steers.is_empty() { return }
+    for k in mut s.kept_steers { k.steers.retain({ m => m.tag != tag }) }
+    s.kept_steers.retain({ k => !k.is_empty() })
+}
 
 fn State.steer_failed(mut s: State, tag: str, reason: str) {
     let about_files = file_reason(reason)
     for m in s.chat.steers { if m.tag == tag { let failed = m.clone(); s.keep_unsent(failed,if failed.files.is_empty() { reason } else { about_files }) } }
+    for k in mut s.kept_steers {
+        for m in k.steers.clone() { if m.tag == tag { k.unsent = unsent_with(k.unsent,m,if m.files.is_empty() { reason } else { about_files }) } }
+    }
     s.steer_arrived(tag)
 }
 
@@ -153,8 +172,10 @@ priv fn joined_words(first: str, then: str) -> str {
     "${first}\n\n$then"
 }
 
-priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
-    if s.chat.unsent is .Some(old) {
+priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) { s.chat.unsent = unsent_with(s.chat.unsent,m,reason) }
+
+priv fn unsent_with(before: Option<Unsent>, m: Steer, reason: str) -> Option<Unsent> {
+    if before is .Some(old) {
         let joined = old.clone()
         if joined.files.is_empty() && m.files.is_empty() {
             joined.text.push("\n\n")
@@ -162,10 +183,9 @@ priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
         } else { joined.text = joined_words(old.text,m.text) }
         for r in m.refs { if !joined.refs.contains(r) && joined.refs.len() < 8 { joined.refs.push(r.clone()) } }
         for f in m.files { if !joined.files.contains(f) { joined.files.push(f.clone()) } }
-        s.chat.unsent = .Some(move joined)
-        return
+        return .Some(move joined)
     }
-    s.chat.unsent = .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300), files: m.files.clone() })
+    .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300), files: m.files.clone() })
 }
 
 /// Files that messages on their way or lost ones have.
@@ -174,6 +194,10 @@ fn State.steer_files(s: State) -> Vec<str> {
     for m in s.chat.steers { for f in m.files { all.push(f.clone()) } }
     if s.chat.unsent is .Some(m) { for f in m.files { all.push(f.clone()) } }
     if s.chat.again is .Some(m) { for f in m.files { all.push(f.clone()) } }
+    for k in s.kept_steers {
+        for m in k.steers { for f in m.files { all.push(f.clone()) } }
+        if k.unsent is .Some(m) { for f in m.files { all.push(f.clone()) } }
+    }
     all
 }
 
@@ -264,6 +288,200 @@ fn State.settle_again(mut s: State) {
     let rest = std.mem.take(mut s.chat.unsent)
     let back = lost.clone()
     if s.error != "" { back.reason = shorten(s.error,300) }
-    s.chat.unsent = .Some(move back)
-    if rest is .Some(more) { s.keep_unsent(Steer { tag: "", turn: "", text: more.text.clone(), refs: more.refs.clone(), files: more.files.clone() },more.reason) }
+    s.chat.unsent = unsent_joined(.Some(back),rest)
+}
+
+// Messages for a running turn whose chat went out of view before the model took them. Each waits with its own chat,
+// also when that is in another project or was in a small window that closed.
+//
+// While the connection follows the chat, its news settles them. What is still open when the user comes back is
+// compared with the transcript. A message that never arrived shows above the box again, as if the user had stayed.
+
+struct KeptSteers { root: str, chat: str, steers: Vec<Steer> = [], unsent: Option<Unsent> = .None }
+
+priv fn KeptSteers.is_empty(k: KeptSteers) -> bool { k.steers.is_empty() && k.unsent.is_none() }
+
+priv fn unsent_joined(first: Option<Unsent>, then: Option<Unsent>) -> Option<Unsent> {
+    let .Some(more) = then else { return first.clone() }
+    unsent_with(first,Steer { tag: "", turn: "", text: more.text.clone(), refs: more.refs.clone(), files: more.files.clone() },more.reason)
+}
+
+/// Ends the messages of `turn`, or all of them when that is empty.
+priv fn KeptSteers.end(mut k: KeptSteers, turn: str, reason: str) {
+    for m in std.mem.take(mut k.steers) {
+        if turn == "" || m.turn == turn { k.unsent = unsent_with(k.unsent,m,reason) } else { k.steers.push(m.clone()) }
+    }
+}
+
+/// What the chat in view has on its way or lost, taken from it.
+priv fn State.take_steers(mut s: State) -> KeptSteers {
+    let again = std.mem.take(mut s.chat.again)
+    let lost = std.mem.take(mut s.chat.unsent)
+    let k = KeptSteers { root: s.root.clone(), chat: s.active.clone(), steers: std.mem.take(mut s.chat.steers), unsent: unsent_joined(again,lost) }
+    for m in mut k.steers { m.away = true }
+    k
+}
+
+/// The chat goes out of view.
+fn State.keep_steers(mut s: State) {
+    if s.active == "" { s.chat.steers.clear(); s.chat.unsent = .None; return }
+    let k = s.take_steers()
+    s.adopt_steers(k)
+}
+
+priv fn State.adopt_steers(mut s: State, k: KeptSteers) {
+    if k.is_empty() { return }
+    for i in 0..s.kept_steers.len() {
+        if s.kept_steers[i].root != k.root || s.kept_steers[i].chat != k.chat { continue }
+        for m in k.steers { s.kept_steers[i].steers.push(m.clone()) }
+        s.kept_steers[i].unsent = unsent_joined(s.kept_steers[i].unsent,k.unsent)
+        return
+    }
+    s.kept_steers.push(k.clone())
+}
+
+/// The chat is in view again.
+fn State.restore_steers(mut s: State) {
+    if s.active == "" || s.kept_steers.is_empty() { return }
+    for k in std.mem.take(mut s.kept_steers) {
+        if k.root != s.root || k.chat != s.active { s.kept_steers.push(k.clone()); continue }
+        for m in k.steers { s.chat.steers.push(m.clone()) }
+        s.chat.unsent = unsent_joined(s.chat.unsent,k.unsent)
+    }
+}
+
+/// News of a chat out of view in the project `root`.
+fn State.hear_kept_steers(mut s: State, root: str, method: str, thread: str, p: std.json.Value) {
+    if s.kept_steers.is_empty() || !(method is "item/started" | "item/completed" | "turn/completed") { return }
+    for k in mut s.kept_steers {
+        if k.root != root || k.chat != thread || k.steers.is_empty() { continue }
+        if method == "turn/completed" {
+            let turn = string(get(p,"turn"),"id")
+            if turn != "" { k.end(turn,STEER_ENDED) }
+        } else if p.get_view("item") is .Some(item) {
+            k.steers.retain({ m => !m.is_item(item) })
+        }
+    }
+    s.kept_steers.retain({ k => !k.is_empty() })
+}
+
+/// Nobody follows the chats of `root` any more, or of any project when that is none.
+fn State.kept_steers_cut(mut s: State, root: Option<str>) {
+    for k in mut s.kept_steers {
+        if root is .Some(one) && one != k.root { continue }
+        k.end("",STEER_CUT)
+    }
+}
+
+/// The tag of the message that request `id` carries.
+priv fn State.steer_asked(s: State, id: str) -> Option<str> {
+    if id == "" { return .None }
+    for m in s.chat.steers { if m.asked == id { return .Some(m.tag.clone()) } }
+    for k in s.kept_steers { for m in k.steers { if m.asked == id { return .Some(m.tag.clone()) } } }
+    .None
+}
+
+/// Takes the answer to a message on its way, whichever chat or window sent it. Says whether it was one.
+fn State.steer_answer(mut s: State, frame: protocol.Incoming) -> bool {
+    let .Answer { id: .Text(id), answer } = frame else { return false }
+    let .Some(tag) = s.steer_asked(id) else { return false }
+    let _ = s.pending.remove(id)
+    match answer {
+        .Ok(_) => s.steer_accepted(tag)
+        .Err(e) => s.steer_failed(tag,e.message)
+    }
+    true
+}
+
+/// News for chats of a project that the main window doesn't show.
+fn State.hear_kept_frame(mut s: State, root: str, frame: protocol.Incoming) {
+    if s.kept_steers.is_empty() { return }
+    if frame is .Notification { method, params } {
+        if params is .Some(p) && method is "item/started" | "item/completed" | "turn/completed" { s.hear_kept_steers(root,method,string(p,"threadId"),p) }
+        return
+    }
+    let _ = s.steer_answer(frame)
+}
+
+/// The snapshot names a message only by its id.
+priv fn Steer.is_item(m: Steer, item: std.json.Value) -> bool {
+    if m.tag == "" { return false }
+    string(item,"clientMessageId") == m.tag || string(item,"id") == "userMessage:${m.turn}:${m.tag}"
+}
+
+priv fn Steer.is_in(m: Steer, read: std.json.Value) -> bool {
+    if read.get_view("thread") is .Some(t) && t.get_view("turns") is .Some(turns) {
+        for i in 0..turns.len() {
+            let .Some(turn) = turns.at_view(i) else { break }
+            if string(turn,"id") != m.turn { continue }
+            let .Some(items) = turn.get_view("items") else { break }
+            for j in 0..items.len() { if items.at_view(j) is .Some(item) && m.is_item(item) { return true } }
+        }
+    }
+    if read.get_view("coworkSnapshot") is .Some(snapshot) && snapshot.get_view("feed") is .Some(feed) {
+        let id = "userMessage:${m.turn}:${m.tag}"
+        for i in 0..feed.len() { if feed.at_view(i) is .Some(entry) && string(entry,"id") == id { return true } }
+    }
+    false
+}
+
+/// The transcript was read. It tells what became of messages that waited out of view.
+fn State.settle_steers(mut s: State, read: std.json.Value) {
+    if !s.chat.steers.any({ m => m.away }) { return }
+    for m in std.mem.take(mut s.chat.steers) {
+        if !m.away { s.chat.steers.push(m.clone()); continue }
+        if m.is_in(read) { continue }
+        if m.turn != s.running { s.keep_unsent(m,STEER_ENDED); continue }
+        let back = m.clone()
+        back.away = false
+        s.chat.steers.push(move back)
+    }
+}
+
+/// A small window is gone for good. Its messages go on with their chats in the main one.
+fn AllWindows.drop_small(mut d: AllWindows, i: u64) {
+    let .Some(s) = d.small.try_remove(i) else { return }
+    if s.mode == .Utility { return }
+    let files = s.steer_files()
+    for h in s.held {
+        if files.contains(h.place) && !d.main.held.any({ mine => mine.place == h.place }) { d.main.held.push(h.clone()) }
+    }
+    let all = std.mem.take(mut s.kept_steers)
+    if s.active != "" { let k = s.take_steers(); all.push(move k) }
+    for k in all {
+        if k.is_empty() || (k.root == d.main.root && d.main.chrome.gone.contains(k.chat)) { continue }
+        let given = k.clone()
+        if given.root == d.main.root && given.chat == d.main.active {
+            // Until the transcript is here, nobody knows which turn runs.
+            if !d.main.loading && d.main.link is .Open {
+                for m in k.steers { if m.turn != d.main.running { given.end(m.turn,STEER_ENDED) } }
+                for m in mut given.steers { m.away = false }
+            }
+            d.main.adopt_steers(given)
+            d.main.restore_steers()
+            continue
+        }
+        if !given.steers.is_empty() && !d.follow_for(given.root,given.chat) { given.end("",STEER_CUT) }
+        d.main.adopt_steers(given)
+    }
+}
+
+/// Makes sure that somebody hears how the turn of a chat out of view ends. False if nobody can.
+priv fn AllWindows.follow_for(mut d: AllWindows, root: str, chat: str) -> bool {
+    if d.main.root == root && d.main.link is .Open {
+        if !d.main.away.contains(chat) { d.main.away.push(chat.clone()) }
+        return true
+    }
+    for h in mut d.near.held {
+        if h.root != root { continue }
+        if !h.away.contains(chat) { h.away.push(chat.clone()) }
+        return true
+    }
+    for h in mut d.main.left {
+        if h.root != root { continue }
+        if !h.away.contains(chat) { h.away.push(chat.clone()) }
+        return true
+    }
+    // The main window is on its way to this project. The transcript tells what happened meanwhile.
+    d.main.root == root && d.main.chrome.joining
 }

@@ -51,7 +51,7 @@ pub fn is_loopback_endpoint(url: str) -> bool {
     true
 }
 
-fn is_program(id: protocol.ProviderId) -> bool { id is .CodexCli | .ClaudeSdk | .AntigravityAcp }
+fn is_program(id: protocol.ProviderId) -> bool { id is .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild }
 
 /// Custom endpoints are alternate transports only. They never inherit profile access, including
 /// AWS signing material. A malformed override fails closed, even when a connection is saved.
@@ -180,6 +180,11 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
         // Without a key it is the user's own sign-in with Antigravity, which only Antigravity itself can find and read.
         if key.is_none() && providers.names_user(home.user_env) { mine.env = home.user_env.clone() }
         return Access { key, programs: providers.Programs { antigravity: .Some(mine) } }
+    }
+    if id == .GrokBuild {
+        if key.is_none() { fail invalid("Grok Build is not connected. Sign in to it in Settings under Models, or choose another model.") }
+        let .Some(how) = p.programs.grok else { fail invalid("The Grok Build SDK isn't installed. Sign in to Grok Build again in Settings under Models.") }
+        return Access { key, programs: providers.Programs { grok: .Some(how.clone()) } }
     }
     if key.is_none() {
         let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }

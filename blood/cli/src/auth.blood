@@ -39,7 +39,10 @@ fn Repl.connect_provider(mut s: Repl, w: client.Worker, raw: str) needs { Rpc } 
             if loose.text_at(challenge,key) is .Some(text) { line(text) }
         }
         if as_text(method,"oauthMode") != "auto" { return }
-        s.call(w,"cowork/provider/auth/callback",p)?
+        let done = s.call(w,"cowork/provider/auth/callback",p)?
+        // Grok Build answers early while the user is still in the browser.
+        while provider == "grok-build" && as_text(part(done,"event"),"mode") == "oauth_pending" { done = s.call(w,"cowork/provider/auth/callback",p)? }
+        done
     } else {
         let fields = loose.items_of(part(method,"fields"))
         let rpc = if fields.is_empty() {

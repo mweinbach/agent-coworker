@@ -36,7 +36,8 @@ priv fn part(s: str, from: u64, to: u64) -> str {
 /// The masks of a provider's saved keys, by the method that each belongs to.
 pub fn key_masks(id: protocol.ProviderId, saved: config.ConnectionStore) -> Option<Map<str, str>> {
     let out: Map<str, str> = Map.new()
-    if saved.api_key(id) is .Some(key) { out.insert("api_key", mask(key)) }
+    // The key that signing in to Grok Build made isn't one that the user typed.
+    if saved.api_key(id) is .Some(key) && grok_login(id, saved).is_none() { out.insert("api_key", mask(key)) }
     if id == .Google && saved.tool_api_keys is .Some(tools) {
         if config_core.non_empty(tools.exa ?? "") is .Some(k) { out.insert("exa_api_key", mask(k)) }
         if config_core.non_empty(tools.parallel ?? "") is .Some(k) { out.insert("parallel_api_key", mask(k)) }

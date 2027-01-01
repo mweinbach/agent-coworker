@@ -1,0 +1,261 @@
+/// Signing in to Grok Build. The client opens the checked page, and the key that comes of it goes to the private store.
+/// The server waits for the user by itself, so the key is kept even if nobody asks again. What came of it stays for the
+/// next check. A new sign-in or a sign-out replaces one that still waits, which then saves nothing.
+namespace server
+
+pub linear struct PendingGrokLogin {
+    pub owner: str,
+    pub began_ns: u64,
+    pub round: u64,
+    pub login: providers.GrokLogin,
+}
+
+/// Where the sign-in of the latest round is.
+enum GrokPhase {
+    Idle,
+    /// It waits for the user, here or with whoever took it.
+    Open,
+    /// The user is done, but the key isn't saved yet.
+    Minted(providers.GrokAccount),
+    /// Over. The next check hears how it went.
+    Over(protocol.ProviderAuthResultEvent),
+}
+
+/// The login that waits and the latest round, under one lock.
+linear struct GrokSlot {
+    waiting: Option<PendingGrokLogin>,
+    round: u64,
+    owner: str,
+    phase: GrokPhase,
+}
+
+fn GrokSlot.empty() -> GrokSlot { GrokSlot { waiting: .None, round: 0, owner: "", phase: .Idle } }
+
+fn GrokSlot.next_round(mut g: GrokSlot) -> (u64, Option<PendingGrokLogin>) {
+    g.round += 1
+    g.owner = ""
+    g.phase = .Idle
+    (g.round, std.mem.replace(mut g.waiting, .None))
+}
+
+/// Whether `next` stays, and the login to close.
+fn keep_grok_locked(mut g: GrokSlot, move next: PendingGrokLogin) -> (bool, Option<PendingGrokLogin>) {
+    if g.round != next.round { return (false, .Some(next)) }
+    g.owner = next.owner.clone()
+    g.phase = .Open
+    (true, std.mem.replace(mut g.waiting, .Some(next)))
+}
+
+fn take_grok_locked(mut g: GrokSlot, owner: str) -> Option<PendingGrokLogin> {
+    if g.waiting is .Some(p) && p.owner == owner { std.mem.replace(mut g.waiting, .None) } else { Option.None<PendingGrokLogin> }
+}
+
+fn GrokSlot.phase_of(g: GrokSlot, owner: str) -> GrokPhase { if g.owner == owner { g.phase.clone() } else { .Idle } }
+
+fn GrokSlot.settle(mut g: GrokSlot, round: u64, phase: GrokPhase) { if g.round == round { g.phase = phase.clone() } }
+
+/// Ends the sign-in of `owner` if it still waits for the user. A key that is already there stays.
+fn GrokSlot.cancel(mut g: GrokSlot, owner: str) -> Option<PendingGrokLogin> {
+    if g.owner != owner || !(g.phase is .Open | .Over(_)) { return .None }
+    if g.phase is .Over(e) && e.ok { return .None }
+    let (_, old) = g.next_round()
+    old
+}
+
+fn close_grok(move pending: Option<PendingGrokLogin>) needs { std.sys.Clock, std.sys.Process } {
+    match move pending {
+        .Some(p) => { let PendingGrokLogin { login, .. } = move p; login.close() }
+        .None => {}
+    }
+}
+
+fn drop_grok_login() needs { ProviderLogins } {
+    let _ = ProviderLogins.next_grok_round()
+}
+
+fn private_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> Option<providers.GrokBuild> needs { std.sys.Fs } {
+    if !provider_can_call(home, profile, .GrokBuild) { return .None }
+    let .Some(how) = profile.programs.grok else { return .None }
+    if how.home != paths.root || !trusted_program(home, how.command) { return .None }
+    .Some(how.clone())
+}
+
+priv fn grok_unavailable() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "The Grok Build SDK isn't available. Allow downloads for this server, or supply its program.")
+}
+
+priv fn grok_unreachable(why: Option<str>) -> protocol.Fault {
+    let message = if why is .Some(said) { "Grok Build sign-in could not start. ${said}" } else {
+        "Grok Build sign-in could not start. Check the connection and try again."
+    }
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, message)
+}
+
+fn authorize_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, id: str) -> protocol.ProviderAuthorizeResult
+    needs { ProviderEffects } fails { protocol.Fault } {
+    let how = private_grok(home, profile, paths) ?? fail grok_unavailable()
+    // A key that couldn't be saved yet is better than another one.
+    let round = ProviderLogins.grok_round()
+    if ProviderLogins.grok_phase(id) is .Minted(account) {
+        let event = save_grok(paths, id, round, account) ?? fail grok_busy()
+        let _ = ProviderLogins.grok_outcome(id)
+        if event.ok { return protocol.ProviderAuthorizeResult { event: .ProviderAuthResult(event) } }
+    }
+    let next = ProviderLogins.next_grok_round()
+    let login = providers.GrokLogin.start(how) catch { e => fail grok_unreachable(providers.grok_login_problem(e)) }
+    if login.url().len() > 8192 {
+        login.close()
+        fail grok_unreachable(.None)
+    }
+    let event = login.event(id)
+    if !ProviderLogins.keep_grok(PendingGrokLogin { owner: id.clone(), began_ns: std.sys.Clock.now(), round: next, login }) {
+        fail harness.invalid("Another Grok Build sign-in replaced this one.")
+    }
+    protocol.ProviderAuthorizeResult { event }
+}
+
+/// How long one check for a finished sign-in waits. A connection answers one request at a time, so a longer wait would
+/// hold up everything else. A sign-in that isn't done by then stays open for the next check.
+priv const GROK_CHECK_MS: u64 = 8_000
+/// How long the server looks at a sign-in before it lets a check have it.
+priv const GROK_GLANCE_MS: u64 = 200
+
+/// The `methodId` of a callback that gives up a sign-in.
+const GROK_CANCEL: str = "oauth_cancel"
+/// The `methodId` of a callback that doesn't wait. A client sends it when it hears that a sign-in may be over.
+const GROK_GLANCE: str = "oauth_glance"
+
+priv fn grok_failed(id: str, message: str) -> protocol.ProviderAuthResultEvent {
+    protocol.ProviderAuthResultEvent {
+        session_id: .Some(id.clone()), provider: .GrokBuild, method_id: "oauth_cli", ok: false, mode: .None, message: message.clone(),
+    }
+}
+
+priv fn grok_unfinished(id: str) -> protocol.ProviderAuthResultEvent { grok_failed(id, "Sign-in did not finish. Start again.") }
+
+priv fn grok_busy() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.")
+}
+
+/// Gives up the sign-in of `id`.
+fn cancel_grok(id: str) -> protocol.ProviderAuthResult needs { ProviderLogins } {
+    ProviderLogins.cancel_grok(id)
+    let event = grok_failed(id, "Sign-in cancelled.")
+    event.method_id = GROK_CANCEL
+    protocol.ProviderAuthResult { event }
+}
+
+fn complete_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, id: str, waits: bool) -> protocol.ProviderAuthResult
+    needs { ProviderEffects } fails { protocol.Fault } {
+    let _ = private_grok(home, profile, paths) ?? fail grok_unavailable()
+    let until = std.sys.Clock.now() + (if waits { GROK_CHECK_MS } else { 0 }) * 1_000_000
+    loop {
+        let round = ProviderLogins.grok_round()
+        match ProviderLogins.grok_phase(id) {
+            .Idle => fail harness.invalid("No active sign-in challenge.")
+            .Over(_) => if ProviderLogins.grok_outcome(id) is .Some(event) { return protocol.ProviderAuthResult { event } }
+            .Minted(account) => {
+                let event = save_grok(paths, id, round, account) ?? fail grok_busy()
+                let _ = ProviderLogins.grok_outcome(id)
+                return protocol.ProviderAuthResult { event }
+            }
+            .Open => {
+                let now = std.sys.Clock.now()
+                if now >= until {
+                    let event = grok_failed(id, "Grok Build hasn't confirmed the sign-in yet. Finish it in your browser, then try again.")
+                    event.mode = .Some(.OauthPending)
+                    return protocol.ProviderAuthResult { event }
+                }
+                match ProviderLogins.take_grok(id) {
+                    .Some(active) => {
+                        let left = std.num.max((until - now) / 1_000_000, 1)
+                        if advance_grok(paths, active, left) is .Some(event) {
+                            let _ = ProviderLogins.grok_outcome(id)
+                            return protocol.ProviderAuthResult { event }
+                        }
+                        if std.tasks.scope_cancelled() { return protocol.ProviderAuthResult { event: grok_unfinished(id) } }
+                    }
+                    // The server is looking at it right now.
+                    .None => std.tasks.sleep(std.time.millis(50)) catch { std.tasks.Cancelled { .. } => return protocol.ProviderAuthResult { event: grok_unfinished(id) } }
+                }
+            }
+        }
+    }
+}
+
+/// Waits up to `ms` for the user and keeps what comes of it. None if the sign-in goes on, or if its key has to wait.
+fn advance_grok(paths: config.CoworkPaths, move active: PendingGrokLogin, ms: u64) -> Option<protocol.ProviderAuthResultEvent>
+    needs { ProviderLogins, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let PendingGrokLogin { owner, login, began_ns, round } = move active
+    let now = std.sys.Clock.now()
+    let elapsed = if now >= began_ns { (now - began_ns) / 1_000_000 } else { providers.LOGIN_WAIT_MS }
+    let left = if elapsed >= providers.LOGIN_WAIT_MS { 0 } else { providers.LOGIN_WAIT_MS - elapsed }
+    // Even after the time is up, a key that came in time counts.
+    let polled = try login.poll(std.num.min(left, ms))
+    let stopped = polled is .Err(e) && e.kind is .Aborted
+    if (polled is .Ok(.None) && left > ms) || stopped {
+        if !ProviderLogins.keep_grok(PendingGrokLogin { owner: owner.clone(), began_ns, round, login }) { return .Some(grok_unfinished(owner)) }
+        return .None
+    }
+    login.close()
+    let event = match polled {
+        .Ok(.Some(account)) => {
+            ProviderLogins.settle_grok(round, .Minted(account.clone()))
+            return save_grok(paths, owner, round, account)
+        }
+        .Ok(.None) => grok_failed(owner, "Sign-in expired. Start again.")
+        .Err(e) => if providers.grok_login_problem(e) is .Some(said) { grok_failed(owner, "Sign-in did not finish. ${said}") } else { grok_unfinished(owner) }
+    }
+    ProviderLogins.settle_grok(round, .Over(event.clone()))
+    .Some(event)
+}
+
+/// Saves the key of `round`. None if other settings are being changed, and then the key waits for the next try.
+priv fn save_grok(paths: config.CoworkPaths, id: str, round: u64, account: providers.GrokAccount) -> Option<protocol.ProviderAuthResultEvent>
+    needs { ProviderLogins, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !wait_to_edit() { return .None }
+    defer ProviderLogins.end_edit()
+    if ProviderLogins.grok_round() != round { return .Some(grok_unfinished(id)) }
+    // Somebody else may have saved it meanwhile.
+    match ProviderLogins.grok_phase(id) {
+        .Minted(_) => {}
+        .Over(event) => return .Some(event.clone())
+        _ => return .Some(grok_unfinished(id))
+    }
+    let saved: Option<protocol.ProviderAuthResultEvent> = try account.save(paths, id)
+    let event = saved ?? grok_failed(id, "Cowork could not save the Grok Build sign-in. Start again.")
+    ProviderLogins.settle_grok(round, .Over(event.clone()))
+    .Some(event)
+}
+
+/// One look at the sign-in that waits, whoever began it. What came of it, if it's over now.
+fn tend_grok(paths: config.CoworkPaths) -> Option<protocol.ProviderAuthResultEvent>
+    needs { ProviderLogins, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let owner = ProviderLogins.grok_owner()
+    let round = ProviderLogins.grok_round()
+    if ProviderLogins.grok_phase(owner) is .Minted(account) { return save_grok(paths, owner, round, account) }
+    let .Some(active) = ProviderLogins.take_grok(owner) else { return .None }
+    advance_grok(paths, active, GROK_GLANCE_MS)
+}
+
+/// Finishes and expires Grok Build sign-ins in the background. Whoever is connected hears of it with the list of models.
+fn watch_grok_logins(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>>) needs { ProviderEffects } {
+    let .Some(profile) = home.profile else { return }
+    let .Some(paths) = profile.paths else { return }
+    if profile.saved.is_some() || !provider_can_call(home, profile, .GrokBuild) { return }
+    while !std.tasks.scope_cancelled() {
+        if tend_grok(paths).is_some() {
+            let specs: Option<config_core.ProviderSpecs> = try provider_specs()
+            if specs is .Some(known) {
+                let id = harness.workspace_session_id(home)
+                if (try profile_catalog(home, profile, paths, known, id, .None, false, .None)) is .Ok(event) { tell_all(peers, [control_news(.ProviderCatalog(event.clone()))]) }
+            }
+        }
+        std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+fn finish_grok(move current: std.sync.Mutex<GrokSlot>) needs { std.sys.Clock, std.sys.Process } {
+    let GrokSlot { waiting, .. } = std.sync.Mutex.into_inner(move current)
+    close_grok(waiting)
+}

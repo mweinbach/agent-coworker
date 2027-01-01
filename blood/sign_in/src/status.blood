@@ -58,7 +58,7 @@ priv struct Verdict {
 fn status_of(id: protocol.ProviderId, facts: Facts) -> protocol.ProviderStatus {
     let v = verdict_on(id, facts)
     protocol.ProviderStatus {
-        provider: id, authorized: v.is_authorized, verified: v.is_verified, mode: v.mode, account: .None, message: v.message.clone(), checked_at: facts.checked_at.clone(),
+        provider: id, authorized: v.is_authorized, verified: v.is_verified, mode: v.mode, account: account_of(id, facts.saved), message: v.message.clone(), checked_at: facts.checked_at.clone(),
         method_id: v.method_id.clone(), saved_api_key_masks: key_masks(id, facts.saved), saved_field_masks: value_masks(id, facts.saved), usage: .None,
         token_recoverable: .None,
     }
@@ -81,6 +81,7 @@ priv fn verdict_on(id: protocol.ProviderId, facts: Facts) -> Verdict {
     if facts.logins.has_codex_account && id == .CodexCli {
         return Verdict { mode: .Oauth, message: "ChatGPT account verified.", is_verified: true, method_id: .Some("oauth_cli") }
     }
+    if grok_login(id, facts.saved) is .Some(values) { return grok_verdict(values, facts.checked_at) }
     if key is .None && facts.logins.own.contains(id) {
         return Verdict { mode: .Oauth, message: "Signed in through ${program_of(id)}.", is_verified: true, method_id: .Some("oauth_client") }
     }
@@ -127,4 +128,32 @@ priv fn local_verdict(server: LocalServer) -> Verdict {
         }
         .Failed { message } => Verdict { mode: .Error, message: message.clone(), is_authorized: false }
     }
+}
+
+/// The names under which a Grok Build sign-in keeps who it is and until when it holds.
+pub const GROK_EMAIL: str = "email"
+pub const GROK_EXPIRES: str = "expiresAt"
+
+/// What is known about a sign-in to Grok Build through the browser.
+fn grok_login(id: protocol.ProviderId, saved: config.ConnectionStore) -> Option<Map<str, str>> {
+    if id != .GrokBuild || saved.api_key(id).is_none() { return .None }
+    let .Some(c) = saved.services.get_view(id.text()) else { return .None }
+    if c.mode != .Oauth { return .None }
+    .Some(c.values.clone() ?? Map.new())
+}
+
+priv fn account_of(id: protocol.ProviderId, saved: config.ConnectionStore) -> Option<protocol.ProviderAccount> {
+    let values = grok_login(id, saved)?
+    .Some(protocol.ProviderAccount { email: .Some(values.get_cloned(GROK_EMAIL)?), name: .None })
+}
+
+priv fn grok_verdict(values: Map<str, str>, now: str) -> Verdict {
+    let method_id: Option<str> = .Some("oauth_cli")
+    if values.get_view(GROK_EXPIRES) is .Some(end) {
+        if (try std.time.parse_rfc3339(end)) is .Ok(until) && (try std.time.parse_rfc3339(now)) is .Ok(at) && until.ns <= at.ns {
+            return Verdict { mode: .Error, message: "Your Grok Build sign-in has expired. Sign in again.", is_authorized: false, method_id }
+        }
+    }
+    let who = if values.get_view(GROK_EMAIL) is .Some(email) { " as ${email}" } else { "" }
+    Verdict { mode: .Oauth, message: "Signed in to Grok Build${who}.", method_id }
 }

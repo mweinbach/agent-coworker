@@ -730,3 +730,177 @@ test "connection errors carry neither values nor a file path and hostile method 
         }
     }
 }
+
+priv const GROK_BRIDGE: str = r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$seq" "$1"; }
+while IFS= read -r line; do
+  seq=${line#*\"id\":}; seq=${seq%%,*}
+  case "$line" in
+    *auth/login*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"auth/url","params":{"url":"https://cursor.com/loginDeepControl"}}'
+      answer '{"apiKey":"fictional-grok-key","email":"a@b.example"}' ;;
+    *models/list*) answer '{"models":[{"id":"default","displayName":"Auto"},{"id":"grok-9","displayName":"Grok 9"}]}' ;;
+  esac
+done
+"#
+
+test "Grok Build signs in, lists its models and signs out without showing its key" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-grok")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let login = r#"{"provider":"grok-build","methodId":"oauth_cli"}"#
+            assert (try setting(home, "auth/authorize", login)).is_err()
+            let .Some(programs) = launched_program(.GrokBuild, "/bin/sh", ["-c", GROK_BRIDGE.clone()], home.root, "1", std.sys.EnvMap.empty()) else { assert false; return }
+            let .Some(how) = programs.grok.clone() else { assert false; return }
+            home.profile = .Some(harness.Profile { paths: .Some(paths.clone()), programs, enabled: [.GrokBuild] })
+            bind_program_workspace(mut home)
+            assert home.profile is .Some(p) && p.programs.grok is .Some(g) && g.cwd == home.cwd
+
+            let .ProviderAuthAuthorize(start) = setting(home, "auth/authorize", login)? else { assert false; return }
+            let .ProviderAuthChallenge { challenge, .. } = start.event else { assert false; return }
+            assert challenge.url == .Some("https://cursor.com/loginDeepControl")
+            let at = protocol.ProviderId.GrokBuild.index()
+            let .ProviderStatusRefresh(waiting) = setting(home, "status/refresh", "{}")? else { assert false; return }
+            assert waiting.event.providers[at].mode == .OauthPending
+            let other = protocol.ProviderAuthCallbackParams { provider: .GrokBuild, method_id: "oauth_cli", cwd: .None, code: .None }
+            assert (try provider_route(home, .ProviderAuthCallback(other), "another-workspace")).is_err()
+            let .ProviderAuthCallback(answer) = setting(home, "auth/callback", login)? else { assert false; return }
+            assert answer.event.ok && answer.event.mode == .Some(.Oauth)
+            assert !wire.encode<protocol.ProviderAuthResult>(answer).contains("fictional-grok-key")
+            assert (try setting(home, "auth/callback", login)).is_err()
+            assert config.read_connections(paths)?.api_key(.GrokBuild) == .Some("fictional-grok-key")
+
+            let .ProviderStatusRefresh(rows) = setting(home, "status/refresh", "{}")? else { assert false; return }
+            assert rows.event.providers[at].authorized && rows.event.providers[at].mode == .Oauth
+            assert !wire.encode<protocol.ProviderStatusRefreshResult>(rows).contains("fictional-grok-key")
+            let .ProviderCatalogRead(list) = setting(home, "catalog/read", r#"{"provider":"grok-build","refresh":true}"#)? else { assert false; return }
+            assert list.event.connected.contains("grok-build")
+            for e in list.event.all { if e.id == .GrokBuild { assert [m.id.clone() for m in e.models] == ["auto", "grok-9"] } }
+
+            let _ = setting(home, "auth/authorize", login)?
+            let .ProviderAuthLogout(out) = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)? else { assert false; return }
+            assert out.event.ok && (try setting(home, "auth/callback", login)).is_err()
+            assert config.read_connections(paths)?.api_key(.GrokBuild).is_none()
+
+            // A login from an earlier round neither replaces a newer one nor comes back.
+            let stale = ProviderLogins.next_grok_round()
+            let latest = ProviderLogins.next_grok_round()
+            assert ProviderLogins.keep_grok(PendingGrokLogin { owner: "new", began_ns: 0, round: latest, login: providers.GrokLogin.start(how)? })
+            assert !ProviderLogins.keep_grok(PendingGrokLogin { owner: "old", began_ns: 0, round: stale, login: providers.GrokLogin.start(how)? })
+            assert ProviderLogins.grok_pending("new") && !ProviderLogins.grok_pending("old")
+            let taken = ProviderLogins.take_grok("old")
+            let none = taken.is_none()
+            close_grok(taken)
+            assert none && ProviderLogins.grok_pending("new")
+            drop_grok_login()
+            assert !ProviderLogins.grok_pending("new")
+
+            std.sys.Fs.make_dir_all(paths.config)?
+            std.sys.write_text(config.join(paths.config, "config.json"), "{")?
+            let .ProviderAuthLogout(partly) = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)? else { assert false; return }
+            assert partly.event.ok && partly.event.message.contains("could not be removed") && partly.event.message.contains("https://grok.com/dashboard/api-keys")
+        }
+    }
+}
+
+priv fn grok_home(home: harness.Home, paths: config.CoworkPaths, then: str) -> harness.Home needs { std.sys.Fs } {
+    let script = GROK_BRIDGE.replace(r#"answer '{"apiKey":"fictional-grok-key","email":"a@b.example"}'"#, then)
+    let out = home.clone()
+    let .Some(programs) = launched_program(.GrokBuild, "/bin/sh", ["-c", script], home.root, "1", std.sys.EnvMap.empty()) else { return out }
+    out.profile = .Some(harness.Profile { paths: .Some(paths.clone()), programs, enabled: [.GrokBuild] })
+    bind_program_workspace(mut out)
+    out
+}
+
+priv fn tended(paths: config.CoworkPaths) -> Option<protocol.ProviderAuthResultEvent> needs { ProviderEffects } {
+    for _ in 0..100 { if tend_grok(paths) is .Some(event) { return .Some(event) } }
+    .None
+}
+
+test "the server finishes, expires and cancels a Grok Build sign-in by itself" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-grok-watch")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let plain = settings_home(tmp.path())?
+            let home = grok_home(plain, paths, r#"answer '{"apiKey":"fictional-grok-key","email":"a@b.example"}'"#)
+            let silent = grok_home(plain, paths, ":")
+            let login = r#"{"provider":"grok-build","methodId":"oauth_cli"}"#
+            let cancel = r#"{"provider":"grok-build","methodId":"oauth_cancel"}"#
+            let at = protocol.ProviderId.GrokBuild.index()
+
+            // Nobody asks again, and the key is kept all the same.
+            let _ = setting(home, "auth/authorize", login)?
+            let peers = std.sync.Shared.new(std.sync.Mutex.new(Clients {}))
+            defer std.sync.Shared.release_mutex(move peers)
+            scope {
+                let watcher = fork { watch_grok_logins(home, peers) }
+                for _ in 0..500 { if peers.with_mutex({ mut c => !c.said.is_empty() }) || !nap(10) { break } }
+                watcher.cancel()
+            }
+            assert peers.with_mutex({ mut c => !c.said.is_empty() })
+            assert config.read_connections(paths)?.api_key(.GrokBuild) == .Some("fictional-grok-key")
+            // Giving up now comes too late.
+            let .ProviderAuthCallback(late) = setting(home, "auth/callback", cancel)? else { assert false; return }
+            assert !late.event.ok
+            let .ProviderAuthCallback(answer) = setting(home, "auth/callback", login)? else { assert false; return }
+            assert answer.event.ok && answer.event.mode == .Some(.Oauth)
+
+            // A connection that works stays one while another sign-in waits.
+            let _ = setting(silent, "auth/authorize", login)?
+            let .ProviderStatusRefresh(rows) = setting(silent, "status/refresh", "{}")? else { assert false; return }
+            assert rows.event.providers[at].authorized && rows.event.providers[at].mode == .Oauth
+            assert tend_grok(paths).is_none() && ProviderLogins.grok_pending("workspace-id")
+            let .ProviderAuthCallback(glance) = setting(silent, "auth/callback", r#"{"provider":"grok-build","methodId":"oauth_glance"}"#)? else { assert false; return }
+            assert glance.event.mode == .Some(.OauthPending)
+            let _ = setting(silent, "auth/callback", cancel)?
+            assert !ProviderLogins.grok_pending("workspace-id") && (try setting(silent, "auth/callback", login)).is_err()
+
+            // The time is up.
+            let .Some(profile) = silent.profile else { assert false; return }
+            let .Some(how) = profile.programs.grok.clone() else { assert false; return }
+            let round = ProviderLogins.next_grok_round()
+            let now = std.sys.Clock.now()
+            let long = (providers.LOGIN_WAIT_MS + 1) * 1_000_000
+            assert ProviderLogins.keep_grok(PendingGrokLogin { owner: "workspace-id", began_ns: if now > long { now - long } else { now + long * 100 }, round, login: providers.GrokLogin.start(how)? })
+            assert tend_grok(paths) is .Some(over) && over.message.contains("expired")
+            assert !ProviderLogins.grok_pending("workspace-id")
+            let .ProviderAuthCallback(expired) = setting(silent, "auth/callback", login)? else { assert false; return }
+            assert !expired.event.ok && expired.event.message.contains("expired")
+
+            // A key waits while other settings change.
+            let _ = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)?
+            let .Some(other) = home.profile else { assert false; return }
+            let .Some(quick) = other.programs.grok.clone() else { assert false; return }
+            let again = ProviderLogins.next_grok_round()
+            let waiting = providers.GrokLogin.start(quick)?
+            let got = try waiting.poll(10_000)
+            assert ProviderLogins.keep_grok(PendingGrokLogin { owner: "workspace-id", began_ns: now, round: again, login: waiting })
+            close_grok(ProviderLogins.take_grok("workspace-id"))
+            let .Some(account) = got? else { assert false; return }
+            ProviderLogins.settle_grok(again, .Minted(account))
+            let _ = setting(home, "auth/callback", cancel)?
+            assert ProviderLogins.grok_pending("workspace-id")
+            assert tend_grok(paths) is .Some(saved) && saved.ok
+            assert config.read_connections(paths)?.api_key(.GrokBuild) == .Some("fictional-grok-key")
+
+            // What the SDK says reaches the user.
+            let refused = grok_home(plain, paths, r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Your team restricts API keys."}}\n' "$seq""#)
+            let _ = setting(refused, "auth/authorize", login)?
+            assert tended(paths) is .Some(no) && no.message == "Sign-in did not finish. Your team restricts API keys."
+            let never = grok_home(plain, paths, "")
+            let script = GROK_BRIDGE.replace(r#"printf '%s\n' '{"jsonrpc":"2.0","method":"auth/url","params":{"url":"https://cursor.com/loginDeepControl"}}'"#, ":")
+                .replace(r#"answer '{"apiKey":"fictional-grok-key","email":"a@b.example"}'"#, r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Login is off."}}\n' "$seq""#)
+            let .Some(programs) = launched_program(.GrokBuild, "/bin/sh", ["-c", script], home.root, "1", std.sys.EnvMap.empty()) else { assert false; return }
+            never.profile = .Some(harness.Profile { paths: .Some(paths.clone()), programs, enabled: [.GrokBuild] })
+            let .Err(fault) = try setting(never, "auth/authorize", login) else { assert false; return }
+            assert fault.message == "Grok Build sign-in could not start. Login is off."
+        }
+    }
+}

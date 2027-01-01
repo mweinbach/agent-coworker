@@ -253,7 +253,7 @@ priv fn openai_answer(id: str) -> str {
     all
 }
 
-priv fn a_message(role: inference.Role, content: inference.ContentBlock) -> inference.Message {
+fn a_message(role: inference.Role, content: inference.ContentBlock) -> inference.Message {
     inference.Message { id: "m", role, content: [content.clone()], created_at: "2026-12-01T00:00:00Z" }
 }
 

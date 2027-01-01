@@ -32,6 +32,7 @@ Workspace {
         "agent_releases",
         "agent_runtimes",
         "antigravity_acp",
+        "grok_build",
         "claude_sdk",
         "codex_app_server",
         "sign_in",

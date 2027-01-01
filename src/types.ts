@@ -1,10 +1,11 @@
 import { z } from "zod";
 
-import { PROVIDER_NAMES } from "./generated/providerSpecs";
+import { PROVIDER_NAMES as SPEC_PROVIDER_NAMES } from "./generated/providerSpecs";
 
 // Provider ids come from config/providers.json via the generated module
 // (`bun run providers:generate`); canonical order is the JSON array order.
-export { PROVIDER_NAMES };
+// `grok-build` follows them because only the Blood server offers it.
+export const PROVIDER_NAMES = [...SPEC_PROVIDER_NAMES, "grok-build"] as const;
 
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
 const providerNameSchema = z.enum(PROVIDER_NAMES);

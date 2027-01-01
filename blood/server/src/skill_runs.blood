@@ -178,7 +178,7 @@ fn skill_chat(job: SkillJob) -> Option<harness.SkillModel> {
     for t in job.transcripts {
         let .Some(provider) = t.provider else { continue }
         let .Some(model) = t.model.clone() else { continue }
-        if provider is .AntigravityAcp && out.is_some() { continue }
+        if provider is .AntigravityAcp | .GrokBuild && out.is_some() { continue }
         out = .Some(harness.SkillModel { provider, model })
     }
     out

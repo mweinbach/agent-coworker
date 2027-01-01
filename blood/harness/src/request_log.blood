@@ -25,7 +25,7 @@ struct LoggedStep {
 }
 
 /// Providers that always say how much came from the cache, so if there is no count, nothing did.
-priv fn always_says(p: protocol.ProviderId) -> bool { p is .Openai | .Google | .Anthropic | .CodexCli | .ClaudeSdk }
+priv fn always_says(p: protocol.ProviderId) -> bool { p is .Openai | .Google | .Anthropic | .CodexCli | .ClaudeSdk | .GrokBuild }
 
 fn LoggedStep.lines(s: LoggedStep, requests: Vec<protocol.TurnUsage>, now: str) -> str {
     let out = ""

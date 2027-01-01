@@ -17,7 +17,7 @@ struct InputCaps { images: bool, google: bool, native_pdf: bool = false }
 fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
     let google = data.provider is .Google
     let accepts_pdf = false
-    let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp
+    let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild
     // Never consult the ambient environment, logins or the network during reservation.
     let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
     if specs is .Some(specs) && (try known_models(home,specs)) is .Ok(catalog) {

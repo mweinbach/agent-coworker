@@ -164,7 +164,7 @@ priv fn provider_words(id: str) -> str {
         "google" => "Google", "openai" => "OpenAI", "anthropic" => "Anthropic", "bedrock" => "Amazon Bedrock", "baseten" => "Baseten",
         "together" => "Together AI", "fireworks" => "Fireworks AI", "firepass" => "Fire Pass", "nvidia" => "NVIDIA", "lmstudio" => "LM Studio",
         "minimax" => "MiniMax", "opencode-go" => "OpenCode Go", "opencode-zen" => "OpenCode Zen", "codex-cli" => "Codex CLI",
-        "claude-sdk" => "Claude Code", "antigravity-acp" => "Antigravity", _ => id.clone()
+        "claude-sdk" => "Claude Code", "antigravity-acp" => "Antigravity", "grok-build" => "Grok Build", _ => id.clone()
     }
 }
 

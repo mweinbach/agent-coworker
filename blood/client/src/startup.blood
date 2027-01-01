@@ -53,7 +53,7 @@ pub fn Startup.read(mut g: Startup, args: [str], index: u64) -> u64 fails { Erro
     }
     let .Ok(item) = try raw.split_once("=") else { fail problem("Use NAME=/absolute/path for --provider-program.") }
     let .Some(id) = protocol.ProviderId.parse(item.before) else { fail problem("Unknown provider.") }
-    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .Lmstudio)
+    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .GrokBuild | .Lmstudio)
         || item.after.len() > 4096 || item.after.contains("\0") || !host_path.is_abs(item.after) {
         fail problem("Choose an installed CLI provider and an absolute executable path.")
     }

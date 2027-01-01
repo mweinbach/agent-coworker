@@ -1,0 +1,235 @@
+namespace grok_build
+
+priv const NOW: str = "2026-12-01T00:00:00Z"
+
+priv const LIST: str = r#"{"models":[
+{"id":"default","displayName":"Auto"},
+{"id":"composer-2","displayName":"Composer 2","parameters":[
+  {"id":"effort","values":[{"value":"low"},{"value":"high"}]},
+  {"id":"fast","values":[{"value":"false"},{"value":"true"}]}],
+ "variants":[{"params":[{"id":"effort","value":"low"},{"id":"fast","value":"false"}],"displayName":"Composer 2","isDefault":true}]},
+{"id":"auto-smart","displayName":"Router","parameters":[{"id":"optimize_for","values":[{"value":"cost"},{"value":"balanced"}]}]}
+]}"#
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null } }
+
+priv fn said(id: str, text: str) -> inference.Message {
+    inference.Message { id: id.clone(), role: .User, content: [.Text { text: text.clone() }], created_at: NOW }
+}
+
+priv fn a_tool(name: str) -> inference.ToolDefinition {
+    inference.ToolDefinition { name: name.clone(), description: "Does it.", parameters: json(r#"{"type":"object"}"#) }
+}
+
+priv fn a_request() -> inference.StepRequest {
+    inference.StepRequest { model: "composer-2", turn_id: "t1", api_key: .Some("secret-key"), system_prompt: "# Rules\nBe brief.", messages: [said("1", "Hello")], tools: [a_tool("read")] }
+}
+
+priv fn text_of(v: std.json.Value) -> str { loose.text_at(v, "text") ?? "" }
+
+priv fn finished(request: inference.StepRequest) -> inference.StepResult fails { inference.CallError } {
+    let r = Reader.new(request, instructions(request), "agent-1", .None)
+    let out: Vec<inference.StreamEvent> = []
+    let _ = r.add("run/update", json(r#"{"type":"text-delta","text":"Hi"}"#), mut out)?
+    let _ = r.add("run/done", json(r#"{"status":"finished"}"#), mut out)?
+    r.finish("a1", NOW)?
+}
+
+test "only Grok Build's own sign-in pages are opened" {
+    assert login_url(json(r#"{"url":"https://cursor.com/loginDeepControl?x=1"}"#)).is_some()
+    assert login_url(json(r#"{"url":"https://cursor.com.evil.test/login"}"#)).is_none()
+    assert login_url(json(r#"{"url":"http://cursor.com/login"}"#)).is_none()
+    assert (try login_of(json("{}"))).is_err()
+    let got = login_of(json(r#"{"apiKey":"k","email":"a@b.c","apiKeyExpiresAtMs":5}"#))?
+    assert got.key == "k" && got.email == .Some("a@b.c") && got.expires_ms == .Some(5)
+}
+
+test "an agent gets only Cowork's tools and no settings from disk" {
+    let request = a_request()
+    request.tools.push(a_tool("bash"))
+    request.allowed_tools = .Some(["read"])
+    let tools = offered_tools(request)
+    assert tools.len() == 1
+    let open = open_params("k", .None, json(r#"{"id":"auto"}"#), tools, Place { cwd: "/w", state: "/s" })
+    assert (loose.value_at(open, "tools") ?? .Null).encode() == r#"["mcp"]"#
+    assert (loose.value_at(open, "settingSources") ?? .Null).encode() == "[]"
+    assert loose.value_at(open, "agentId").is_none()
+    assert (loose.text_at(loose.value_at(open, "approval") ?? .Null, "kind") ?? "") == "rejected"
+    let none = open_params("k", .Some("agent-1"), json(r#"{"id":"auto"}"#), [], Place { cwd: "/w", state: "/s" })
+    assert (loose.value_at(none, "tools") ?? .Null).encode() == "[]"
+    assert tool_call(tools, "tool/call", json(r#"{"name":"read","args":{"a":1}}"#)).is_some()
+    assert tool_call(tools, "tool/call", json(r#"{"name":"bash","args":{}}"#)).is_none()
+    assert tool_call(tools, "tool/call", json(r#"{"name":"read","args":[1]}"#)).is_none()
+    assert tool_call(tools, "other", json(r#"{"name":"read"}"#)).is_none()
+}
+
+test "models keep their efforts and get the default parameters" {
+    let list = json(LIST)
+    let models = models_of(list)
+    assert models.len() == 3 && models[0].id == "auto"
+    assert models[1].efforts.len() == 2 && models[1].effort == .Some("low")
+    let request = a_request()
+    assert selection(request, list).encode() == r#"{"id":"composer-2","params":[{"id":"effort","value":"low"},{"id":"fast","value":"false"}]}"#
+    request.options.insert("grok-build", json(r#"{"reasoningEffort":"high"}"#))
+    assert selection(request, list).encode().contains(r#""value":"high""#)
+    request.options.insert("grok-build", json(r#"{"reasoningEffort":"max"}"#))
+    assert selection(request, list).encode().contains(r#""value":"low""#)
+    request.model = "auto-smart"
+    assert selection(request, list).encode().contains("balanced")
+    assert selection(request, .Null).encode().contains("balanced")
+    request.model = "auto"
+    assert !needs_list(request.model)
+    assert selection(request, .Null).encode() == r#"{"id":"auto"}"#
+}
+
+test "the usual model is auto, and the router only without it" {
+    let both = models_of(json(r#"{"models":[{"id":"auto-smart"},{"id":"default"}]}"#))
+    assert usual_model(both) == "auto"
+    assert usual_model(models_of(json(r#"{"models":[{"id":"grok-9"},{"id":"auto-smart"}]}"#))) == "auto-smart"
+    assert usual_model(models_of(json(r#"{"models":[{"id":"grok-9"}]}"#))) == "auto"
+}
+
+test "a later turn goes on with the same agent" {
+    let request = a_request()
+    let first = text_of(message(request, instructions(request), .None))
+    assert first.contains("Be brief.") && first.contains("custom-user-tools") && first.ends_with("Hello")
+    let done = finished(request)?
+    request.messages.push(done.message.clone())
+    request.messages.push(said("2", "Again"))
+    request.continuation = done.continuation.clone()
+    request.model = "auto"
+    let resume = resume_from(request, instructions(request))
+    assert resume is .Some(r) && r.agent == "agent-1" && r.known == 2
+    assert text_of(message(request, instructions(request), resume)) == "Again"
+    request.system_prompt = "# Rules\nBe thorough."
+    let changed = text_of(message(request, instructions(request), resume_from(request, instructions(request))))
+    assert changed.contains("Be thorough.") && !changed.contains("Hello")
+    let fresh = text_of(message(request, instructions(request), .None))
+    assert fresh.contains("User: Hello") && fresh.contains("Assistant: Hi")
+    request.messages[0] = said("1", "Edited")
+    assert resume_from(request, instructions(request)).is_none()
+}
+
+test "a turn that broke off can go on, but never with a cloud agent" {
+    let request = a_request()
+    let r = Reader.new(request, "", "agent-1", .None)
+    request.continuation = .Some(r.left(NOW))
+    request.messages.push(said("2", "Go on"))
+    let resume = resume_from(request, "")
+    assert resume is .Some(x) && x.broke_off
+    assert is_on(start_params(.Null, .Null, resume), "force")
+    request.continuation = .Some(Reader.new(a_request(), "", "bc-1", .None).left(NOW))
+    assert resume_from(request, "").is_none()
+    assert (try agent_of(json(r#"{"agentId":"bc-1"}"#))).is_err()
+}
+
+test "a run streams thoughts, text, tools and usage" {
+    let r = Reader.new(a_request(), "", "agent-1", .None)
+    let out: Vec<inference.StreamEvent> = []
+    let _ = r.add("run/update", json(r#"{"type":"thinking-delta","text":"Hm"}"#), mut out)?
+    let _ = r.add("run/update", json(r#"{"type":"thinking-completed"}"#), mut out)?
+    let _ = r.add("run/update", json(r#"{"type":"text-delta","text":"One"}"#), mut out)?
+    let key = r.calls_tool(ToolCall { name: "read", args: json("{}") }, mut out)
+    assert key == "grok-t1-1"
+    let _ = r.add("run/update", json(r#"{"type":"text-delta","text":"Two"}"#), mut out)?
+    let _ = r.add("run/update", json(r#"{"type":"model-call-completed","usage":{"inputTokens":10,"outputTokens":4,"cacheReadTokens":6,"cacheWriteTokens":0}}"#), mut out)?
+    assert r.add("run/done", json(r#"{"status":"finished","result":"Two"}"#), mut out)?
+    assert out.len() == 11
+    assert out[2] is .ThinkingEnd { text, .. } && text == "Hm"
+    assert out[5] is .TextEnd { text, .. } && text == "One"
+    let done = r.finish("a", NOW)?
+    assert done.message.content.len() == 2
+    assert done.message.content[1] is .Text { text, .. } && text == "One\n\nTwo"
+    assert done.usage.total_tokens == 14 && done.usage.cached_prompt_tokens == .Some(6) && done.requests.len() == 1
+}
+
+test "errors are explained without the key" {
+    let r = Reader.new(a_request(), "", "agent-1", .None)
+    let out: Vec<inference.StreamEvent> = []
+    let end = try r.add("run/done", json(r#"{"status":"error","error":{"message":"bad secret-key","code":"AuthenticationError"}}"#), mut out)
+    assert end is .Err(e) && e.status == .Some(401) && !e.message.contains("secret-key")
+    let stopped = try r.add("run/done", json(r#"{"status":"cancelled"}"#), mut out)
+    assert stopped is .Err(e) && e.kind is .Aborted
+    assert is_forgotten(inference.CallError { message: "x", code: .Some("AgentNotFoundError") })
+    assert !is_forgotten(inference.CallError { message: "agent not found", code: .Some("NetworkError") })
+    let quiet = Reader.new(a_request(), "", "agent-1", .None)
+    let _ = quiet.add("run/done", json(r#"{"status":"finished","result":"All at once"}"#), mut out)?
+    assert quiet.finish("a", NOW)?.message.content[0] is .Text { text, .. } && text == "All at once"
+}
+
+priv fn run_error(code: str) -> inference.CallError {
+    let r = Reader.new(a_request(), "", "agent-1", .None)
+    let out: Vec<inference.StreamEvent> = []
+    let end = try r.add("run/done", json("{\"status\":\"error\",\"error\":{\"message\":\"boom\",\"code\":\"${code}\"}}"), mut out)
+    if end is .Err(e) { e.clone() } else { inference.CallError { message: "no error" } }
+}
+
+test "the codes of a failed run are understood" {
+    for code in ["unauthenticated", "AUTH_TOKEN_EXPIRED"] { assert run_error(code).status == .Some(401) }
+    for code in ["resource_exhausted", "PRO_USER_USAGE_LIMIT"] { assert run_error(code).status == .Some(429) }
+    for code in ["permission_denied", "MODEL_BLOCKED"] { assert run_error(code).status == .Some(403) }
+    for code in ["unavailable", "internal"] { assert run_error(code).kind is .Passing }
+    assert run_error("deadline_exceeded").kind is .TimedOut
+    assert run_error("CONVERSATION_TOO_LONG").code == .Some("context_length_exceeded")
+    let odd = run_error("invalid_argument")
+    assert odd.kind is .Refused && odd.status.is_none() && odd.message == "boom"
+    assert login_problem(inference.CallError { message: "No keys here (code=-32000, type=Error)" }) == .Some("No keys here")
+    assert login_problem(inference.CallError { message: "/opt/node ended" }).is_none()
+}
+
+test "a message that the agent never got goes along with the next one" {
+    let request = a_request()
+    let done = finished(request)?
+    request.messages.push(done.message.clone())
+    request.messages.push(said("2", "Again"))
+    request.continuation = done.continuation.clone()
+    let .Some(resume) = resume_from(request, instructions(request)) else { assert false; return }
+    let .Some(kept) = continuation_unsent(request, resume) else { assert false; return }
+    request.continuation = .Some(kept)
+    request.messages.push(said("3", "Once more"))
+    let later = resume_from(request, instructions(request))
+    assert later is .Some(r) && r.known == 2 && r.broke_off
+    assert text_of(message(request, instructions(request), later)) == "Again\n\nOnce more"
+}
+
+test "a new agent gets only the latest earlier pictures" {
+    let request = a_request()
+    request.messages = []
+    for i in 0..12 {
+        let m = said("${i}", "Look")
+        m.content.push(.Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: "P${i}" } })
+        request.messages.push(m)
+    }
+    request.messages.push(said("last", "Now"))
+    let images = list_in(message(request, "", .None), "images")
+    assert images.len() == MOST_EARLIER_IMAGES && loose.text_at(images[0], "data") == .Some("P4")
+}
+
+priv const COSTLY: str = r#"{"models":[
+{"id":"default","displayName":"Auto"},{"id":"auto-smart","displayName":"Auto"},
+{"id":"composer-2","parameters":[
+  {"id":"reasoning","values":[{"value":"high"},{"value":"extra-high"}]},
+  {"id":"context","values":[{"value":"272k"},{"value":"1m"}]},
+  {"id":"fast","values":[{"value":"false"},{"value":"true"}]}],
+ "variants":[
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"1m"},{"id":"fast","value":"true"}],"isDefault":true,"isMaxMode":true},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"1m"},{"id":"fast","value":"false"}],"isMaxMode":true},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"true"}]},
+  {"params":[{"id":"reasoning","value":"extra-high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}]},
+{"id":"only-max","parameters":[{"id":"context","values":[{"value":"1m"}]}],
+ "variants":[{"params":[{"id":"context","value":"1m"}],"isDefault":true,"isMaxMode":true}]}
+]}"#
+
+test "models avoid Max Mode and Fast and know extra-high effort" {
+    let list = json(COSTLY)
+    let models = models_of(list)
+    assert models[0].name == "Auto" && models[1].name == "Auto (balanced)"
+    assert models[2].efforts == ["high", "xhigh"] && models[2].effort == .Some("high")
+    let request = a_request()
+    assert selection(request, list).encode() == r#"{"id":"composer-2","params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}"#
+    request.options.insert("grok-build", json(r#"{"reasoningEffort":"xhigh"}"#))
+    assert selection(request, list).encode() == r#"{"id":"composer-2","params":[{"id":"reasoning","value":"extra-high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}"#
+    request.model = "only-max"
+    assert selection(request, list).encode().contains("1m")
+}

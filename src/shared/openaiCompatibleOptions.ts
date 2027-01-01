@@ -18,6 +18,7 @@ const EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES = [
   "opencode-zen",
   "claude-sdk",
   "antigravity-acp",
+  "grok-build",
 ] as const;
 
 // Canonical effort ladder shared by OpenAI-compatible providers and Codex.
@@ -184,6 +185,7 @@ export type OpenAiCompatibleProviderOptionsByProvider = Partial<{
   "opencode-zen": ReasoningEffortProviderOptions;
   "claude-sdk": ReasoningEffortProviderOptions;
   "antigravity-acp": ReasoningEffortProviderOptions;
+  "grok-build": ReasoningEffortProviderOptions;
 }>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -565,6 +567,7 @@ export function pickEditableOpenAiCompatibleProviderOptions(
     "opencode-zen",
     "claude-sdk",
     "antigravity-acp",
+    "grok-build",
   ] as const) {
     const picked = pickReasoningEffortProviderOptionsSection(providerOptions[provider]);
     if (picked) {

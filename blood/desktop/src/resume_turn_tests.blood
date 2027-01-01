@@ -142,7 +142,7 @@ test "a command is run again as a command, also when the list of commands has to
     assert string(w.last_asked(),"method") == "turn/start"
 }
 
-test "all failed steps of a turn are reconsidered together, and the message goes again if the server refuses them" {
+test "all failed steps of a turn are reconsidered together, and the model goes on if the server refuses them" {
     let s = resume_fixture()
     s.feed.item("a",asked_item("q","Fix it","[]"),true)
     s.feed.item("a",finished_tool("one","output-error"),true)
@@ -157,7 +157,7 @@ test "all failed steps of a turn are reconsidered together, and the message goes
     assert get(get(params,"retry"),"toolItemIds").encode() == r#"["one","script","fine:codeMode:1"]"# && string(params,"input") == CONTINUE_FAILED
     s.refuse_asked("Retry target is not an unresolved failed tool.")
     let next = get(s.last_asked(),"params")
-    assert s.waiting && s.error == "" && string(next,"input") == "Fix it" && get(next,"retry").is_null()
+    assert s.waiting && s.error == "" && s.info != "" && string(next,"input") == GO_ON && get(next,"retry").is_null()
     assert string(next,"clientMessageId") != string(params,"clientMessageId")
 
     let t = resume_fixture()
@@ -235,7 +235,7 @@ test "a stopped turn can go on or start over" {
     s.take_asked("b",[asked_item("q2",GO_ON,"[]")])
     assert s.unfinished().is_none()
     s.turn_over("b","interrupted")
-    assert s.unfinished() is .Some(next) && next.turn == "b" && !next.begun
+    assert s.unfinished() is .Some(next) && next.turn == "b" && next.begun
     s.act(.Chat(.LeaveAlone("b")))
     assert s.unfinished().is_none()
 }
@@ -345,4 +345,78 @@ test "after a lost answer another choice sends that choice, and the server takes
     assert string(other,"clientMessageId") == string(first,"clientMessageId")
     s.refuse_asked("Message id already used for a different request")
     assert s.loading && s.error == "" && string(s.last_asked(),"method") == "thread/read"
+}
+
+test "starting over after continuing sends the original message" {
+    let s = resume_fixture()
+    let _ = s.feed.load(ended_thread("interrupted",[asked_item("q","Tidy up",r#"[{"type":"reference","kind":"skill","name":"slides"}]"#),finished_tool("one","output-available")]))
+    for turn in ["b","c"] {
+        s.act(.Chat(.Resume { turn: s.feed.last_end.turn.clone(), how: .GoOn }))
+        assert string(get(s.last_asked(),"params"),"input") == GO_ON
+        s.take_asked(turn,[asked_item("q-$turn",GO_ON,"[]")])
+        s.turn_over(turn,"interrupted")
+        assert s.unfinished() is .Some(next) && next.turn == turn && next.begun
+    }
+    s.act(.Chat(.Resume { turn: "c", how: .Again }))
+    let params = get(s.last_asked(),"params")
+    assert string(params,"input") == "Tidy up" && loose.items_of(get(params,"references")).len() == 1
+
+    // The same after a restart, with files and a command.
+    let first = loose.object([("id",loose.text("a")),("status",loose.text("interrupted")),("items",loose.list([
+        asked_item("q","What is in this?\n\n[Attached image: /project/uploads/User Uploads/plan.png (image/png, 9 bytes)]",KEPT_NOTES),finished_tool("one","output-available")]))])
+    let second = loose.object([("id",loose.text("b")),("status",loose.text("interrupted")),("items",loose.list([
+        asked_item("q2","Continue where you stopped.\n\n[Attached uploaded file: /project/uploads/User Uploads/plan.png (image/png, 9 bytes)]",KEPT_NOTES)]))])
+    let t = resume_fixture()
+    let _ = t.feed.load(loose.object([("turns",loose.list([first,second]))]))
+    t.act(.Chat(.Resume { turn: "b", how: .Again }))
+    let parts = loose.items_of(get(get(t.last_asked(),"params"),"input"))
+    assert parts.len() == 2 && string(parts[0],"text") == "What is in this?" && string(parts[1],"path") == "/project/uploads/User Uploads/plan.png"
+
+    let u = resume_fixture()
+    let _ = u.feed.load(ended_thread("interrupted",[asked_item("q","/slides Five about the launch",r#"[{"type":"reference","kind":"skill","name":"slides"}]"#),asked_item("q2",GO_ON,"[]")]))
+    u.act(.Chat(.Resume { turn: "a", how: .Again }))
+    assert string(u.last_asked(),"method") == "command/execute" && string(get(u.last_asked(),"params"),"name") == "slides"
+
+    // Without an earlier message, and for other words, the last message counts.
+    let w = resume_fixture()
+    let _ = w.feed.load(ended_thread("interrupted",[asked_item("q",GO_ON,"[]")]))
+    assert w.unfinished() is .Some(only) && !only.begun
+    w.feed.item("a",asked_item("q2","Continue where you stopped. Use blue.","[]"),true)
+    w.act(.Chat(.Resume { turn: "a", how: .Retry }))
+    assert string(get(w.last_asked(),"params"),"input") == "Continue where you stopped. Use blue."
+}
+
+test "a retry of a continued turn goes on and keeps the files that this window holds" {
+    let s = resume_fixture()
+    s.set_draft("Read this")
+    s.attachments = ["/project/a.md"]
+    s.send()
+    let .File { id, .. } = s.effects[0].clone() else { assert false; return }
+    s.got_file(id,200,std.bytes.of_str("hello"))
+    let notes = r#"[{"type":"attachment","filename":"a.md","path":"/project/uploads/User Uploads/a.md","mimeType":"text/markdown"}]"#
+    s.take_asked("a",[asked_item("q","Read this\n\n[Attached file saved to: /project/uploads/User Uploads/a.md (text/markdown, 5 bytes)]",notes)])
+    s.feed.item("a",finished_tool("one","output-error"),true)
+    s.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+    s.turn_over("a","failed")
+    s.act(.Chat(.RetryTurn(2)))
+    s.refuse_asked("Invalid tool history.")
+    let parts = loose.items_of(get(get(s.last_asked(),"params"),"input"))
+    assert parts.len() == 2 && string(parts[0],"text") == GO_ON
+    s.take_asked("b",[asked_item("q2","Continue where you stopped.\n\n[Attached uploaded file: /project/uploads/User Uploads/a.md (text/markdown, 5 bytes)]",notes)])
+    assert s.draft_text() == "" && s.attachments.is_empty()
+    s.feed.record("b","e2",.Failure,"Error","Overloaded","",true)
+    s.turn_over("b","failed")
+    assert s.draft_text() == "Read this"
+    s.act(.Chat(.RetryTurn(4)))
+    let params = get(s.last_asked(),"params")
+    let again = loose.items_of(get(params,"input"))
+    assert get(params,"retry").is_null() && again.len() == 2 && string(again[0],"text") == GO_ON
+    s.take_asked("c",[asked_item("q3",GO_ON,"[]")])
+    assert s.draft_text() == "" && s.attachments.is_empty() && s.upload.turn == "c"
+    // An error from before the request to go on doesn't hide the bar.
+    s.turn_over("c","interrupted")
+    assert s.unfinished() is .Some(next) && next.turn == "c" && next.begun
+    s.act(.Chat(.Resume { turn: "c", how: .Again }))
+    let over = loose.items_of(get(get(s.last_asked(),"params"),"input"))
+    assert over.len() == 2 && string(over[0],"text") == "Read this"
 }

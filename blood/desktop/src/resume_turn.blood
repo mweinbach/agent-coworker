@@ -141,14 +141,35 @@ fn State.can_retry_turn(s: State, at: u64) -> bool {
     s.feed.question(at).is_some()
 }
 
-/// The last question before a row.
+/// The last question before a row. A request to go on belongs to the question before it.
 priv fn Feed.question(f: Feed, at: u64) -> Option<u64> {
+    let onward: Option<u64> = .None
     let i = at
     while i > 0 {
         i -= 1
-        if f.rows[i].role is .User && (!f.rows[i].text.trim_view().is_empty() || !f.rows[i].carried.files.is_empty()) { return .Some(i) }
+        let row = f.rows[i]
+        if !(row.role is .User) || (row.text.trim_view().is_empty() && row.carried.files.is_empty()) { continue }
+        if !row.goes_on() { return .Some(i) }
+        if onward.is_none() { onward = .Some(i) }
     }
-    .None
+    onward
+}
+
+/// Whether this is the request that Continue sends. The server keeps no mark of it, so its words tell, also after a restart.
+priv fn Row.goes_on(row: Row) -> bool {
+    if !(row.role is .User) || row.carried.steered { return false }
+    if row.carried.typed is .Some(words) { return words == GO_ON }
+    row.text.trim_view().starts_with(GO_ON) && row.typed_words(MAX_ATTACHED).trim() == GO_ON
+}
+
+/// The last request to go on since the question in row `from`, or that row.
+priv fn Feed.latest_try(f: Feed, from: u64) -> u64 {
+    let i = f.rows.len()
+    while i > from+1 {
+        i -= 1
+        if f.rows[i].goes_on() { return i }
+    }
+    from
 }
 
 fn State.retry_turn_at(mut s: State, at: u64) {
@@ -163,8 +184,9 @@ fn State.unfinished(s: State) -> Option<Unfinished> {
     if end.how is .Whole || end.turn == "" || end.turn == s.chat.left_alone || !s.can_resume() { return .None }
     if s.chat.unsent.is_some() || !s.chat.steers.is_empty() { return .None }
     let .Some(from) = s.feed.question(s.feed.rows.len()) else { return .None }
-    let begun = false
-    for i in from+1..s.feed.rows.len() {
+    let last = s.feed.latest_try(from)
+    let begun = last != from
+    for i in last+1..s.feed.rows.len() {
         let row = s.feed.rows[i]
         if row.role is .Failure { return .None }
         if row.role is .Tool || (row.role is .Agent && !row.text.trim_view().is_empty()) { begun = true }
@@ -232,28 +254,32 @@ fn State.pick_up(mut s: State, r: Resumption) {
     let row = s.feed.rows[r.from].clone()
     let kept = row.kept_files(s.root)
     let words = row.typed_words(kept.len())
+    let last = s.feed.latest_try(r.from)
+    // A retry of a request to go on goes on too.
+    let how: ResumeWay = if r.how is .Retry && last != r.from { .GoOn } else { r.how }
     if r.how is .Retry && s.can_retry_tool() {
-        let ids = s.feed.failed_since(r.from)
+        let ids = s.feed.failed_since(last)
         if !ids.is_empty() {
             let retry = loose.object([("toolItemIds",loose.list([loose.text(id) for id in ids]))])
-            let ask = RetryAsk { input: loose.text(CONTINUE_FAILED), retry, seen: s.viewing(), instead: .Some(Resumption { how: .Again, ..r.clone() }), bar: r.bar.clone() }
+            let ask = RetryAsk { input: loose.text(CONTINUE_FAILED), retry, seen: s.viewing(), instead: .Some(Resumption { how: .GoOn, ..r.clone() }), bar: r.bar.clone() }
             if s.ask_again(r.about,ask) { s.info = if ids.len() == 1 { "Asked Cowork to reconsider the failed step." } else { "Asked Cowork to reconsider the failed steps." } }
             return
         }
     }
     let parts: Vec<std.json.Value> = []
-    let own = s.own_files(row)
+    let source = s.held_by(r.from,last)
+    let own = s.own_files(row,source)
     let lost = kept.is_empty() && row.carried.typed.is_some() && !row.files.is_empty()
     for file in kept {
         if file_again(s.root,file) is .Some(part) { parts.push(part.clone()) } else { lost = true }
     }
     if lost {
         if own { parts = s.upload.parts.clone() }
-        else if r.how != .GoOn { s.error = "The files of this message can’t be sent again. Attach them to a new message."; return }
+        else if how != .GoOn { s.error = "The files of this message can’t be sent again. Attach them to a new message."; return }
     }
     let refs: Vec<Mention> = if s.tools { row.carried.refs.clone() } else { [] }
-    let ask = RetryAsk { refs: refs.clone(), seen: s.viewing(), bare: !s.tools, source: row.turn.clone(), own, bar: r.bar.clone() }
-    if r.how is .GoOn {
+    let ask = RetryAsk { refs: refs.clone(), seen: s.viewing(), bare: !s.tools, source: source.clone(), own, bar: r.bar.clone() }
+    if how is .GoOn {
         ask.input = input_again(GO_ON,parts)
         ask.words = GO_ON
     } else {
@@ -285,9 +311,19 @@ fn State.commands_known(mut s: State) {
     s.pick_up(Resumption { guessed: true, ..r.clone() })
 }
 
+/// The turn that holds the files of the question in row `from`. Each request to go on takes them over.
+priv fn State.held_by(s: State, from: u64, last: u64) -> str {
+    if last != from && s.upload.turn != "" {
+        for i in from+1..last+1 {
+            if s.feed.rows[i].turn == s.upload.turn && s.feed.rows[i].goes_on() { return s.upload.turn.clone() }
+        }
+    }
+    s.feed.rows[from].turn.clone()
+}
+
 /// Whether this window still holds what it prepared for the files of that message.
-priv fn State.own_files(s: State, row: Row) -> bool {
-    s.upload.turn != "" && s.upload.turn == row.turn && !row.carried.steered && s.upload.scope == s.draft_key()
+priv fn State.own_files(s: State, row: Row, turn: str) -> bool {
+    s.upload.turn != "" && s.upload.turn == turn && !row.carried.steered && s.upload.scope == s.draft_key()
         && !s.sending_files.is_empty() && s.upload.parts.len() == s.sending_files.len()
 }
 
@@ -419,7 +455,7 @@ fn State.resumed(mut s: State, ask: RetryAsk, turn: std.json.Value, id: str) {
     }
 }
 
-/// The server refused. Steps that it won't reconsider give way to the message itself.
+/// The server refused. If it won't reconsider the steps, the model goes on from there, so that nothing done is done twice.
 fn State.resume_refused(mut s: State, message: str) {
     let old = s.retry_turn.clone()
     s.retry_turn = ToolRetry {}
@@ -432,7 +468,11 @@ fn State.resume_refused(mut s: State, message: str) {
             s.load(id)
             return
         }
-        if ask.instead is .Some(next) && (why.contains("retry") || why.contains("tool history")) { s.pick_up(next); return }
+        if ask.instead is .Some(next) && (why.contains("retry") || why.contains("tool history")) {
+            s.pick_up(next)
+            if s.waiting { s.info = "Those steps can’t be retried, so Cowork continues from where it stopped." }
+            return
+        }
         if !ask.files.is_empty() && why.contains("upload") {
             s.error = "The files of this message are no longer in the uploads folder. Attach them to a new message."
             return

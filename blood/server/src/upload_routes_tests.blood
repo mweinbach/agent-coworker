@@ -70,3 +70,25 @@ test "upload refuses a linked directory, a dangling link and an ordinary file ca
         assert std.sys.Fs.read_text(dir)? == "mine"
     }
 }
+
+test "upload decodes plain base64 to the same bytes as base64 that needs cleanup" {
+    for n in [1u64,2,3,4,5,6,47,48,49,255,256] {
+        let want: Vec<u8> = [(255 - i).to_u8() for i in 0..n]
+        for alphabet in [std.enc.Base64.Standard,std.enc.Base64.StandardNoPad,std.enc.Base64.Url,std.enc.Base64.UrlNoPad] {
+            let text = std.enc.base64_str(want,alphabet)
+            assert upload_bytes(text)? == want
+            assert upload_bytes("data:application/octet-stream;base64,$text")? == want
+            assert upload_bytes("${text[0..1]}\n${text[1..text.len()]} ")? == want
+        }
+    }
+    assert upload_bytes("+/8=")? == [251,255]
+    assert upload_bytes("-/8")? == [251,255]
+    assert upload_bytes("Zm9v\u{a0}")? == [102,111,111]
+}
+
+test "upload refuses empty and malformed plain base64" {
+    // Empty, bad lengths, stray padding, unused bits that are set and junk.
+    for bad in ["","data:;base64,","AAAAA","AA=","A===","====","AA=A","Zh==","Zh","Zm9=","Zm9","AAA\0","AA\u{7f}A"] {
+        assert (try upload_bytes(bad)) is .Err(e) && e.message == "Invalid base64 payload."
+    }
+}

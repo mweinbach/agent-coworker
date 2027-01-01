@@ -143,6 +143,21 @@ fn inline_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
         if offset > 4096 { fail invalid("Invalid attachment data URL header.") }
         raw[offset + sep.len()..raw.len()]
     } else { raw[0..raw.len()] }
+    // Clients send plain base64, which decodes as it is. Strict decoding accepts only what the
+    // cleanup below would accept, with the same bytes, so everything else still goes through it.
+    let bytes = std.enc.base64_decode_vec(payload, inline_alphabet(payload)) ?? cleaned_inline_bytes(payload)?
+    // The decoder takes an empty string, which is not an attachment.
+    if bytes.is_empty() { fail invalid("Invalid base64 file attachment.") }
+    if bytes.len() > MAX_INLINE { fail invalid("File too large to send inline (max 25MB)") }
+    bytes
+}
+
+priv fn inline_alphabet(encoded: [u8]) -> std.enc.Base64 {
+    if std.bytes.ends_with(encoded, "=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+}
+
+/// Decodes base64 with whitespace in it.
+priv fn cleaned_inline_bytes(payload: str) -> Vec<u8> fails { protocol.Fault } {
     let compact = std.bytes.Bytes.with_capacity(payload.len())
     for c in payload.chars() {
         if c == ' ' || (c >= 9 && c <= 13) { continue }
@@ -150,10 +165,7 @@ fn inline_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
         compact.push_byte(c.to_u8())
     }
     if compact.is_empty() { fail invalid("Invalid base64 file attachment.") }
-    let alphabet = if compact.view_of()[compact.len()-1] == '=' { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
-    let bytes = std.enc.base64_decode_vec(compact.view_of(), alphabet) catch { _ => fail invalid("Invalid base64 file attachment.") }
-    if bytes.len() > MAX_INLINE { fail invalid("File too large to send inline (max 25MB)") }
-    bytes
+    std.enc.base64_decode_vec(compact.view_of(), inline_alphabet(compact.view_of())) catch { _ => fail invalid("Invalid base64 file attachment.") }
 }
 
 pub fn TurnInput.with_references(t: TurnInput, refs: Option<Vec<protocol.TurnReference>>) -> TurnInput fails { protocol.Fault } {

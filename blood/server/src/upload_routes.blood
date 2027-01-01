@@ -9,6 +9,18 @@ priv const UPLOAD_ENCODED: u64 = (UPLOAD_BYTES + 2) / 3 * 4
 fn upload_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
     if raw.len() > UPLOAD_ENCODED { fail harness.invalid("File too large (max 100MB)") }
     let data = if (try raw.find(";base64,")) is .Ok(i) { raw[i+8..] } else { raw }
+    // Clients send plain standard base64. Strict decoding accepts only what the cleanup below
+    // would accept, with the same bytes, so everything else still goes through that cleanup.
+    let alphabet = if data.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    let bytes = std.enc.base64_decode_vec(data,alphabet) ?? cleaned_upload_bytes(data)?
+    // The decoder takes an empty string, which is not an upload.
+    if bytes.is_empty() { fail harness.invalid("Invalid base64 payload.") }
+    if bytes.len() > UPLOAD_BYTES { fail harness.invalid("File too large (max 100MB)") }
+    bytes
+}
+
+/// Decodes base64 with whitespace, the URL alphabet or a mix of both alphabets.
+priv fn cleaned_upload_bytes(data: str) -> Vec<u8> fails { protocol.Fault } {
     let cleaned = ""
     for c in data.chars() {
         if std.text.is_whitespace(c) { continue }
@@ -19,11 +31,9 @@ fn upload_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
     if !cleaned.contains("=") {
         while cleaned.len() % 4 != 0 { cleaned.push("=") }
     }
-    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(cleaned),.Standard) catch {
+    std.enc.base64_decode_vec(cleaned,.Standard) catch {
         std.Malformed { .. } => fail harness.invalid("Invalid base64 payload.")
     }
-    if bytes.len() > UPLOAD_BYTES { fail harness.invalid("File too large (max 100MB)") }
-    bytes
 }
 
 fn attachment_upload(home: harness.Home, p: protocol.SessionFileUploadParams, mut state: OfficeState) -> protocol.SessionFileUploadResult needs {

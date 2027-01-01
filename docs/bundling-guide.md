@@ -46,7 +46,7 @@ bun run build:server-binary -- \
   --outfile dist/cowork-server-windows-arm64/cowork-server.exe
 ```
 
-The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` across macOS, Windows, and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `skills/`, `workflows/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
+The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` for macOS ARM64 (Apple silicon) and for Windows and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `skills/`, `workflows/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
 
 **Spawn as a subprocess:**
 
@@ -310,10 +310,10 @@ The desktop app updates itself with Anomaly's `rune-update`. It reads `https://g
 
 1. One-time setup: run `cargo run -p cowork-release -- keygen`, store `secretKey` as the repository secret `COWORK_UPDATER_SIGNING_KEY` and `publicKey` as the repository variable `COWORK_UPDATER_PUBKEY`.
 2. Each packaging job (`scripts/desktop_rune_package.ts`) writes its update payloads and an `updater-fragment-<platformKey>.json` listing each target's key, file name, size, and SHA-256. Nothing is signed at package time.
-   - macOS (`darwin-aarch64`, `darwin-x86_64`): `Cowork_<version>_<aarch64|x64>.app.tar.zst`, the codesigned `Cowork.app` packed with `cowork-release pack --root-prefix Cowork.app`.
+   - macOS (`darwin-aarch64`): `Cowork_<version>_aarch64.app.tar.zst`, the codesigned `Cowork.app` packed with `cowork-release pack --root-prefix Cowork.app`. macOS releases support Apple silicon only.
    - Windows (`windows-x86_64`, `windows-aarch64`): `Cowork_<version>_<x64|arm64>.tar.zst`, the NSIS install-directory layout (`cowork-desktop.exe`, `dist/`, `binaries/`, `tray/`) at the archive root. The `-setup.exe` installer still ships for first installs.
    - Linux (`linux-<arch>-appimage`, `linux-<arch>-deb`): the `Cowork_<version>_<x86_64|aarch64>.AppImage` itself, and the `Cowork_<version>_<amd64|arm64>.deb` as a download link. The `.deb` depends on the GStreamer packages that play video and sound. The AppImage brings its own: with `--bundle-media`, which the release workflow passes, `scripts/linux_media.ts` puts GStreamer and an LGPL build of FFmpeg into it, outside of `usr/lib`, with their licenses in `usr/libexec/cowork-media`. This needs Ubuntu 24.04 and the packages of `.github/actions/setup-linux-media`. A library without a known license stops it. An AppImage built without the option uses the GStreamer of the system, and says what to install when something is missing. CI builds the same files for each pull request, and plays samples with them on a computer without GStreamer.
-3. Release assembly (the `assemble` subcommand of `scripts/assemble_rune_release.ts`) copies the assets, checks every fragment against them, and runs `cowork-release manifest` to write `latest.json` signed with `COWORK_UPDATER_SIGNING_KEY` (sequence = publish time in Unix seconds). `--require-signed` then runs `cowork-release verify` against `COWORK_UPDATER_PUBKEY`; `--require-complete` requires all six platforms and all eight target keys.
+3. Release assembly (the `assemble` subcommand of `scripts/assemble_rune_release.ts`) copies the assets, checks every fragment against them, and runs `cowork-release manifest` to write `latest.json` signed with `COWORK_UPDATER_SIGNING_KEY` (sequence = publish time in Unix seconds). `--require-signed` then runs `cowork-release verify` against `COWORK_UPDATER_PUBKEY`; `--require-complete` requires all five platforms and all seven target keys.
 
 ## Checklist: Building a New Client
 

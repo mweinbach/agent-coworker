@@ -113,7 +113,12 @@ export function resolveRustCompileTarget(platform: NodeJS.Platform, arch: string
   const rustArch = arch === "arm64" ? "aarch64" : "x86_64";
   switch (platform) {
     case "darwin":
-      return `${rustArch}-apple-darwin`;
+      if (arch !== "arm64") {
+        throw new Error(
+          `Unsupported macOS target architecture: ${arch}; macOS builds support only arm64 (Apple silicon)`,
+        );
+      }
+      return "aarch64-apple-darwin";
     case "win32":
       return `${rustArch}-pc-windows-msvc`;
     case "linux":

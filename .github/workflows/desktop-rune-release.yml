@@ -266,15 +266,8 @@ jobs:
             arch: arm64
             rust_target: aarch64-apple-darwin
             formats: app,dmg
-            runner: macos-15
+            runner: xcode-27
             cache_scope: macos-release-arm64
-          - platform_key: macos-x86_64
-            platform: darwin
-            arch: x64
-            rust_target: x86_64-apple-darwin
-            formats: app,dmg
-            runner: macos-15
-            cache_scope: macos-release-x64
           - platform_key: windows-x86_64
             platform: win32
             arch: x64
@@ -350,7 +343,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: ${{ matrix.cache_scope }}
-          # 6 release target caches (~9 GB total) evict CI caches under the 10 GB repo cap; re-enable if quota is raised above ~30 GB.
+          # 5 release target caches evict CI caches under the 10 GB repo cap; re-enable if quota is raised above ~30 GB.
           save-cache: "false"
 
       - name: Add Rust cross-compile target
@@ -444,16 +437,13 @@ jobs:
         shell: bash
         env:
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
-          MAC_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x64' }}
-          LEGACY_MAC_ARCH: ${{ matrix.arch }}
-          TARGET_KEY: ${{ matrix.arch == 'arm64' && 'darwin-aarch64' || 'darwin-x86_64' }}
         run: |
           set -euo pipefail
           out_dir="target/rune-package/${{ matrix.platform_key }}/out"
           app_path="$out_dir/Cowork.app"
-          dmg_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.dmg"
-          payload_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.app.tar.zst"
-          zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"
+          dmg_path="$out_dir/Cowork_${EXPECTED_VERSION}_aarch64.dmg"
+          payload_path="$out_dir/Cowork_${EXPECTED_VERSION}_aarch64.app.tar.zst"
+          zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_arm64-mac.zip"
           fragment_path="$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
 
           test -d "$app_path"
@@ -461,7 +451,7 @@ jobs:
           test -s "$payload_path"
           test -s "$zip_path"
           test -f "$fragment_path"
-          grep -q "\"targetKey\": \"${TARGET_KEY}\"" "$fragment_path"
+          grep -q "\"targetKey\": \"darwin-aarch64\"" "$fragment_path"
 
       - name: Verify Windows packaged artifacts
         if: matrix.platform == 'win32'

@@ -19,7 +19,6 @@ export const DEFAULT_GITHUB_REPO = "agent-coworker";
 
 export const VALID_UPDATER_PLATFORM_KEYS = [
   "macos-aarch64",
-  "macos-x86_64",
   "windows-x86_64",
   "windows-aarch64",
   "linux-x86_64",
@@ -36,7 +35,6 @@ export const UPDATER_TARGET_KEYS_BY_PLATFORM: Readonly<
   Record<UpdaterPlatformKey, readonly string[]>
 > = {
   "macos-aarch64": ["darwin-aarch64"],
-  "macos-x86_64": ["darwin-x86_64"],
   "windows-x86_64": ["windows-x86_64"],
   "windows-aarch64": ["windows-aarch64"],
   "linux-x86_64": ["linux-x86_64-appimage", "linux-x86_64-deb"],

@@ -66,7 +66,8 @@ export function MobileAppProvider({ children }: PropsWithChildren) {
     const client = new CoworkJsonRpcClient({
       clientInfo: {
         name: "cowork-mobile",
-        version: "0.1.0",
+        // The Blood server hides providers added in protocol 7.55 from version 0.1.0.
+        version: "0.2.0",
       },
       send: async (text) => {
         await defaultSecureTransportClient.sendPlaintext(text);

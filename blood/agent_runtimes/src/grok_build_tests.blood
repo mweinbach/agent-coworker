@@ -24,6 +24,8 @@ test "the Grok Build SDK is downloaded once and checked" {
             assert seen.len() == 2
             let .Err(e) = got.0 else { fail std.Malformed { at: 0 } }
             assert e.message.contains("SHA-512")
+            assert (grok_install_problem(e.message) ?? "").contains("checksum")
+            assert grok_install_problem("Failed to download zod: connection refused").is_none()
             let dir = got.1?
             assert got.2? == dir
             assert text_of(config.join(dir, "node_modules/@cursor/sdk/dist/a$$b.js")) == "one"
@@ -55,7 +57,19 @@ test "the SDK runs on a Node.js that is new enough, in a home of its own" {
             let env = grok_build_env(home, ours)?
             assert env.get("HOME") == .Some(grok_build_home(home))
             assert env.get("CURSOR_API_KEY").is_none() && env.get("NODE_OPTIONS").is_none()
-            assert env.get("SystemRoot").is_some() && env.get("HTTPS_PROXY").is_some()
+            assert env.get("SystemRoot").is_some() && env.get("HTTPS_PROXY").is_some() && env.get("NODE_USE_ENV_PROXY") == .Some("1")
+            let other = grok_build_env(home, std.sys.EnvMap.from([("all_proxy", "p:8080")])?)?
+            assert other.get("HTTPS_PROXY") == .Some("http://p:8080")
+            assert grok_build_env(home, std.sys.EnvMap.empty())?.get("NODE_USE_ENV_PROXY").is_none()
+            assert (try grok_build_env(home, std.sys.EnvMap.from([("ALL_PROXY", "socks5://p")])?)).is_err()
+            assert agent_releases.node_follows_proxy("22.21.0") && agent_releases.node_follows_proxy("24.5.0")
+            assert !agent_releases.node_follows_proxy("22.13.0") && !agent_releases.node_follows_proxy("23.11.0") && !agent_releases.node_follows_proxy("24.1.0")
+
+            let chat = new_grok_chat(home, "../chat")?
+            std.sys.write_text(config.join(chat, "index.db"), "x")?
+            assert has_grok_chat(home, "../chat") && !has_grok_chat(home, "other")
+            assert new_grok_chat(home, "../chat")? == chat && names_in(chat) == []
+            assert forget_grok_chat(home, "../chat") && !has_grok_chat(home, "../chat") && forget_grok_chat(home, "../chat")
             if !no_shell() {
                 let setup = setup_in(home)?
                 let node = config.join(t.path(), "node")
@@ -68,6 +82,15 @@ test "the SDK runs on a Node.js that is new enough, in a home of its own" {
                 let ready = ready_grok_build(setup, none, [], mut known)?
                 assert ready.command == node && ready.args == ["--no-warnings", config.join(dir, "bridge.mjs")]
                 assert grok_build_status(setup, none, [], mut known).available
+                // Node.js 24.1 ignores proxies.
+                let behind = std.sys.EnvMap.from([("HTTPS_PROXY", "http://p")])?
+                let refused = try ready_grok_build(setup, behind, SYSTEM_DIRS, mut known)
+                assert refused is .Err(e) && grok_build_problem(e) == .Some(no_proxy_node())
+                let status = grok_build_status(setup, behind, SYSTEM_DIRS, mut known)
+                assert !status.available && is_grok_build_note(status.message)
+                // The server keeps the proxy out of the environment it looks for programs with.
+                setup.proxies = model_http.ProxySettings.from_env(behind)
+                assert grok_build_status(setup, none, SYSTEM_DIRS, mut known).message == no_proxy_node()
             }
         }
     }

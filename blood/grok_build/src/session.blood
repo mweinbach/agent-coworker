@@ -26,9 +26,11 @@ pub fn instructions(request: inference.StepRequest) -> str {
 /// The agent that `request` can go on with.
 pub fn resume_from(request: inference.StepRequest, prompt: str) -> Option<Resume> {
     let .Some(stored) = request.continuation else { return .None }
-    let .GrokBuild { agent_id, told: .Some(told), .. } = stored else { return .None }
+    let .GrokBuild { agent_id, told: .Some(told), unsent_from, .. } = stored else { return .None }
     if !is_local(agent_id) { return .None }
-    let places = if told.broke_off { inference.after_what_user_said(request.messages) } else { inference.unknown_from(request.messages) }
+    let places: Vec<u64> = if unsent_from is .Some(at) { [at] } else if told.broke_off { inference.after_what_user_said(request.messages) } else {
+        inference.unknown_from(request.messages)
+    }
     for from in places {
         if from >= request.messages.len() { continue }
         if stored.fingerprint() != .Some(fingerprint(request, request.messages[0..from])) { continue }
@@ -51,9 +53,25 @@ pub fn continuation_after(
     }
 }
 
+/// What to store if a turn that was to go on with `resume` failed before it began. The agent has what it had, so the
+/// next turn sends this one's message too.
+pub fn continuation_unsent(request: inference.StepRequest, resume: Resume) -> Option<inference.Continuation> {
+    let stored = request.continuation?
+    let .GrokBuild { updated_at, request_fingerprint, told: .Some(told), .. } = stored else { return .None }
+    let kept = told.clone()
+    kept.broke_off = true
+    .Some(.GrokBuild {
+        model: request.model.clone(), agent_id: resume.agent.clone(), updated_at: updated_at.clone(),
+        request_fingerprint: request_fingerprint.clone(), told: .Some(kept), unsent_from: .Some(resume.known),
+    })
+}
+
 priv fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
     inference.messages_fingerprint("grok-build", [m.clone() for m in known], request.tools_are_off())
 }
+
+/// How many pictures of earlier messages a new agent gets.
+const MOST_EARLIER_IMAGES: u64 = 8
 
 priv struct Prompt { parts: Vec<str> = [], images: Vec<std.json.Value> = [] }
 
@@ -77,6 +95,9 @@ pub fn message(request: inference.StepRequest, prompt: str, resume: Option<Resum
                 before.push("${speaker(m.role)}: ${std.text.join(h.parts, "\n")}")
             }
             if !before.is_empty() { p.parts.push("<prior_conversation>\n${std.text.join(before, "\n\n")}\n</prior_conversation>") }
+            if p.images.len() > MOST_EARLIER_IMAGES {
+                p.images = [p.images[i].clone() for i in (p.images.len() - MOST_EARLIER_IMAGES)..p.images.len()]
+            }
             p.add(all[last])
         }
     }

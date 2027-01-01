@@ -156,3 +156,80 @@ test "errors are explained without the key" {
     let _ = quiet.add("run/done", json(r#"{"status":"finished","result":"All at once"}"#), mut out)?
     assert quiet.finish("a", NOW)?.message.content[0] is .Text { text, .. } && text == "All at once"
 }
+
+priv fn run_error(code: str) -> inference.CallError {
+    let r = Reader.new(a_request(), "", "agent-1", .None)
+    let out: Vec<inference.StreamEvent> = []
+    let end = try r.add("run/done", json("{\"status\":\"error\",\"error\":{\"message\":\"boom\",\"code\":\"${code}\"}}"), mut out)
+    if end is .Err(e) { e.clone() } else { inference.CallError { message: "no error" } }
+}
+
+test "the codes of a failed run are understood" {
+    for code in ["unauthenticated", "AUTH_TOKEN_EXPIRED"] { assert run_error(code).status == .Some(401) }
+    for code in ["resource_exhausted", "PRO_USER_USAGE_LIMIT"] { assert run_error(code).status == .Some(429) }
+    for code in ["permission_denied", "MODEL_BLOCKED"] { assert run_error(code).status == .Some(403) }
+    for code in ["unavailable", "internal"] { assert run_error(code).kind is .Passing }
+    assert run_error("deadline_exceeded").kind is .TimedOut
+    assert run_error("CONVERSATION_TOO_LONG").code == .Some("context_length_exceeded")
+    let odd = run_error("invalid_argument")
+    assert odd.kind is .Refused && odd.status.is_none() && odd.message == "boom"
+    assert login_problem(inference.CallError { message: "No keys here (code=-32000, type=Error)" }) == .Some("No keys here")
+    assert login_problem(inference.CallError { message: "/opt/node ended" }).is_none()
+}
+
+test "a message that the agent never got goes along with the next one" {
+    let request = a_request()
+    let done = finished(request)?
+    request.messages.push(done.message.clone())
+    request.messages.push(said("2", "Again"))
+    request.continuation = done.continuation.clone()
+    let .Some(resume) = resume_from(request, instructions(request)) else { assert false; return }
+    let .Some(kept) = continuation_unsent(request, resume) else { assert false; return }
+    request.continuation = .Some(kept)
+    request.messages.push(said("3", "Once more"))
+    let later = resume_from(request, instructions(request))
+    assert later is .Some(r) && r.known == 2 && r.broke_off
+    assert text_of(message(request, instructions(request), later)) == "Again\n\nOnce more"
+}
+
+test "a new agent gets only the latest earlier pictures" {
+    let request = a_request()
+    request.messages = []
+    for i in 0..12 {
+        let m = said("${i}", "Look")
+        m.content.push(.Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: "P${i}" } })
+        request.messages.push(m)
+    }
+    request.messages.push(said("last", "Now"))
+    let images = list_in(message(request, "", .None), "images")
+    assert images.len() == MOST_EARLIER_IMAGES && loose.text_at(images[0], "data") == .Some("P4")
+}
+
+priv const COSTLY: str = r#"{"models":[
+{"id":"default","displayName":"Auto"},{"id":"auto-smart","displayName":"Auto"},
+{"id":"composer-2","parameters":[
+  {"id":"reasoning","values":[{"value":"high"},{"value":"extra-high"}]},
+  {"id":"context","values":[{"value":"272k"},{"value":"1m"}]},
+  {"id":"fast","values":[{"value":"false"},{"value":"true"}]}],
+ "variants":[
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"1m"},{"id":"fast","value":"true"}],"isDefault":true,"isMaxMode":true},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"1m"},{"id":"fast","value":"false"}],"isMaxMode":true},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"true"}]},
+  {"params":[{"id":"reasoning","value":"extra-high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]},
+  {"params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}]},
+{"id":"only-max","parameters":[{"id":"context","values":[{"value":"1m"}]}],
+ "variants":[{"params":[{"id":"context","value":"1m"}],"isDefault":true,"isMaxMode":true}]}
+]}"#
+
+test "models avoid Max Mode and Fast and know extra-high effort" {
+    let list = json(COSTLY)
+    let models = models_of(list)
+    assert models[0].name == "Auto" && models[1].name == "Auto (balanced)"
+    assert models[2].efforts == ["high", "xhigh"] && models[2].effort == .Some("high")
+    let request = a_request()
+    assert selection(request, list).encode() == r#"{"id":"composer-2","params":[{"id":"reasoning","value":"high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}"#
+    request.options.insert("grok-build", json(r#"{"reasoningEffort":"xhigh"}"#))
+    assert selection(request, list).encode() == r#"{"id":"composer-2","params":[{"id":"reasoning","value":"extra-high"},{"id":"context","value":"272k"},{"id":"fast","value":"false"}]}"#
+    request.model = "only-max"
+    assert selection(request, list).encode().contains("1m")
+}

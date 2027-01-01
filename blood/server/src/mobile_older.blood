@@ -1,0 +1,67 @@
+/// Mobile apps from before protocol 7.55 refuse a whole list of providers, or the settings, if they name `grok-build`.
+/// Those apps call themselves version 0.1.0, so for them that provider is left out.
+namespace server
+
+priv const NEWER_PROVIDER: str = "grok-build"
+
+/// Whether the `initialize` request with `params` comes from such an app.
+fn is_older_mobile(params: Option<std.json.Value>) -> bool {
+    let info = loose.value_at(params ?? .Null,"clientInfo") ?? .Null
+    (loose.string_at(info,"name") ?? "").trim() == "cowork-mobile" && (loose.string_at(info,"version") ?? "").trim() == "0.1.0"
+}
+
+/// `frame` without the provider that older apps don't know. `body` is `result` or `params`.
+fn for_older_mobile(frame: str, body: str) -> str {
+    if !frame.contains("\"${NEWER_PROVIDER}\"") { return frame.clone() }
+    let .Ok(v) = try std.json.Value.parse(frame) else { return frame.clone() }
+    let .Some(inner) = loose.value_at(v,body) else { return frame.clone() }
+    let shown = if body == "params" { older_event(inner) } else { older_result(inner) }
+    with_member(v,body,shown).encode()
+}
+
+priv fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = v else { return v.clone() }
+    let o = std.json.object()
+    for i in 0..keys.len() { if keys[i] == key { o.push(keys[i],value) } else { o.push(keys[i],values[i]) } }
+    o.finish()
+}
+
+priv fn without_newer(v: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = v else { return v.clone() }
+    let o = std.json.object()
+    for i in 0..keys.len() { if keys[i] != NEWER_PROVIDER { o.push(keys[i],values[i].clone()) } }
+    o.finish()
+}
+
+priv fn rows_without_newer(v: std.json.Value, key: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for row in loose.items_of(v) {
+        let id = if key == "" { row.as_str() ?? "" } else { loose.string_at(row,key) ?? "" }
+        if id != NEWER_PROVIDER { out.push(row.clone()) }
+    }
+    loose.list(out)
+}
+
+priv fn older_result(r: std.json.Value) -> std.json.Value {
+    let out = r.clone()
+    if loose.value_at(r,"event") is .Some(e) { out = with_member(out,"event",older_event(e)) }
+    if loose.value_at(r,"events") is .Some(all) { out = with_member(out,"events",loose.list([older_event(e) for e in loose.items_of(all)])) }
+    out
+}
+
+priv fn older_event(e: std.json.Value) -> std.json.Value {
+    let out = e.clone()
+    match loose.string_at(e,"type") ?? "" {
+        "provider_catalog" => {
+            if loose.value_at(e,"all") is .Some(v) { out = with_member(out,"all",rows_without_newer(v,"id")) }
+            if loose.value_at(e,"default") is .Some(v) { out = with_member(out,"default",without_newer(v)) }
+            if loose.value_at(e,"connected") is .Some(v) { out = with_member(out,"connected",rows_without_newer(v,"")) }
+        }
+        "provider_status" => if loose.value_at(e,"providers") is .Some(v) { out = with_member(out,"providers",rows_without_newer(v,"provider")) }
+        "provider_auth_methods" => if loose.value_at(e,"methods") is .Some(v) { out = with_member(out,"methods",without_newer(v)) }
+        _ => if loose.value_at(e,"config") is .Some(c) && loose.value_at(c,"providerOptions") is .Some(v) {
+            out = with_member(out,"config",with_member(c,"providerOptions",without_newer(v)))
+        }
+    }
+    out
+}

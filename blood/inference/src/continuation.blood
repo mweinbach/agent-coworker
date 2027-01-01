@@ -50,6 +50,8 @@ pub enum Continuation {
         @wire.Json(optional) request_fingerprint: Option<str>,
         /// As in `CodexCli`.
         @wire.Json(optional) told: Option<Told> = .None,
+        /// How many messages the agent has, if the last turn failed before the agent got its message.
+        @wire.Json(optional) unsent_from: Option<u64> = .None,
     },
 }
 

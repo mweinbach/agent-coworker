@@ -35,13 +35,26 @@ pub fn models_of(answer: std.json.Value) -> Vec<Model> {
         for p in list_in(entry, "parameters") {
             let name = loose.text_at(p, "id") ?? ""
             if !config_core.one_of(name, EFFORTS) { continue }
-            m.efforts = values_of(p)
-            m.effort = usual_value(entry, name)
+            m.efforts = [effort_name(v) for v in values_of(p)]
+            if value_in(usual_variant(entry, ""), name) is .Some(v) { m.effort = .Some(effort_name(v)) }
             break
         }
         out.push(m)
     }
+    // The list can call both of them "Auto".
+    let plain = ""
+    for m in out { if m.id == AUTO { plain = m.name.clone() } }
+    for m in mut out { if m.id == "auto-smart" && m.name == plain { m.name = "${plain} (balanced)" } }
     out
+}
+
+/// What we call an effort that some models spell otherwise.
+priv fn effort_name(value: str) -> str { if value == "extra-high" { "xhigh" } else { value.clone() } }
+
+/// The value among `values` for the effort `wanted`, or "".
+priv fn effort_value(values: Vec<str>, wanted: str) -> str {
+    for v in values { if v == wanted || effort_name(v) == wanted { return v.clone() } }
+    ""
 }
 
 priv fn values_of(p: std.json.Value) -> Vec<str> {
@@ -50,13 +63,52 @@ priv fn values_of(p: std.json.Value) -> Vec<str> {
     out
 }
 
-/// What the model's default variant has for the parameter `name`.
-priv fn usual_value(entry: std.json.Value, name: str) -> Option<str> {
-    for v in list_in(entry, "variants") {
-        if !is_on(v, "isDefault") { continue }
-        for p in list_in(v, "params") { if (loose.text_at(p, "id") ?? "") == name { return loose.text_at(p, "value") } }
-    }
+priv fn value_in(variant: std.json.Value, name: str) -> Option<str> {
+    for p in list_in(variant, "params") { if (loose.text_at(p, "id") ?? "") == name { return loose.text_at(p, "value") } }
     .None
+}
+
+priv fn is_fast(variant: std.json.Value) -> bool { (value_in(variant, "fast") ?? "") == "true" }
+
+priv fn effort_in(variant: std.json.Value) -> str {
+    for name in EFFORTS { if value_in(variant, name) is .Some(v) { return effort_name(v) } }
+    ""
+}
+
+/// The variant to use, with the effort `wanted` if there is one. Null if the model names no default.
+///
+/// The SDK often marks a variant with Max Mode or Fast as the default, and both cost more. We take the one closest to it
+/// that has neither. Only a model that has no other gets them.
+priv fn usual_variant(entry: std.json.Value, wanted: str) -> std.json.Value {
+    let all = list_in(entry, "variants")
+    let marked: std.json.Value = .Null
+    for v in all {
+        if is_on(v, "isDefault") {
+            marked = v.clone()
+            break
+        }
+    }
+    if marked.is_null() { return marked }
+    let best = marked.clone()
+    let most: u64 = 0
+    let first = true
+    for v in all {
+        let score: u64 = 0
+        if wanted != "" && effort_in(v) == effort_name(wanted) { score += 10_000 }
+        if !is_on(v, "isMaxMode") { score += 1_000 }
+        if !is_fast(v) { score += 500 }
+        if is_on(v, "isDefault") { score += 1 }
+        for p in list_in(marked, "params") {
+            let name = loose.text_at(p, "id") ?? ""
+            if name != "fast" && value_in(v, name) == loose.text_at(p, "value") { score += 2 }
+        }
+        if first || score > most {
+            best = v.clone()
+            most = score
+            first = false
+        }
+    }
+    best
 }
 
 /// The model that new chats begin with: [[AUTO]], or the router where the list has only that.
@@ -69,7 +121,7 @@ pub fn needs_list(model: str) -> bool { model != AUTO && model != "" }
 
 /// The model of `request` as the SDK wants it. `answer` is what `models/list` said, or null.
 ///
-/// Some plans refuse a model whose parameters are left out, so each gets the value of the default variant.
+/// Some plans refuse a model whose parameters are left out, so each gets the value of [[usual_variant]].
 pub fn selection(request: inference.StepRequest, answer: std.json.Value) -> std.json.Value {
     let wanted = if request.model == "" { AUTO.clone() } else { request.model.clone() }
     let found: Option<std.json.Value> = .None
@@ -83,12 +135,16 @@ pub fn selection(request: inference.StepRequest, answer: std.json.Value) -> std.
     let params: Vec<std.json.Value> = []
     if found is .Some(entry) {
         let effort = request.word(.GrokBuild, ["reasoningEffort", "reasoning_effort"]) ?? ""
+        let variant = usual_variant(entry, effort)
         for p in list_in(entry, "parameters") {
             let name = loose.text_at(p, "id") ?? ""
             let values = values_of(p)
             if name == "" || values.is_empty() { continue }
-            let value = usual_value(entry, name) ?? ""
-            if config_core.one_of(name, EFFORTS) && values.contains(effort) { value = effort.clone() }
+            let value = value_in(variant, name) ?? ""
+            if config_core.one_of(name, EFFORTS) && effort != "" {
+                let chosen = effort_value(values, effort)
+                if chosen != "" { value = chosen }
+            }
             if name == "optimize_for" && (!values.contains(value) || value == "default") {
                 value = if values.contains("balanced") { "balanced" } else { values[0].clone() }
             }

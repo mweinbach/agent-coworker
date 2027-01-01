@@ -6,6 +6,11 @@ pub const GROK_BUILD_VERSION: str = "1.7.0"
 /// The oldest Node.js that the SDK runs on.
 pub const GROK_BUILD_NODE: str = "22.13.0"
 
+/// Whether Node.js of this version follows `NODE_USE_ENV_PROXY`.
+pub fn node_follows_proxy(version: str) -> bool {
+    if is_older(version, "23.0.0") { !is_older(version, "22.21.0") } else { !is_older(version, "24.5.0") }
+}
+
 pub const NPM_REGISTRY: str = "https://registry.npmjs.org"
 
 /// One release of an npm package.

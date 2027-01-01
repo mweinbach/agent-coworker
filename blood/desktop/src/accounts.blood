@@ -143,6 +143,42 @@ fn State.pick_credential(mut s: State, provider: str, method: str, callback: boo
             (if callback { "code" } else { "apiKey" },loose.text(value))]),"",provider)
 }
 
+const GROK_CANCELLED: str = "grok-build cancelled"
+const GROK_GLANCED: str = "grok-build glanced"
+
+fn State.awaits_grok(s: State) -> bool { s.challenge is .Some(c) && c.provider == "grok-build" && c.method == "oauth_cli" && c.url != "" }
+
+priv fn State.tell_grok(mut s: State, method: str, mark: str) -> bool {
+    if s.link != .Open { return false }
+    s.issue("cowork/provider/auth/callback",loose.object([("provider",loose.text("grok-build")),("methodId",loose.text(method))]),"",mark)
+}
+
+/// The user leaves a sign-in. The server stops waiting for Grok Build too.
+fn State.drop_challenge(mut s: State) {
+    if s.awaits_grok() { let _ = s.tell_grok("oauth_cancel",GROK_CANCELLED) }
+    s.challenge = .None
+}
+
+/// The server finishes a Grok Build sign-in by itself and then sends the list of models.
+fn State.glance_at_grok(mut s: State) {
+    if s.awaits_grok() { s.pending_auth = s.tell_grok("oauth_glance",GROK_GLANCED) }
+}
+
+/// What came of [[State.glance_at_grok]].
+fn State.glanced_at_grok(mut s: State, event: std.json.Value) {
+    s.pending_auth = false
+    if string(event,"mode") == "oauth_pending" { return }
+    let ok = get(event,"ok").as_bool() == .Some(true)
+    if ok {
+        s.provider_signed("grok-build",true)
+        s.default_may_change("grok-build",true)
+    }
+    if s.awaits_grok() && !s.pending_auth {
+        s.error = ""
+        s.auth_result(event,"grok-build")
+    } else if ok { s.study_models() }
+}
+
 fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
     s.pending_auth = false
     if string(v,"provider") != provider || provider == "" { s.error = "Unexpected provider reply."; return }
@@ -157,7 +193,7 @@ fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
         }
         s.challenge = .Some(Challenge { provider: provider.clone(), method,
             instructions: shorten(string(challenge,"instructions"),1024), url })
-        // The server answers one request at a time, so the user says when Grok Build is done.
+        // The server finishes a Grok Build sign-in by itself.
         if s.screen == .Settings && provider != "grok-build" { s.finish_sign_in(false) }
         return
     }

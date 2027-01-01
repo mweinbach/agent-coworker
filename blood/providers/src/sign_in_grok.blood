@@ -31,10 +31,24 @@ priv fn grok_page(mut peer: agent_program.Peer) -> str needs { std.sys.Clock, st
             if url == "" || !sign_in.may_open(url) { fail inference.CallError { message: "Grok Build gave a sign-in page that isn't one of its own." } }
             url
         }
-        .Reply { result: .Err(e), .. } => fail grok_build.explained(e, "")
+        .Reply { result: .Err(e), .. } => fail login_failure(e)
         _ => fail inference.CallError { message: "Grok Build gave no sign-in page." }
     }
 }
+
+priv const LOGIN_PROBLEM: str = "grok_login_problem"
+
+priv fn login_failure(e: inference.CallError) -> inference.CallError {
+    let out = grok_build.explained(e, "")
+    if grok_build.login_problem(e) is .Some(said) {
+        out.message = said
+        out.code = .Some(LOGIN_PROBLEM)
+    }
+    out
+}
+
+/// What the SDK said about a sign-in that failed with `e`. None if the failure was somewhere else.
+pub fn grok_login_problem(e: inference.CallError) -> Option<str> { if (e.code ?? "") == LOGIN_PROBLEM { .Some(e.message.clone()) } else { .None } }
 
 /// The notice with the page, or the end of the login.
 priv fn next_of_login(mut peer: agent_program.Peer, ms: u64) -> agent_program.Message needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
@@ -120,7 +134,7 @@ pub fn GrokLogin.poll(mut l: GrokLogin, ms: u64) -> Option<GrokAccount> needs { 
         if inference.is_cancelled() { fail inference.CallError.aborted() }
         match l.peer.next(outbox)? {
             .Some(.Reply { result: .Ok(v), .. }) => return .Some(GrokAccount { login: grok_build.login_of(v)? })
-            .Some(.Reply { result: .Err(e), .. }) => fail grok_build.explained(e, "")
+            .Some(.Reply { result: .Err(e), .. }) => fail login_failure(e)
             .Some(.Call { id, .. }) => outbox.refuse(id, -32601, "Unsupported during sign-in.")
             _ => {}
         }

@@ -1177,7 +1177,8 @@ The remainder of this document describes the JSON-RPC method and notification pa
 
 Changes in `7.55`:
 
-- The provider `grok-build` is added, with `providerOptions["grok-build"].reasoningEffort`. Only the Blood server offers it. `cowork/provider/auth/authorize` with `methodId: "oauth_cli"` returns the page to sign in on. `cowork/provider/auth/callback` waits a few seconds and, while the user has not finished, answers `ok: false` with `mode: "oauth_pending"`; the client may ask again. `cowork/provider/auth/logout` forgets the saved key on this computer.
+- The provider `grok-build` is added, with `providerOptions["grok-build"].reasoningEffort`. Only the Blood server offers it. `cowork/provider/auth/authorize` with `methodId: "oauth_cli"` returns the page to sign in on. `cowork/provider/auth/callback` waits a few seconds and, while the user has not finished, answers `ok: false` with `mode: "oauth_pending"`; the client may ask again. The server also finishes the sign-in by itself and then broadcasts `provider_catalog`. A callback with `methodId: "oauth_glance"` answers at once, and one with `methodId: "oauth_cancel"` gives up a sign-in that still waits for the user. `cowork/provider/auth/logout` forgets the saved key on this computer.
+- Mobile clients that identify as `cowork-mobile` version `0.1.0` get provider lists and `providerOptions` without `grok-build`, which their strict schemas refuse.
 
 Changes in `7.54`:
 

@@ -1,15 +1,16 @@
 /// The JavaScript that carries our messages to the Grok Build SDK.
 ///
-/// The SDK is only a Node.js library, so something has to call it. This does no more than that: it turns each call into
-/// one of the SDK and passes back what the SDK says. Which tools there are, what is approved, where state lives and what
-/// happens to the key is decided in Blood.
+/// We call the SDK's Node.js library through this. The official `cursor-sdk-bridge` binary would need no Node.js, but it
+/// has no browser sign-in and no way to keep the SDK off the local disk. This does no more than call the SDK: it turns
+/// each call into one of the SDK and passes back what the SDK says. Which tools there are, what is approved, where state
+/// lives and what happens to the key is decided in Blood.
 namespace grok_build
 
 /// The file name of [[BRIDGE]]. Node.js reads it as a module.
 pub const BRIDGE_FILE: str = "bridge.mjs"
 
 pub const BRIDGE: str = r#"// Carries JSON-RPC between Cowork and the Grok Build SDK. Cowork decides what to ask for.
-import { createInterface } from "node:readline";
+import { posix } from "node:path";
 
 const write = process.stdout.write.bind(process.stdout);
 // Standard output belongs to the protocol, whatever the SDK prints.
@@ -42,7 +43,30 @@ const keyOf = (params) => {
   secrets.push(params.apiKey);
   return params.apiKey;
 };
-const load = async () => (sdk ??= await import("@cursor/sdk"));
+const load = async () => {
+  if (sdk) return sdk;
+  const found = await import("@cursor/sdk");
+  // Node.js sends HTTP/1.1 through the proxy, but not HTTP/2.
+  if (process.env.NODE_USE_ENV_PROXY === "1" && process.env.HTTPS_PROXY) found.Cursor.configure({ local: { useHttp1ForAgent: true } });
+  return (sdk = found);
+};
+// The model should hear of the real folder, which Cowork's tools work in. The SDK's own tree takes only POSIX paths
+// outside /tmp.
+const workspaceOf = (cwd) => {
+  const path = posix.normalize(String(cwd));
+  const fits = path.startsWith("/") && !path.includes("\\") && path !== "/tmp" && !path.startsWith("/tmp/");
+  return fits ? path : undefined;
+};
+// Cowork reads one name for an error. Some classes say less than the code or status that comes with them.
+const kindOf = (e) => {
+  const name = e?.name ?? "Error";
+  if (!["Error", "UnknownAgentError", "CursorAgentError", "CursorSdkError"].includes(name)) return name;
+  if (e?.status === 401) return "AuthenticationError";
+  if (e?.status === 403) return "permission_denied";
+  if (e?.status === 429) return "RateLimitError";
+  if (e?.status >= 500 || e?.isRetryable === true) return "NetworkError";
+  return typeof e?.code === "string" && e.code !== "" ? e.code : name;
+};
 const quiet = (work) => Promise.resolve().then(work).catch(() => {});
 
 const toolsOf = (list) =>
@@ -76,9 +100,9 @@ const methods = {
   },
   async "agent/open"(params) {
     const apiKey = keyOf(params);
-    const { Agent } = await load();
+    const { Agent, emptyFs } = await load();
     const { SqliteLocalAgentStore } = await import("@cursor/sdk/sqlite");
-    store ??= await SqliteLocalAgentStore.open({ workspaceRef: params.cwd, stateRoot: params.stateRoot });
+    store = await SqliteLocalAgentStore.open({ workspaceRef: params.cwd, stateRoot: params.stateRoot });
     const options = {
       apiKey,
       model: params.model,
@@ -87,12 +111,22 @@ const methods = {
       local: {
         cwd: params.cwd,
         store,
+        // Only Grok Build's servers keep its own tools off. Here they find an empty tree instead of this disk.
+        fs: emptyFs(),
+        reportedWorkspacePath: workspaceOf(params.cwd),
         settingSources: params.settingSources,
         customTools: toolsOf(params.customTools),
         onToolApproval: async () => params.approval,
       },
     };
-    agent = params.agentId ? await Agent.resume(params.agentId, options) : await Agent.create(options);
+    try {
+      agent = params.agentId ? await Agent.resume(params.agentId, options) : await Agent.create(options);
+    } catch (e) {
+      // Cowork may empty the folder before it asks again.
+      await quiet(() => store.dispose());
+      store = undefined;
+      throw e;
+    }
     return { agentId: agent.agentId };
   },
   async "run/start"(params) {
@@ -111,7 +145,7 @@ const methods = {
           usage: r.usage,
           error: r.error && { message: clean(r.error.message), code: r.error.code },
         }),
-      (e) => tell("run/done", { status: "error", error: { message: clean(e?.message ?? e), code: e?.name } }),
+      (e) => tell("run/done", { status: "error", error: { message: clean(e?.message ?? e), code: kindOf(e) } }),
     );
     return { runId: run.id };
   },
@@ -122,7 +156,7 @@ const answer = async ({ id, method, params }) => {
     if (!Object.hasOwn(methods, method)) throw new Error("Unknown method " + method);
     send({ id, result: await methods[method](params ?? {}) });
   } catch (e) {
-    send({ id, error: { code: -32000, message: clean(e?.message ?? e), data: { type: e?.name ?? "Error" } } });
+    send({ id, error: { code: -32000, message: clean(e?.message ?? e), data: { type: kindOf(e) } } });
   }
 };
 
@@ -138,12 +172,16 @@ const leave = async () => {
   process.exit(0);
 };
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-lines.on("line", (line) => {
+const hear = (line) => {
+  if (leaving || line.trim() === "") return;
   let message;
   try {
     message = JSON.parse(line);
+    if (message === null || typeof message !== "object") throw new Error("not an object");
   } catch {
+    // Somebody would wait forever for the answer.
+    process.stderr.write("The bridge got a message that isn't JSON.\n");
+    leave();
     return;
   }
   if (message.method) {
@@ -155,7 +193,22 @@ lines.on("line", (line) => {
   waiting.delete(message.id);
   if (message.error) call.reject(new Error(message.error.message));
   else call.resolve(message.result);
+};
+
+// Only a line feed ends a message. JSON may hold U+2028 and U+2029 as they are, where node:readline would cut it.
+let unread = [];
+process.stdin.on("data", (chunk) => {
+  let from = 0;
+  for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, from)) {
+    unread.push(chunk.subarray(from, end));
+    const line = Buffer.concat(unread).toString("utf8");
+    unread = [];
+    from = end + 1;
+    hear(line);
+  }
+  if (from < chunk.length) unread.push(chunk.subarray(from));
 });
-lines.on("close", leave);
+process.stdin.on("end", leave);
+process.stdin.on("close", leave);
 process.on("SIGTERM", leave);
 "#

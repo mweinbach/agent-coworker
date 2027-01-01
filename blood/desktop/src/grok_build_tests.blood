@@ -92,3 +92,26 @@ test "every Grok Build scene opens" {
     }
     assert fixture("setup-grok-permission").setup_models.requested == .Some(.GrokBuild)
 }
+
+priv const GROK_LISTS: str = r#"{"method":"cowork/control/event","params":{"type":"provider_catalog","all":[{"id":"grok-build","name":"Grok Build","defaultModel":"auto","models":[{"id":"auto","displayName":"Auto"}]}],"connected":["grok-build"]}}"#
+
+test "a Grok Build sign-in ends by itself when the server is done, and cancelling tells the server" {
+    let s = grok_state(.Onboarding)
+    s.act(.SetupModel(.Expand("grok-build")))
+    s.act(.SetupModel(.SignIn("grok-build","oauth_cli")))
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    s.act(.CancelAuth)
+    assert s.challenge.is_none() && grok_sent(s,"oauth_cancel")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cancel","ok":false,"message":"Sign-in cancelled."}"#)
+    assert s.error == "" && !s.pending_auth
+
+    s.act(.SetupModel(.SignIn("grok-build","oauth_cli")))
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    s.receive(GROK_LISTS)
+    assert grok_sent(s,"oauth_glance")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":false,"mode":"oauth_pending","message":"Not yet."}"#)
+    assert s.challenge.is_some() && !s.pending_auth && s.error == ""
+    s.receive(GROK_LISTS)
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":true,"mode":"oauth","message":"Signed in."}"#)
+    assert s.challenge.is_none() && grok_sent(s,"\"refresh\":true") && s.allowed.providers.contains(.GrokBuild)
+}

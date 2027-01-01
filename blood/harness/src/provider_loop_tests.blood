@@ -307,3 +307,64 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         assert loose.string_at(rows[1],"model") == .Some("claude-opus-4-8") && loose.member(rows[1],"cached") == .Some(std.json.Value.from_u64(0))
     }
 }
+
+test "Grok Build keeps the chat's conversation through failures, and deleting the chat removes it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = management_fixture(tmp.path())?
+        h.endpoint = .None
+        h.provider = .GrokBuild
+        h.model = "auto"
+        let script = r#"
+ok() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+done_() { printf '{"jsonrpc":"2.0","method":"run/done","params":%s}\n' "$1"; }
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%,*}
+  case $line in
+    *agent/open*) on=new; case $line in *agentId*) on=old ;; esac; ok '{"agentId":"agent-1"}' ;;
+    *run/start*)
+      case $line in
+        *later*) ;;
+        *unsent*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"not now"}}\n' "$id"; continue ;;
+        *limit*) ok '{}'; done_ '{"status":"error","error":{"message":"slow","code":"resource_exhausted"}}'; continue ;;
+      esac
+      case $line in *unsent*away*later*) on="$on with both" ;; esac
+      ok '{}'
+      printf '{"jsonrpc":"2.0","method":"run/update","params":{"type":"text-delta","text":"%s"}}\n' "$on"
+      done_ '{"status":"finished","result":"","usage":{"inputTokens":3,"outputTokens":2}}'
+      ;;
+  esac
+done
+"#
+        let launch = providers.GrokBuild { command: "/bin/sh", args: ["-c", script], env: std.sys.EnvMap.empty(), cwd: h.cwd.clone(), home: h.root.clone() }
+        let saved = config.ConnectionStore.empty()
+        saved.services.insert("grok-build",config.StoredConnection { service: .GrokBuild, mode: .ApiKey, api_key: .Some("fixture-key"), updated_at: config.now_iso() })
+        h.profile = .Some(Profile { enabled: [.GrokBuild], saved: .Some(saved), programs: providers.Programs { grok: .Some(launch) } })
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let p = runtime_input(h)?
+        p.tools = .Some(.Nothing)
+        let turns: [(str,str); 7] = [("Hi","new"),("limit",""),("More","old"),("unsent",""),("away","-"),("later","old with both"),("Last","old")]
+        for i in 0..turns.len {
+            let (said,answer) = turns[i]
+            p.input = .Text(said.clone())
+            p.client_message_id = .Some("m-$i")
+            let job = reserve(h,p)?
+            if answer == "-" {
+                let refused = provide { KeptFrames } { refused_turn(job,invalid("Not connected."),false) }
+                save(h,job,refused.result)?
+                continue
+            }
+            let (completion,_) = fixture_step(h,job,[],server)
+            let .Ok(done) = completion else { assert false; return }
+            assert done.result.text == answer && done.result.success == (answer != "")
+            save(h,job,done.result)?
+        }
+        let state = config.join(h.root,"auth/grok-build/state")
+        assert std.sys.Fs.list(state)?.len() == 1
+        let _ = managed(h,.SessionDelete(protocol.SessionDeleteParams { cwd: .None, target_session_id: p.thread_id.clone(), if_archived_at: .None }))?
+        assert std.sys.Fs.list(state)?.is_empty()
+    }
+}

@@ -39,6 +39,8 @@ struct MobileDevice {
     requests: std.BTreeMap<str,bool> = std.BTreeMap.new(),
     out: MobileQueue = MobileQueue {},
     hello: bool = false,
+    /// See [[is_older_mobile]].
+    older: bool = false,
     tick: u64 = 0,
 }
 
@@ -278,6 +280,7 @@ priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, input: proto
         d.revision += 1
         d.peer.seen = 0
     }
+    let was_initialized = d.peer.initialized
     let frames = match control {
         .Some(out) => out.clone()
         .None if input is .Request { method: "thread/fork", .. } => live_frame(home,mut d.peer,raw,sticky)
@@ -285,10 +288,13 @@ priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, input: proto
     }
     let reply = MobileReply { status: 202 }
     let start: u64 = 0
-    if input is .Request { id, method, .. } {
+    if input is .Request { id, method, params } {
         if frames.is_empty() { return unavailable(503,"No JSON-RPC response.") }
         reply.status = 200
-        reply.body = if method == "initialize" { mobile_hello(id,frames[0]) } else { frames[0].clone() }
+        if method == "initialize" && !was_initialized && d.peer.initialized { d.older = is_older_mobile(params) }
+        reply.body = if method == "initialize" { mobile_hello(id,frames[0]) }
+            else if d.older && method.starts_with("cowork/") { for_older_mobile(frames[0],"result") }
+            else { frames[0].clone() }
         start = 1
     }
     for i in start..frames.len() { if !d.send(frames[i]) { break } }

@@ -1,7 +1,8 @@
 /// What we ask the Grok Build SDK for, through [[BRIDGE]].
 ///
-/// Grok Build runs the whole turn, but everything it does goes through Cowork's own tools. Its built-in tools are off and
-/// it reads no settings, hooks or MCP servers from disk, so Cowork's approvals and sandbox apply as they do elsewhere.
+/// Grok Build runs the whole turn and is meant to act only through Cowork's own tools, so that Cowork's approvals and
+/// sandbox apply. We ask its servers to turn its built-in tools off. In case they don't, the bridge gives those tools an
+/// empty file tree and no shell. It reads no settings, hooks or MCP servers from disk.
 namespace grok_build
 
 pub const PROGRAM: str = "Grok Build"
@@ -120,37 +121,88 @@ pub fn shown_result(parts: Vec<inference.ToolResultPart>) -> std.json.Value {
 
 /// Whether the SDK no longer has the agent that we wanted to go on with.
 pub fn is_forgotten(e: inference.CallError) -> bool {
-    if e.code is .Some("AgentNotFoundError") { return true }
-    if !(e.kind is .Refused) || (e.code is .Some("AuthenticationError") | .Some("RateLimitError") | .Some("NetworkError")) { return false }
+    if e.code is .Some("AgentNotFoundError") | .Some("agent_not_found") { return true }
+    if !(e.kind is .Refused) || trouble_of(e.code ?? "") != .Other { return false }
     let text = std.text.ascii_lower_str(e.message)
     text.contains("agent") && text.contains("not found")
 }
 
 /// Whether Grok Build refused the key.
-pub fn refused_key(e: inference.CallError) -> bool { e.code is .Some("AuthenticationError") }
+pub fn refused_key(e: inference.CallError) -> bool { trouble_of(e.code ?? "") == .Key }
 
-/// An error of the SDK in words for the user. `key` never shows up in them.
+/// Whether trying again later may help.
+pub fn may_pass(e: inference.CallError) -> bool {
+    !(e.kind is .Refused) || trouble_of(e.code ?? "") is .Limit | .Network | .Server | .Late
+}
+
+@derive(Copy, Eq)
+priv enum Trouble { Key, Denied, Limit, Network, Server, Late, Other }
+
+/// The SDK names a failed call by its class, and a failed run by the code of gRPC or of its own servers.
+priv fn trouble_of(code: str) -> Trouble {
+    match std.text.ascii_lower_str(code.trim()).replace("_", "").replace("-", "") {
+        "authenticationerror" | "unauthenticated" | "unauthorized" | "notloggedin" | "invalidauthid" | "agentrequireslogin" |
+        "authtokennotfound" | "authtokenexpired" | "badapikey" | "baduserapikey" => .Key
+        "permissiondenied" | "forbidden" | "nothighenoughpermissions" | "prouseronly" | "modelblocked" | "maxmoderequired" |
+        "unsupportedregion" | "accountclosed" | "tenantrestrictionviolation" | "freetierupgraderequired" | "suspicioususageblocked" => .Denied
+        "ratelimiterror" | "ratelimited" | "ratelimitedchangeable" | "ratelimitexceeded" | "resourceexhausted" | "freeuserratelimitexceeded" |
+        "prouserratelimitexceeded" | "freeuserusagelimit" | "prouserusagelimit" | "openairatelimitexceeded" | "genericratelimitexceeded" |
+        "gpt4visionpreviewratelimit" | "apikeyratelimit" | "usagepricingrequired" | "usagepricingrequiredchangeable" | "pricingwarning" |
+        "slowpool" | "toomanyrequests" => .Limit
+        "networkerror" | "connectionstalled" | "unavailable" | "econnreset" | "econnrefused" | "enotfound" | "eaiagain" => .Network
+        "internal" | "internalerror" | "providererror" | "aborted" | "aborterr" | "canceled" | "cancelled" | "expired" | "agentbusy" |
+        "agentbusyerror" | "activerunbusyerror" | "debounced" => .Server
+        "deadlineexceeded" | "timeout" | "etimedout" | "extensionhosttimeout" => .Late
+        _ => .Other
+    }
+}
+
+/// An error of the SDK in words for the user. `key` never shows up in them. An error that says nothing against the
+/// conversation gets a status or kind after which the next turn goes on with it.
 pub fn explained(e: inference.CallError, key: str) -> inference.CallError {
     if e.kind is .Aborted { return e.clone() }
     let said = without_key(plain(e.message), key)
     let out = e.clone()
     out.message = said.clone()
-    match e.code ?? "" {
-        "AuthenticationError" => {
+    match trouble_of(e.code ?? "") {
+        .Key => {
             out.status = .Some(401)
             out.message = "${PROGRAM} did not accept this sign-in or API key. Sign in again in Settings. (${said})"
         }
-        "RateLimitError" => {
+        .Denied => {
+            out.status = .Some(403)
+            out.message = "${PROGRAM} doesn't allow this for this account. Check your plan, or choose another model. (${said})"
+        }
+        .Limit => {
             out.status = .Some(429)
             out.message = "${PROGRAM} has reached a limit for this account. Try again later. (${said})"
         }
-        "NetworkError" => {
+        .Network => {
             out.kind = .Passing
             out.message = "Could not reach ${PROGRAM}. Check your connection. (${said})"
         }
-        _ => {}
+        .Server => {
+            out.kind = .Passing
+            out.message = "${PROGRAM} had trouble with this turn. Try again. (${said})"
+        }
+        .Late => {
+            out.kind = .TimedOut
+            out.message = "${PROGRAM} took too long to answer. Try again. (${said})"
+        }
+        .Other => if std.text.ascii_upper_str(e.code ?? "") == "CONVERSATION_TOO_LONG" { out.code = .Some("context_length_exceeded") }
     }
     out
+}
+
+/// What the SDK said about a sign-in that failed, for the user. None if it said nothing itself, as when the bridge
+/// couldn't start or ended: those errors can name folders.
+pub fn login_problem(e: inference.CallError) -> Option<str> {
+    let at: Option<u64> = try e.message.find(" (code=-32000")
+    if at.is_none() { return .None }
+    let said = plain(e.message).trim().replace("\n", " ")
+    if said == "" { return .None }
+    if said.len() > 300 { return .Some("${said[0..said.floor_char_boundary(300)]}…") }
+    .Some(said)
 }
 
 /// The message without what JSON-RPC adds to it.

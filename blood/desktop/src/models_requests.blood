@@ -174,7 +174,7 @@ priv fn State.open_provider(mut s: State, id: str) {
     s.pages.wipe_secrets()
     s.pages.reveal = ""
     s.pages.models.method = ""
-    if !s.pending_auth { s.challenge = .None }
+    if !s.pending_auth { s.drop_challenge() }
     s.pages.models.open = id.clone()
     if s.providers.any({ x => x.id == id && s.awaits_access(x) }) { return }
     if client_app(id) != "" && !s.pages.models.runtimes.contains(id) { s.check_runtime(id,false) }

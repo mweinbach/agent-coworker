@@ -11,13 +11,18 @@ pub struct GrokBuild {
     pub home: str,
     /// Where it works.
     pub cwd: str,
+    /// The chat whose conversation the SDK keeps. Empty for a single step.
+    pub chat: str = "",
 }
 
 /// The SDK asks Grok Build's servers before it answers.
 priv const GROK_CALL_MS: u64 = 60_000
 
 fn GrokBuild.start(how: GrokBuild) -> agent_program.Peer needs { std.sys.Fs, std.sys.Process } fails { inference.CallError } {
-    let env = agent_runtimes.grok_build_env(how.home, how.env)?
+    how.start_in(agent_runtimes.grok_build_env(how.home, how.env)?)?
+}
+
+priv fn GrokBuild.start_in(how: GrokBuild, move env: std.sys.EnvMap) -> agent_program.Peer needs { std.sys.Process } fails { inference.CallError } {
     // Not in the workspace, where Node.js could find settings of a repository.
     agent_program.Peer.start(agent_program.Launch {
         name: grok_build.PROGRAM.clone(), command: how.command.clone(), args: how.args.clone(), cwd: agent_runtimes.grok_build_home(how.home), env,
@@ -35,35 +40,54 @@ fn grok_build_step(spec: config_core.ProviderSpec, how: GrokBuild, request: infe
     let .Some(key) = key_for(spec, request, "authorization")? else {
         fail inference.CallError { message: "Sign in to ${grok_build.PROGRAM} in Settings first.", status: .Some(401) }
     }
-    let cwd = working_dir(request, how.cwd)?
-    let left: std.sync.Mutex<Option<agent_program.Leftover>> = std.sync.Mutex.new(.None)
-    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_grok(how, key, cwd, request, left, mut gate) }
+    let prompt = grok_build.instructions(request)
+    // A step outside of a chat, such as a summary, leaves nothing behind.
+    let chat = if how.chat == "" { "once-${message_id()?}" } else { how.chat.clone() }
+    defer { if how.chat == "" { let _ = agent_runtimes.forget_grok_chat(how.home, chat) } }
+    let resume = grok_build.resume_from(request, prompt)
+    if resume.is_some() && !agent_runtimes.has_grok_chat(how.home, chat) { resume = .None }
+    // Until the run begins, the agent stays as it was.
+    let before: Option<agent_program.Leftover> = .None
+    if resume is .Some(r) {
+        before = .Some(agent_program.Leftover { continuation: grok_build.continuation_unsent(request, r), requests: [], went_on: true, unsent: true })
+    }
+    let left: std.sync.Mutex<Option<agent_program.Leftover>> = std.sync.Mutex.new(before)
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_grok(how, key, chat, request, prompt, resume, left, mut gate) }
     let rest = std.sync.Mutex.into_inner(move left)
     if answer is .Err(_) && rest is .Some(r) { agent_program.RunningTurn.broke_off(r) }
     answer?
 }
 
 priv fn ask_grok(
-    how: GrokBuild, key: str, cwd: str, request: inference.StepRequest, left: std.sync.Mutex<Option<agent_program.Leftover>>, mut gate: inference.Gate,
+    how: GrokBuild, key: str, chat: str, request: inference.StepRequest, prompt: str, earlier: Option<grok_build.Resume>,
+    left: std.sync.Mutex<Option<agent_program.Leftover>>, mut gate: inference.Gate,
 ) -> inference.StepResult
     needs { inference.StreamOutput, agent_program.HostTools, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
-    let peer = how.start()?
+    let cwd = working_dir(request, how.cwd)?
+    let peer = how.start_in(agent_runtimes.grok_chat_env(how.home, chat, how.env)?)?
     // Closing its input cancels a run that is still going.
     defer peer.close()
     let list: std.json.Value = .Null
     if grok_build.needs_list(request.model) {
         match (try peer.call("models/list", grok_build.models_params(key), GROK_CALL_MS)) {
-            .Ok(found) => list = found
-            // Without the list the SDK still takes the model's id.
-            .Err(e) => if grok_build.refused_key(e) || e.kind is .Aborted { fail grok_build.explained(e, key) }
+            .Ok(found) => {
+                let _ = agent_runtimes.keep_grok_models(how.home, key, found)
+                list = found
+            }
+            .Err(e) => {
+                if grok_build.refused_key(e) || e.kind is .Aborted { fail grok_build.explained(e, key) }
+                // Some plans refuse a model without the parameters of the list. If we never had one and waiting won't
+                // help, the model's id has to do.
+                list = agent_runtimes.kept_grok_models(how.home, key)
+                if list.is_null() && grok_build.may_pass(e) { fail grok_build.explained(e, key) }
+            }
         }
     }
     let model = grok_build.selection(request, list)
     let tools = grok_build.offered_tools(request)
-    let prompt = grok_build.instructions(request)
-    let place = grok_build.Place { cwd: cwd.clone(), state: agent_runtimes.grok_build_state(how.home) }
-    let resume = grok_build.resume_from(request, prompt)
+    let place = grok_build.Place { cwd: cwd.clone(), state: agent_runtimes.grok_chat_state(how.home, chat) }
+    let resume = earlier.clone()
     let agent = ""
     if resume is .Some(r) {
         match (try peer.call("agent/open", grok_build.open_params(key, .Some(r.agent.clone()), model, tools, place), GROK_CALL_MS)) {
@@ -71,10 +95,14 @@ priv fn ask_grok(
             .Err(e) => {
                 if !grok_build.is_forgotten(e) { fail grok_build.explained(e, key) }
                 resume = .None
+                left.with { mut l => l = .None }
             }
         }
     }
-    if resume.is_none() { agent = grok_build.agent_of(grok_call(mut peer, "agent/open", grok_build.open_params(key, .None, model, tools, place), key)?)? }
+    if resume.is_none() {
+        place.state = agent_runtimes.new_grok_chat(how.home, chat)?
+        agent = grok_build.agent_of(grok_call(mut peer, "agent/open", grok_build.open_params(key, .None, model, tools, place), key)?)?
+    }
     let _ = grok_call(mut peer, "run/start", grok_build.start_params(grok_build.message(request, prompt, resume), model, resume), key)?
     let reader = grok_build.Reader.new(request, prompt, agent, resume)
     let followed = try follow_grok(mut peer, tools, mut reader, mut gate)
@@ -86,6 +114,9 @@ priv fn ask_grok(
     }
     reader.finish(message_id()?, now)?
 }
+
+/// Removes what Grok Build stored for the chat `chat`. `home` is `~/.cowork`.
+pub fn forget_grok_chat(home: str, chat: str) needs { std.sys.Fs } { let _ = agent_runtimes.forget_grok_chat(home, chat) }
 
 priv struct GrokCall { id: std.json.Value, key: str, call: grok_build.ToolCall }
 
@@ -150,6 +181,7 @@ fn list_grok(how: GrokBuild, key: str) -> Vec<config.CachedModel> needs { std.sy
             fail grok_build.explained(e, key)
         }
     }
+    let _ = agent_runtimes.keep_grok_models(how.home, key, answer)
     let out: Vec<config.CachedModel> = []
     let models = grok_build.models_of(answer)
     let usual = grok_build.usual_model(models)

@@ -39,6 +39,8 @@ pub struct Leftover {
     /// As in `inference.StepResult`.
     pub requests: Vec<protocol.TurnUsage>,
     pub went_on: bool,
+    /// The turn never reached the program, so the error says nothing about the conversation.
+    pub unsent: bool = false,
 }
 
 /// For a turn that nobody watches.

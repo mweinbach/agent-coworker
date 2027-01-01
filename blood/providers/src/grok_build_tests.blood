@@ -6,6 +6,7 @@ priv const GROK_KEY: str = "key_made_up_for_tests"
 /// Cowork's tools. What they give and what is left of a turn goes to `log`.
 priv layer GrokDesk(log: str): agent_program.HostTools, agent_program.RunningTurn, inference.StreamOutput needs { std.sys.Fs } {
     fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput {
+        if name == "lines" { return agent_program.ToolOutput.text("a\u{2028}b\u{2029}c") }
         if name == "broken" { agent_program.ToolOutput.failed("no luck") } else { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
     }
     fn approves(_method: str, _params: std.json.Value) -> bool { false }
@@ -63,7 +64,7 @@ say x >>ended
 
 priv fn fake_grok(dir: str, script: str) -> GrokBuild fails { std.Malformed } {
     GrokBuild {
-        command: "/bin/sh", args: ["-c", "${GROK_SCRIPT}${script}${GROK_LOOP}", dir.clone()], cwd: dir.clone(), home: config.join(dir, ".cowork"),
+        command: "/bin/sh", args: ["-c", "${GROK_SCRIPT}${script}${GROK_LOOP}", dir.clone()], cwd: dir.clone(), home: config.join(dir, ".cowork"), chat: "chat-1",
         env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("CURSOR_API_KEY", "outer"), ("OPENAI_API_KEY", "outer")])?,
     }
 }
@@ -136,7 +137,7 @@ test "a turn with Grok Build streams and runs Cowork's tools" {
         assert grok_heard(dir, "run/start")?[0].encode().contains("Be brief.")
         // The key only travels over the pipe, and none of ours gets to the SDK.
         let env = grok_file(dir, "env")
-        assert !env.contains(GROK_KEY) && !env.contains("outer") && env.contains("HOME=${agent_runtimes.grok_build_home(how.home)}")
+        assert !env.contains(GROK_KEY) && !env.contains("outer") && env.contains("HOME=${agent_runtimes.grok_chat_state(how.home, how.chat)}")
         assert grok_file(dir, "ended") == "x\n"
     }
 }
@@ -164,6 +165,60 @@ test "Grok Build goes on with its agent, or begins anew if that is gone" {
         let third = grok_ok(dir, gone, request)?
         assert third.went_on == .Some(false) && third.continuation is .Some(.GrokBuild { agent_id, .. }) && agent_id == "agent-2"
         assert grok_heard(dir, "run/start")?[2].encode().contains("prior_conversation")
+    }
+}
+
+test "a turn that never began keeps the agent of Grok Build" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let request = grok_request()
+        let first = grok_ok(dir, fake_grok(dir, "")?, request)?
+        request.continuation = first.continuation.clone()
+        request.messages.push(first.message.clone())
+        request.messages.push(a_message(.User, .Text { text: "Again" }))
+        for script in ["open() { bad Error 'not now'; }", "turn() { bad NetworkError 'offline'; }"] {
+            assert grok_turn(dir, fake_grok(dir, script)?, request)?.is_err()
+            request.continuation = .Some(wire.parse<inference.Continuation>(grok_file(dir, "left"))?)
+            std.sys.Fs.remove(config.join(dir, "left"))?
+            request.messages.push(a_message(.User, .Text { text: "Once more" }))
+        }
+        let next = grok_ok(dir, fake_grok(dir, "")?, request)?
+        assert next.went_on == .Some(true)
+        let said = grok_heard(dir, "run/start")?[2].encode()
+        assert said.contains("Again") && said.contains("Once more") && !said.contains("Be brief.")
+    }
+}
+
+test "Grok Build keeps each chat apart and forgets it" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let how = fake_grok(dir, "")?
+        let request = grok_request()
+        let first = grok_ok(dir, how, request)?
+        let state = agent_runtimes.grok_chat_state(how.home, how.chat)
+        assert loose.text_at(grok_heard(dir, "agent/open")?[0], "stateRoot") == .Some(state.clone())
+        // A new agent replaces what the old one stored.
+        std.sys.write_text(config.join(state, "old"), "x")?
+        let _ = grok_ok(dir, how, request)?
+        assert is_there(state) && !is_there(config.join(state, "old"))
+        request.continuation = first.continuation.clone()
+        request.messages.push(first.message.clone())
+        request.messages.push(a_message(.User, .Text { text: "Again" }))
+        // A copy of the chat begins anew.
+        let copy = how.clone()
+        copy.chat = "chat-2"
+        assert grok_ok(dir, copy, request)?.went_on == .Some(false)
+        let once = how.clone()
+        once.chat = ""
+        let _ = grok_ok(dir, once, grok_request())?
+        forget_grok_chat(how.home, how.chat)
+        assert !is_there(state) && std.sys.Fs.list(agent_runtimes.grok_build_state(how.home))?.len() == 1
     }
 }
 
@@ -199,9 +254,14 @@ test "Grok Build's errors don't show the key" {
         let refused = grok_turn(dir, fake_grok(dir, "models() { bad AuthenticationError 'bad key ${GROK_KEY}'; }")?, request)?
         assert refused is .Err(e) && e.status == .Some(401) && !e.message.contains(GROK_KEY)
         assert grok_heard(dir, "agent/open")?.is_empty()
-        // Without the list the model's id is enough.
+        // Without any list a passing failure ends the turn. After another one the model's id has to do.
+        let offline = fake_grok(dir, "models() { bad NetworkError 'offline'; }")?
+        assert grok_turn(dir, offline, request)? is .Err(e) && e.kind is .Passing
         let unlisted = grok_ok(dir, fake_grok(dir, "models() { bad Error 'later'; }")?, request)?
         assert unlisted.usage.total_tokens == 5
+        let _ = grok_ok(dir, fake_grok(dir, "")?, request)?
+        let _ = grok_ok(dir, offline, request)?
+        assert grok_heard(dir, "agent/open")?[2].encode().contains("\"params\"")
         let failed = grok_turn(dir, fake_grok(dir, "turn() { ok '{}'; echo ${GROK_KEY} >&2; exit 1; }")?, request)?
         assert failed is .Err(e) && !e.message.contains(GROK_KEY)
     }
@@ -293,12 +353,17 @@ test "a Grok Build sign-in that doesn't work saves nothing" {
         let again = try waiting.poll(100)
         waiting.close()
         assert early?.is_none() && again?.is_none()
+        let denied = GrokLogin.start(fake_grok(tmp.path(), "login() { ${page}; bad Error 'Access denied'; }")?)?
+        let no = try denied.poll(10_000)
+        denied.close()
+        assert no is .Err(e) && grok_login_problem(e) == .Some("Access denied")
+        assert grok_login_problem(inference.CallError { message: "/home/me/node ended" }).is_none()
         let quick = GrokLogin.start(fake_grok(tmp.path(), "")?)?
         let ready = try quick.poll(10_000)
         quick.close()
         assert ready?.is_some()
         assert config.read_connections(d.paths)?.api_key(.GrokBuild).is_none()
-        assert grok_file(tmp.path(), "ended").lines().len() == 8
+        assert grok_file(tmp.path(), "ended").lines().len() == 9
     }
 }
 
@@ -306,7 +371,9 @@ test "a Grok Build sign-in that doesn't work saves nothing" {
 priv const FAKE_SDK: str = r#"
 import { appendFileSync } from "node:fs";
 const note = (what) => appendFileSync(new URL("../../../noted", import.meta.url), what + "\n");
+export const emptyFs = () => ({ empty: true });
 export const Cursor = {
+  configure: (o) => note("http1 " + o.local.useHttp1ForAgent),
   auth: { login: async (o) => {
     if (o.store !== null || o.openBrowser !== false) throw new Error("wrong options");
     o.onLoginUrl("https://cursor.com/login");
@@ -321,6 +388,12 @@ const agentOf = (o) => ({
     process.stdout.write("noise\n");
     how.onDelta({ update: { type: "text-delta", text: "Hi" } });
     const wait = async () => {
+      if (message.text.includes("\u2028")) {
+        const got = await o.local.customTools.lines.execute({ a: 1 }, { toolCallId: "c" });
+        note("lines " + (got.content[0].text === "a\u2028b\u2029c") + " " + message.text.endsWith("x\u2028y\u2029z"));
+        return { status: "finished", result: "ok" };
+      }
+      if (message.text.includes("Limit")) return { status: "error", error: { message: "slow down", code: "resource_exhausted" } };
       if (message.text.includes("Wait")) { appendFileSync(new URL("../../../stop", import.meta.url), "x"); return new Promise(() => {}); }
       const got = await o.local.customTools.todoWrite.execute({ a: 1 }, { toolCallId: "c" });
       const verdict = await o.local.onToolApproval({});
@@ -331,7 +404,7 @@ const agentOf = (o) => ({
   },
   [Symbol.asyncDispose]: async () => note("disposed"),
 });
-export const Agent = { create: async (o) => agentOf(o), resume: async (id, o) => agentOf(o) };
+export const Agent = { create: async (o) => { if (!o.local.fs?.empty) throw new Error("no fs"); return agentOf(o); }, resume: async (id, o) => agentOf(o) };
 "#
 
 priv const FAKE_STORE: str = r#"export const SqliteLocalAgentStore = { open: async () => ({ dispose: async () => {} }) };"#
@@ -362,7 +435,18 @@ test "the real bridge carries sign-in, turns and cancellation" {
         request.tools = [grok_tool("todoWrite")]
         let r = grok_ok(dir, how, request)?
         assert r.usage.total_tokens == 2 && grok_file(dir, "seen").contains("todoWrite got {\"a\":1} rejected mcp")
-        assert grok_file(dir, "noted").contains("disposed")
+        assert grok_file(dir, "noted").contains("disposed") && !grok_file(dir, "noted").contains("http1")
+
+        // JSON may hold these line separators as they are.
+        request.tools = [grok_tool("lines")]
+        request.messages = [a_message(.User, .Text { text: "x\u{2028}y\u{2029}z" })]
+        let _ = grok_ok(dir, how, request)?
+        assert grok_file(dir, "noted").contains("lines true true")
+        request.messages = [a_message(.User, .Text { text: "Limit" })]
+        let behind = how.clone()
+        behind.env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HTTPS_PROXY", "http://127.0.0.1:9")])?
+        assert grok_turn(dir, behind, request)? is .Err(e) && e.status == .Some(429)
+        assert grok_file(dir, "noted").contains("http1 true")
 
         request.messages = [a_message(.User, .Text { text: "Wait" })]
         assert grok_turn(dir, how, request)? is .Err(e) && e.kind is .Aborted

@@ -162,7 +162,7 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
 }
 
 test "mobile RPC separates replies from notices, resumes the live journal and lets only a displayed decision win once" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
         let temp = std.r#test.TempDir.with_prefix("mobile-events")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = mobile_sample(temp.path())
@@ -312,7 +312,7 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
 }
 
 test "mobile worker asks over the event stream, accepts the client answer, stops on revoke and keeps the question of a phone that went away" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
         let temp = std.r#test.TempDir.with_prefix("mobile-worker")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = mobile_sample(temp.path())
@@ -404,7 +404,7 @@ priv fn mobile_agent_case(home: harness.Home, sticky: std.sync.Shared<std.sync.M
 }
 
 test "mobile background agents inherit the authenticated control-frame owner and release unanswered approvals on revoke" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("mobile-child")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = mobile_sample(tmp.path())

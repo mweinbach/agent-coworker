@@ -99,7 +99,7 @@ pub struct SigV4Output {
     pub query_params: Vec<QueryParam>,
 }
 
-pub impl std.Show for SigV4Output {
+impl std.Show for SigV4Output {
     fn show(o: SigV4Output, mut s: str) {
         s.push("SigV4Output { amz_date: ")
         s.push(o.amz_date)

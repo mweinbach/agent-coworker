@@ -80,7 +80,7 @@ pub struct Credentials {
     pub has_expiry: bool,
 }
 
-pub impl std.Show for Credentials {
+impl std.Show for Credentials {
     fn show(c: Credentials, mut s: str) {
         s.push("Credentials { access_key_id: ")
         s.push(c.access_key_id)
@@ -172,7 +172,7 @@ pub struct BedrockAuthConfig {
     pub credentials: Credentials,
 }
 
-pub impl std.Show for BedrockAuthConfig {
+impl std.Show for BedrockAuthConfig {
     fn show(cfg: BedrockAuthConfig, mut s: str) {
         s.push("BedrockAuthConfig { kind: ")
         match cfg.kind {
@@ -264,7 +264,7 @@ pub struct SavedBedrockConnection {
     pub values: Map<str, str> = Map.new(),
 }
 
-pub impl std.Show for SavedBedrockConnection {
+impl std.Show for SavedBedrockConnection {
     fn show(conn: SavedBedrockConnection, mut s: str) {
         s.push("SavedBedrockConnection { is_api_key_mode: ")
         std.text.push_bool(mut s, conn.is_api_key_mode)
@@ -312,7 +312,7 @@ pub struct HttpHeader {
     pub sensitive: bool = false,
 }
 
-pub impl std.Show for HttpHeader {
+impl std.Show for HttpHeader {
     fn show(h: HttpHeader, mut s: str) {
         s.push(h.name)
         s.push(": ")
@@ -331,7 +331,7 @@ pub struct QueryParam {
     pub sensitive: bool = false,
 }
 
-pub impl std.Show for QueryParam {
+impl std.Show for QueryParam {
     fn show(q: QueryParam, mut s: str) {
         s.push(q.name)
         s.push("=")
@@ -365,7 +365,7 @@ pub struct HttpRequest {
     pub delay_ms: u64 = 0,
 }
 
-pub impl std.Show for HttpRequest {
+impl std.Show for HttpRequest {
     fn show(r: HttpRequest, mut s: str) {
         s.push("HttpRequest { method: ")
         s.push(r.method)
@@ -407,7 +407,7 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-pub impl std.Show for HttpResponse {
+impl std.Show for HttpResponse {
     fn show(r: HttpResponse, mut s: str) {
         s.push("HttpResponse { status: ")
         std.text.push_u64(mut s, r.status.to_u64())
@@ -431,7 +431,7 @@ pub struct ProcessRequest {
     pub timeout_ms: u64 = PROFILE_RESOLUTION_TIMEOUT_MS,
 }
 
-pub impl std.Show for ProcessRequest {
+impl std.Show for ProcessRequest {
     fn show(p: ProcessRequest, mut s: str) {
         s.push("ProcessRequest { command: \"<redacted>\", timeout_ms: ")
         std.text.push_u64(mut s, p.timeout_ms)
@@ -454,7 +454,7 @@ pub struct ProcessOutput {
     pub stderr: str,
 }
 
-pub impl std.Show for ProcessOutput {
+impl std.Show for ProcessOutput {
     fn show(o: ProcessOutput, mut s: str) {
         s.push("ProcessOutput { exit_code: ")
         std.text.push_i64(mut s, o.exit_code.to_i64())
@@ -491,7 +491,7 @@ pub struct FileWriteRequest {
     pub mode: u32 = 384,
 }
 
-pub impl std.Show for FileWriteRequest {
+impl std.Show for FileWriteRequest {
     fn show(w: FileWriteRequest, mut s: str) {
         s.push("FileWriteRequest { path: ")
         s.push(w.path)

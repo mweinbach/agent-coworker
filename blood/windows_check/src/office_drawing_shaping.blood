@@ -4,7 +4,7 @@ namespace windows_check
 @derive(Copy)
 priv struct PlainGlyphs {}
 
-pub impl drawing_shaping.Glyphs for PlainGlyphs {
+impl drawing_shaping.Glyphs for PlainGlyphs {
     fn glyph(f: PlainGlyphs, c: u32) -> u32 { c & 0xffff }
 
     fn variant(f: PlainGlyphs, c: u32, selector: u32) -> u32 { 0 }

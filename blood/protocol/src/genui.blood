@@ -56,7 +56,7 @@ pub struct UiTheme {
     @wire.Json(min_items: 6, max_items: 6) pub chart: Vec<str>,
 }
 
-pub impl std.Default for UiTheme {
+impl std.Default for UiTheme {
     fn default() -> UiTheme {
         UiTheme.light_default()
     }
@@ -123,7 +123,7 @@ pub enum UiNode {
     },
 }
 
-pub impl wire.Json for UiNode {
+impl wire.Json for UiNode {
     fn schema(rules: wire.Rules) -> std.json.Value {
         node_schema()
     }
@@ -156,13 +156,13 @@ pub struct UiStateSnapshot {
     pub slots: Map<str, std.json.Value> = Map.new(),
 }
 
-pub impl std.Default for UiStateSnapshot {
+impl std.Default for UiStateSnapshot {
     fn default() -> UiStateSnapshot {
         UiStateSnapshot.new()
     }
 }
 
-pub impl wire.Json for UiStateSnapshot {
+impl wire.Json for UiStateSnapshot {
     fn schema(rules: wire.Rules) -> std.json.Value {
         wire.schema<Map<str, std.json.Value>>()
     }

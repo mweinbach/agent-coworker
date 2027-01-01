@@ -56,7 +56,7 @@ test "a used skill rests before its run, and uses during the run wait for the ne
 }
 
 test "a damaged history is kept beside the new one, and originals are found again" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("skill-history")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -107,7 +107,7 @@ priv fn asks_skill(clients: std.sync.Shared<std.sync.Mutex<Clients>>, method: st
 }
 
 test "a skill from a chat is improved on request, by a copy if it comes with Cowork, and restored" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("skill-runs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?

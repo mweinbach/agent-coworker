@@ -106,7 +106,7 @@ test "offline capabilities use the loopback workspace and never claim an endpoin
 }
 
 test "offline capability checks use the scoped thread's model and saved strategy, even on refresh" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("server-offline-capabilities")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let h = offline_home()

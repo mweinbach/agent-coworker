@@ -124,6 +124,11 @@ priv fn snap_png(s: GalleryState, path: str) -> Vec<u8> needs { std.sys.Fs, std.
 
 test "activity snapshots move with live time and stay identical when still" {
     provide { std.sys.Host, ui.WindowHost } {
+        let probe = ui.Window.open(1180.0,900.0,"Cowork UI Gallery",.Dark,.Headless { scale: .Scale1x })
+        let can_draw = probe.is_open()
+        probe.close()
+        // A build for Linux without a graphics library has no windows. macOS always has them.
+        if !can_draw && std.os.target() is .Linux { return }
         let temp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
         let dir = host_path.join(temp,"cowork-gallery-motion-${std.sys.Clock.wall().ns}")
         if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir(dir)? }

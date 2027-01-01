@@ -37,7 +37,7 @@ test "the key of a page opens that page and nothing else" {
 }
 
 test "a stored page comes in a sandbox, and its full screen copy hears Escape" {
-    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-html-page")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = config.canonicalize(tmp.path())

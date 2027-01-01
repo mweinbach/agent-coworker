@@ -3,6 +3,7 @@ Package {
     name: "memory_tools"
     src: "src"
     caps: [.Clock, .Fs, .Process, .Random, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "host_path" }
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }

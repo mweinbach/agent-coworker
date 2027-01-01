@@ -103,7 +103,7 @@ test "one session does not claim sampling or browser capabilities without matchi
 }
 
 test "an offline workflow shares live limits, emits terminal progress and keeps script arguments separate" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, agent_tools.NoAgents } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, agent_tools.NoAgents } {
         let tmp = std.r#test.TempDir.with_prefix("session-workflow")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = config.canonicalize(tmp.path())

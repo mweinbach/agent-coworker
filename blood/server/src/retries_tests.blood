@@ -12,7 +12,7 @@ priv fn lineage_client(home: harness.Home, mut registry: Clients, enabled: bool)
 }
 
 test "turn retry capability governs admission, prompt visibility, replay, history and snapshot separately for each peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-rpc-tool-retry")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = harness.Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }

@@ -741,7 +741,7 @@ pub struct CachedSsoToken {
     pub has_start_url: bool,
 }
 
-pub impl std.Show for CachedSsoToken {
+impl std.Show for CachedSsoToken {
     fn show(t: CachedSsoToken, mut s: str) {
         s.push("CachedSsoToken { access_token: \"<redacted>\", expires_at_ms: ")
         std.text.push_i64(mut s, t.expires_at_ms)

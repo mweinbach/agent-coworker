@@ -1,7 +1,7 @@
 namespace server
 
 test "agent and thread services are real turn-bound hosts and read only local root threads" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,sandbox.KeptSandboxState(std.sys.EnvMap.empty()),tool_core.NoHost,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,sandbox.KeptSandboxState(std.sys.EnvMap.empty()),tool_core.NoHost,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("thread-host")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())

@@ -329,7 +329,8 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
         .DroppedImage { window, png } => {
             if window == 0 {
                 let into = d.main.landed()
-                if into == "" || png.len() > MAX_DROPPED { d.main.take_picture(move png) } else { d.main.chrome.drop_over = false; d.main.begin_import(into,[],.Some(move png)) }
+                // The limit of the chat doesn't hold for a copy on disk.
+                if into == "" { d.main.take_picture(move png) } else { d.main.chrome.drop_over = false; d.main.begin_import(into,[],.Some(move png)) }
             } else if d.at(window) is .Some(i) { d.small[i].take_picture(move png) }
         }
         .Menu(number) => if menu_message(app_menus(d.main,true),number) is .Some(msg) {

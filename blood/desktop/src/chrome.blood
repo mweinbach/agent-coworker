@@ -310,7 +310,7 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     }
     if std.f32.abs(foot-s.chrome.foot) < 0.5 { return false }
     s.chrome.foot = foot
-    s.shows_toasts() && (s.error != "" || s.info != "") || !s.chrome.toasts.is_empty() || s.opening.is_shown
+    s.shows_toasts() && (s.error != "" || s.info != "") || !s.chrome.toasts.is_empty() || s.opening.is_shown || s.bringing.shows_card()
 }
 
 /// The notices, newest at the bottom.

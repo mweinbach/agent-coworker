@@ -281,7 +281,8 @@ priv fn pour_import(input: std.os.Fd, output: std.os.Fd, stat: std.sys.Stat, wat
         if watch.is_halted() { fail import_refused("Stopped.") }
         buffer.clear()
         let n = std.sys.Fs.read_at(input,at,std.num.min(IMPORT_CHUNK,stat.len-at),mut buffer) catch { std.sys.IoError { .. } => fail import_refused("A file could not be read to its end.") }
-        if n == 0 { break }
+        // It got shorter while it was copied.
+        if n == 0 { fail import_refused("A file changed while it was copied. Try again.") }
         std.sys.Fs.write_all(output,buffer.view_of()) catch { std.sys.IoError { .. } => fail import_unwritable() }
         at += n
         watch.add(n)

@@ -236,8 +236,9 @@ test "files dropped on the tree go into the folder below them, and elsewhere to 
         d.system_event(.Hover { window: 0, over: true },false)
         let _ = d.main.drag_at(w,x,y)
         d.system_event(.Hover { window: 0, over: false },false)
-        d.system_event(.DroppedImage { window: 0, png: b"png".to_vec() },false)
-        assert d.main.bringing.job is .Some(job) && job.picture.is_some()
+        // A picture that is too large for the chat still goes into the tree.
+        d.system_event(.DroppedImage { window: 0, png: Vec.filled<u8>(MAX_DROPPED+1,0) },false)
+        assert d.main.bringing.job is .Some(job) && job.picture.is_some() && d.main.error == ""
         d.main.bringing = FilesImport {}
         // A drag that left over the tree doesn't decide about the next one.
         d.system_event(.Hover { window: 0, over: true },false)
@@ -278,4 +279,32 @@ test "the row below the pointer is found in a scrolled tree and in a narrow wind
     let row = in_window("drawers").child("over").child("place").child("rail").child("body").child("tree").child("entry ${host_path.join(s.root,"f3")}")
     let (x,y) = share_of(narrow,row)
     assert s.import_target(narrow,x*600.0,y*800.0) == host_path.join(s.root,"f3")
+}
+
+test "a file that gets shorter while it is copied is not kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let from = seed_file(dir.path(),"a.txt","abc")?
+        let input = std.sys.Fs.open(from,.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.sys.Fs.open(host_path.join(dir.path(),"b.txt"),.CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let stat = std.sys.Fs.stat_fd(input)?
+        assert (try pour_import(input,output,std.sys.Stat { len: stat.len+10, ..stat },ImportWatch.new())).is_err()
+    }
+}
+
+test "the card of a copy moves with the composer" {
+    let s = import_state()
+    let w = ui.Scene.open<Msg>(4096,1200.0,800.0)
+    w.prefer(.Reduced)
+    settle_tree(mut s,mut w)
+    s.error = ""
+    s.info = ""
+    s.chrome.foot = 0.0
+    assert !s.foot_measured(w) && s.chrome.foot > 0.0
+    s.bringing.running = .Some(ImportRun { what: "a", into: "b", is_shown: true })
+    s.chrome.foot = 0.0
+    assert s.foot_measured(w)
 }

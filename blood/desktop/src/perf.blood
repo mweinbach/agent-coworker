@@ -281,6 +281,11 @@ priv fn Rig.open_chat(mut r: Rig, id: str) {
     r.d.main.pending.for_each { key,p => if p.method == "thread/read" && p.thread == id { ask = key.clone() } }
     let .Some(body) = r.answers.get_cloned(id) else { return }
     r.hear("{\"id\":\"$ask\",\"result\":$body}")
+    // Live deltas are ignored until replay catches up with the snapshot.
+    let resume = ""
+    r.d.main.pending.for_each { key,p => if p.method == "thread/resume" && p.thread == id { resume = key.clone() } }
+    if resume == "" { r.problem = "The chat did not request replay."; return }
+    r.hear("{\"id\":\"$resume\",\"result\":{\"replayHealth\":{\"snapshotRequired\":false}}}")
 }
 
 /// Leaves the pointer over a row until its shade is there.

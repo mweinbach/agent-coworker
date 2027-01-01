@@ -1,6 +1,6 @@
 /// Keep the existing rows in place when a stream arrives. thread/read, live
-/// notifications and replay all use these same rows. Markdown is read once on
-/// completion, never in the typing or scrolling path.
+/// notifications and replay all use these same rows. Snapshot thoughts wait
+/// for their group to open; typing and scrolling never parse Markdown.
 namespace desktop
 
 const MAX_FEED_ROWS: u64 = 4096
@@ -142,7 +142,7 @@ fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
     f.by_item.insert(key,n)
     f.rows.push(Row { turn: turn.clone(), item: item.clone(), role, head: n, began: if f.loading { 0 } else { f.now }, at: if f.loading { 0 } else { f.now } })
     let _ = f.list.push(80.0,false)
-    f.join(n)
+    if !f.loading { f.join(n) }
     .Some(n)
 }
 
@@ -197,14 +197,16 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
         version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), pages: move named, live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
-        if done { next.blocks = rich_text(next.text) }
+        if done {
+            if !f.loading || role is .Agent { next.blocks = rich_text(next.text) }
+        }
         else { next.show_all() }
     }
     f.total = f.total - row.text.len() - row.details.len() + n + m
     f.version += 1
     let moved = row.role != role
     f.rows[i] = move next
-    if moved { f.regroup() } else { f.gather(i) }
+    if !f.loading && moved { f.regroup() } else { f.gather(i) }
 }
 
 /// A fresh snapshot cannot be allowed to duplicate speculative deltas. Closing
@@ -248,15 +250,16 @@ priv fn Feed.stop_steps(mut f: Feed, active: str) {
 
 priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value) -> str {
     let inputs: Vec<(str,str)> = []
-    if snapshot.get_view("feed") is .Some(.List { items: history }) {
+    if snapshot.get_view("feed") is .Some(history) && history.is_array() {
         let start = history.len() - std.num.min(MAX_FEED_ROWS,history.len())
         let bytes: u64 = 0
         for i in start..history.len() {
-            if string(history[i],"kind") != "message" || string(history[i],"role") != "user" { continue }
-            let id = string(history[i],"id")
+            let .Some(entry) = history.at_view(i) else { break }
+            if string(entry,"kind") != "message" || string(entry,"role") != "user" { continue }
+            let id = string(entry,"id")
             if id.len() > 1024 || id == "" { continue }
-            if client.retry_prompt(history[i]) { continue }
-            let text = shorten(string(history[i],"text"),MAX_ROW)
+            if client.retry_prompt(entry) { continue }
+            let text = shorten(string(entry,"text"),MAX_ROW)
             if bytes + text.len() > MAX_TEXT { f.skipped = true; break }
             bytes += text.len()
             inputs.push((id,text))
@@ -267,7 +270,7 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
     let .Some(turns) = thread.get_view("turns") else { return active }
     let n = turns.len()
     let first = n - std.num.min(n, MAX_FEED_ROWS)
-    f.skipped = first > 0
+    f.skipped = f.skipped || first > 0
     for i in first..n {
         let .Some(t) = turns.at_view(i) else { break }
         let tid = string(t,"id")
@@ -275,19 +278,27 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
         let status = string(t,"status")
         if status == "inProgress" { active = tid.clone() }
         let .Some(items) = t.get_view("items") else { continue }
-        let present = for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
-            if items.at_view(j) is .Some(x) && string(x,"type") == "userMessage" { break true }
-        } else { false }
-        if !present && i >= first && inputs.len() == n - first && status == "completed" {
-            let (uid,body) = inputs[i-first]
-            f.record(tid,uid,.User,"You",body,"",true)
+        let count = std.num.min(items.len(), MAX_FEED_ROWS)
+        if inputs.len() == n - first && status == "completed" {
+            let present = for j in 0..count {
+                if items.at_view(j) is .Some(x) && string(x,"type") == "userMessage" { break true }
+            } else { false }
+            if !present {
+                let (uid,body) = inputs[i-first]
+                f.record(tid,uid,.User,"You",body,"",true)
+            }
         }
-        for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
+        for j in 0..count {
             if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return active }
             if items.at_view(j) is .Some(x) { f.item(tid,x,true) }
         }
     }
     active
+}
+
+priv fn kept_field(data: std.json.Value, key: str) -> str {
+    let .Some(value) = data.get_view(key) else { return "" }
+    kept_json(value)
 }
 
 fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
@@ -297,9 +308,11 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
         "userMessage" => {
             if client.retry_prompt(data) { return }
             let lines: Vec<str> = []
-            let .Some(.List { items }) = data.get_view("content") else { return }
+            let .Some(items) = data.get_view("content") else { return }
+            if !items.is_array() { return }
             for i in 0..std.num.min(64, items.len()) {
-                let body = string(items[i],"text")
+                let .Some(part) = items.at_view(i) else { break }
+                let body = string(part,"text")
                 if body != "" { lines.push(body) }
             }
             f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
@@ -311,7 +324,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
         "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)
         "toolCall" => {
             let status = string(data,"state")
-            f.record(turn,id,.Tool,string(data,"toolName"),kept_json(get(data,"args")),kept_json(get(data,"result")),done,.Some(step_in(data)))
+            f.record(turn,id,.Tool,string(data,"toolName"),kept_field(data,"args"),kept_field(data,"result"),done,.Some(step_in(data)))
             f.keep_page(turn,id,data)
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
@@ -453,6 +466,10 @@ priv fn Feed.sum_up(mut f: Feed, head: u64) {
 fn Feed.prepare(mut f: Feed, head: u64) {
     if !f.is_open(head) { return }
     for i in head..std.num.min(f.rows.len(),f.rows[head].group.last+1) {
+        if f.rows[i].role is .Reason && f.rows[i].finalized && f.rows[i].blocks.is_empty() && !f.rows[i].text.is_empty() {
+            let blocks = rich_text(f.rows[i].text)
+            f.rows[i].blocks = move blocks
+        }
         let usual = f.rows[i].starts_open()
         if f.rows[i].step is .Some(step) && step.detail.is_none() && f.rows[i].fold.open(usual) {
             let next = step.clone()

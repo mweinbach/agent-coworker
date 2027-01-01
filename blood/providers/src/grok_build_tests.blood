@@ -1,0 +1,455 @@
+/// Turns, lists and sign-ins with a shell script that plays the bridge to the Grok Build SDK, and one with the bridge itself.
+namespace providers
+
+priv const GROK_KEY: str = "key_made_up_for_tests"
+
+/// Cowork's tools. What they give and what is left of a turn goes to `log`.
+priv layer GrokDesk(log: str): agent_program.HostTools, agent_program.RunningTurn, inference.StreamOutput needs { std.sys.Fs } {
+    fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput {
+        if name == "lines" { return agent_program.ToolOutput.text("a\u{2028}b\u{2029}c") }
+        if name == "broken" { agent_program.ToolOutput.failed("no luck") } else { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
+    }
+    fn approves(_method: str, _params: std.json.Value) -> bool { false }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([]) }
+    fn next_message() -> Option<inference.Message> { .None }
+    fn took(_message_id: str, _is_taken: bool) {}
+    fn show_todos(_todos: Vec<protocol.Todo>) {}
+    fn broke_off(left: agent_program.Leftover) {
+        if left.continuation is .Some(c) { std.sys.write_text(config.join(log, "left"), wire.encode<inference.Continuation>(c)) ?? () }
+    }
+    fn send(event: inference.StreamEvent) {
+        let word = match event {
+            .TextDelta { delta, .. } => "text ${delta}"
+            .ToolCallStart { name, .. } => "call ${name}"
+            .ToolResult { name, result, is_error, .. } => "${if is_error { "failed" } else { "done" }} ${name} ${result.as_str() ?? ""}"
+            _ => return
+        }
+        let file = config.join(log, "seen")
+        let before = std.sys.Fs.read_text(file) ?? ""
+        std.sys.write_text(file, "${before}${word}\n") ?? ()
+    }
+}
+
+/// `turn`, `login`, `models` and `open` are what the script does. It notes that its input was closed.
+priv const GROK_SCRIPT: str = r#"
+cd "$0"
+say() { printf '%s\n' "$1"; }
+ok() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+bad() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"$2\",\"data\":{\"type\":\"$1\"}}}"; }
+tell() { say "{\"jsonrpc\":\"2.0\",\"method\":\"$1\",\"params\":$2}"; }
+text() { tell run/update "{\"type\":\"text-delta\",\"text\":\"$1\"}"; }
+call() { say "{\"jsonrpc\":\"2.0\",\"id\":\"t$1\",\"method\":\"tool/call\",\"params\":{\"name\":\"$2\",\"args\":{\"a\":1}}}"; }
+finish() { tell run/done '{"status":"finished","result":"","usage":{"inputTokens":3,"outputTokens":2}}'; }
+hear() { IFS= read -r line && say "$line" >>heard; }
+env >env
+say x >>starts
+models() { ok '{"models":[{"id":"default","displayName":"Auto"},{"id":"grok-9","displayName":"Grok 9","parameters":[{"id":"effort","values":[{"value":"low"},{"value":"high"}]}],"variants":[{"isDefault":true,"params":[{"id":"effort","value":"low"}]}]}]}'; }
+open() { case $line in *agentId*) ok '{"agentId":"agent-1"}' ;; *) ok '{"agentId":"agent-1"}' ;; esac; }
+turn() { ok '{"runId":"r"}'; text Hello; finish; }
+login() { tell auth/url '{"url":"https://cursor.com/loginDeepControl?x=1"}'; ok '{"apiKey":"key_made_up_for_tests","email":"a@b.example","apiKeyExpiresAtMs":3900000000000}'; }
+"#
+
+priv const GROK_LOOP: str = r#"
+while hear; do
+  id=${line#*\"id\":}; id=${id%%,*}
+  case "$line" in
+    *'"method":"auth/login"'*) login ;;
+    *'"method":"models/list"'*) models ;;
+    *'"method":"agent/open"'*) open ;;
+    *'"method":"run/start"'*) turn ;;
+  esac
+done
+say x >>ended
+"#
+
+priv fn fake_grok(dir: str, script: str) -> GrokBuild fails { std.Malformed } {
+    GrokBuild {
+        command: "/bin/sh", args: ["-c", "${GROK_SCRIPT}${script}${GROK_LOOP}", dir.clone()], cwd: dir.clone(), home: config.join(dir, ".cowork"), chat: "chat-1",
+        env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("CURSOR_API_KEY", "outer"), ("OPENAI_API_KEY", "outer")])?,
+    }
+}
+
+priv fn grok_request() -> inference.StepRequest {
+    inference.StepRequest {
+        model: "auto", turn_id: "t", api_key: .Some(GROK_KEY), system_prompt: "Be brief.", messages: [a_message(.User, .Text { text: "Go" })],
+        policy: inference.RequestPolicy { step_timeout_ms: .None, max_attempts: 1, base_delay_ms: 1 },
+    }
+}
+
+priv fn grok_file(dir: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(config.join(dir, name)) ?? "" }
+
+/// The parameters of each `method` that the script heard.
+priv fn grok_heard(dir: str, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in grok_file(dir, "heard").lines() {
+        let v = std.json.Value.parse(line)?
+        if (loose.text_at(v, "method") ?? "") == method { out.push(loose.value_at(v, "params") ?? .Null) }
+    }
+    out
+}
+
+/// One turn. It is stopped once the script writes `stop`.
+priv fn grok_turn(dir: str, how: GrokBuild, request: inference.StepRequest) -> Result<inference.StepResult, inference.CallError>
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { wire.Invalid, std.json.Bad } {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    let stop = config.join(dir, "stop")
+    scope {
+        let token = std.tasks.scope_token()
+        let stopper = fork { cancel_once(stop, token, over) }
+        let result = provide { GrokDesk(dir.clone()), NoCodexServers, model_http.SystemTls, model_http.KeptConnections } {
+            try step(specs.of(.GrokBuild), request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, Programs { grok: .Some(how.clone()) })
+        }
+        over.notify_all()
+        stopper.join_ok()
+        result
+    }
+}
+
+priv fn grok_ok(dir: str, how: GrokBuild, request: inference.StepRequest) -> inference.StepResult
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { wire.Invalid, std.json.Bad, inference.CallError } {
+    let got = grok_turn(dir, how, request)?
+    got?
+}
+
+priv fn grok_tool(name: str) -> inference.ToolDefinition { inference.ToolDefinition { name: name.clone(), description: "A tool.", parameters: loose.object([]) } }
+
+test "a turn with Grok Build streams and runs Cowork's tools" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let how = fake_grok(dir, r#"turn() { ok '{"runId":"r"}'; text Hello; call 1 todoWrite; hear; call 2 broken; hear; call 3 bash; hear; finish; }"#)?
+        let request = grok_request()
+        request.tools = [grok_tool("todoWrite"), grok_tool("broken")]
+        let r = grok_ok(dir, how, request)?
+        assert r.usage.total_tokens == 5 && r.went_on == .Some(false)
+        assert r.continuation is .Some(.GrokBuild { agent_id, .. }) && agent_id == "agent-1"
+        assert grok_file(dir, "seen") == "text Hello\ncall todoWrite\ndone todoWrite todoWrite got {\"a\":1}\ncall broken\nfailed broken no luck\n"
+        let heard = grok_file(dir, "heard")
+        assert heard.contains("\"isError\":true") && heard.contains("This tool isn't available in this turn.")
+        let opened = grok_heard(dir, "agent/open")?
+        assert opened.len() == 1 && loose.text_at(opened[0], "apiKey") == .Some(GROK_KEY) && loose.text_at(opened[0], "cwd") == .Some(dir.clone())
+        assert grok_heard(dir, "models/list")?.is_empty()
+        assert grok_heard(dir, "run/start")?[0].encode().contains("Be brief.")
+        // The key only travels over the pipe, and none of ours gets to the SDK.
+        let env = grok_file(dir, "env")
+        assert !env.contains(GROK_KEY) && !env.contains("outer") && env.contains("HOME=${agent_runtimes.grok_chat_state(how.home, how.chat)}")
+        assert grok_file(dir, "ended") == "x\n"
+    }
+}
+
+test "Grok Build goes on with its agent, or begins anew if that is gone" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let request = grok_request()
+        request.model = "grok-9"
+        let first = grok_ok(dir, fake_grok(dir, "")?, request)?
+        assert grok_heard(dir, "agent/open")?[0].encode().contains("\"params\":[{\"id\":\"effort\",\"value\":\"low\"}]")
+        request.continuation = first.continuation.clone()
+        request.messages.push(first.message.clone())
+        request.messages.push(a_message(.User, .Text { text: "Again" }))
+        let second = grok_ok(dir, fake_grok(dir, "")?, request)?
+        assert second.went_on == .Some(true)
+        assert loose.text_at(grok_heard(dir, "agent/open")?[1], "agentId") == .Some("agent-1")
+        let said = grok_heard(dir, "run/start")?[1].encode()
+        assert said.contains("Again") && !said.contains("Be brief.")
+
+        let gone = fake_grok(dir, r#"open() { case $line in *agentId*) bad AgentNotFoundError 'Agent agent-1 not found' ;; *) ok '{"agentId":"agent-2"}' ;; esac; }"#)?
+        let third = grok_ok(dir, gone, request)?
+        assert third.went_on == .Some(false) && third.continuation is .Some(.GrokBuild { agent_id, .. }) && agent_id == "agent-2"
+        assert grok_heard(dir, "run/start")?[2].encode().contains("prior_conversation")
+    }
+}
+
+test "a turn that never began keeps the agent of Grok Build" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let request = grok_request()
+        let first = grok_ok(dir, fake_grok(dir, "")?, request)?
+        request.continuation = first.continuation.clone()
+        request.messages.push(first.message.clone())
+        request.messages.push(a_message(.User, .Text { text: "Again" }))
+        for script in ["open() { bad Error 'not now'; }", "turn() { bad NetworkError 'offline'; }"] {
+            assert grok_turn(dir, fake_grok(dir, script)?, request)?.is_err()
+            request.continuation = .Some(wire.parse<inference.Continuation>(grok_file(dir, "left"))?)
+            std.sys.Fs.remove(config.join(dir, "left"))?
+            request.messages.push(a_message(.User, .Text { text: "Once more" }))
+        }
+        let next = grok_ok(dir, fake_grok(dir, "")?, request)?
+        assert next.went_on == .Some(true)
+        let said = grok_heard(dir, "run/start")?[2].encode()
+        assert said.contains("Again") && said.contains("Once more") && !said.contains("Be brief.")
+    }
+}
+
+test "Grok Build keeps each chat apart and forgets it" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let how = fake_grok(dir, "")?
+        let request = grok_request()
+        let first = grok_ok(dir, how, request)?
+        let state = agent_runtimes.grok_chat_state(how.home, how.chat)
+        assert loose.text_at(grok_heard(dir, "agent/open")?[0], "stateRoot") == .Some(state.clone())
+        // A new agent replaces what the old one stored.
+        std.sys.write_text(config.join(state, "old"), "x")?
+        let _ = grok_ok(dir, how, request)?
+        assert is_there(state) && !is_there(config.join(state, "old"))
+        request.continuation = first.continuation.clone()
+        request.messages.push(first.message.clone())
+        request.messages.push(a_message(.User, .Text { text: "Again" }))
+        // A copy of the chat begins anew.
+        let copy = how.clone()
+        copy.chat = "chat-2"
+        assert grok_ok(dir, copy, request)?.went_on == .Some(false)
+        let once = how.clone()
+        once.chat = ""
+        let _ = grok_ok(dir, once, grok_request())?
+        forget_grok_chat(how.home, how.chat)
+        assert !is_there(state) && std.sys.Fs.list(agent_runtimes.grok_build_state(how.home))?.len() == 1
+    }
+}
+
+test "stopping a turn with Grok Build ends the bridge and keeps the agent" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let request = grok_request()
+        let got = grok_turn(dir, fake_grok(dir, r#"turn() { ok '{"runId":"r"}'; text Hello; sleep 0.3; say x >stop; }"#)?, request)?
+        assert got is .Err(e) && e.kind is .Aborted
+        assert grok_file(dir, "ended") == "x\n"
+        std.sys.Fs.remove(config.join(dir, "stop"))?
+        request.continuation = .Some(wire.parse<inference.Continuation>(grok_file(dir, "left"))?)
+        request.messages.push(a_message(.User, .Text { text: "Go on" }))
+        let next = grok_ok(dir, fake_grok(dir, "")?, request)?
+        assert next.went_on == .Some(true) && grok_heard(dir, "run/start")?[1].encode().contains("\"force\":true")
+    }
+}
+
+test "Grok Build's errors don't show the key" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let request = grok_request()
+        request.api_key = .None
+        assert why(grok_turn(dir, fake_grok(dir, "")?, request)?).contains("Sign in to Grok Build") && grok_file(dir, "starts") == ""
+        request = grok_request()
+        request.model = "grok-9"
+        let refused = grok_turn(dir, fake_grok(dir, "models() { bad AuthenticationError 'bad key ${GROK_KEY}'; }")?, request)?
+        assert refused is .Err(e) && e.status == .Some(401) && !e.message.contains(GROK_KEY)
+        assert grok_heard(dir, "agent/open")?.is_empty()
+        // Without any list a passing failure ends the turn. After another one the model's id has to do.
+        let offline = fake_grok(dir, "models() { bad NetworkError 'offline'; }")?
+        assert grok_turn(dir, offline, request)? is .Err(e) && e.kind is .Passing
+        let unlisted = grok_ok(dir, fake_grok(dir, "models() { bad Error 'later'; }")?, request)?
+        assert unlisted.usage.total_tokens == 5
+        let _ = grok_ok(dir, fake_grok(dir, "")?, request)?
+        let _ = grok_ok(dir, offline, request)?
+        assert grok_heard(dir, "agent/open")?[2].encode().contains("\"params\"")
+        let failed = grok_turn(dir, fake_grok(dir, "turn() { ok '{}'; echo ${GROK_KEY} >&2; exit 1; }")?, request)?
+        assert failed is .Err(e) && !e.message.contains(GROK_KEY)
+    }
+}
+
+test "signing in to Grok Build saves its key, lists its models, and signing out forgets both" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let d = Files.open(dir)?
+        let how = fake_grok(dir, "")?
+        let ask = asking_only(.GrokBuild)
+        ask.programs.grok = .Some(how.clone())
+        let l = Lab { home: dir.clone() }
+        assert programs_to_ask(l.sources("")?, ask).is_empty()
+
+        let login = GrokLogin.start(how)?
+        let url = login.url()
+        let event = login.event("s")
+        let got = login.finish(10_000)?
+        let done = save_grok_login(d.paths, got, "s")?
+        assert url == "https://cursor.com/loginDeepControl?x=1"
+        assert event is .ProviderAuthChallenge { challenge, provider, .. } && challenge.url == .Some(url) && provider == .GrokBuild
+        assert done.ok && done.mode == .Some(.Oauth) && done.message == "Signed in to Grok Build as a@b.example."
+        assert grok_heard(dir, "auth/login")?[0].encode() == "{\"apiKeyName\":\"Cowork\"}"
+
+        let saved = config.read_connections(d.paths)?
+        assert saved.api_key(.GrokBuild) == .Some(GROK_KEY)
+        let facts = sign_in.Facts { saved, lmstudio: .Failed { message: "" }, checked_at: "2026-12-01T00:00:00.000Z" }
+        for s in sign_in.statuses(d.specs, facts) {
+            if s.provider != .GrokBuild { continue }
+            assert s.authorized && s.mode == .Oauth && s.method_id == .Some("oauth_cli") && s.saved_api_key_masks.is_none()
+            assert s.account is .Some(a) && a.email == .Some("a@b.example")
+        }
+        facts.checked_at = "2099-01-01T00:00:00.000Z"
+        for s in sign_in.statuses(d.specs, facts) { if s.provider == .GrokBuild { assert !s.authorized && s.message.contains("expired") } }
+
+        assert programs_to_ask(l.sources("")?, ask) == [.GrokBuild]
+        assert look_of(provide_none(l, [.Some(ask.clone())])[0], .GrokBuild) == "ready on auto,grok-9"
+        ask.programs.grok = .Some(fake_grok(dir, "models() { bad AuthenticationError 'bad key ${GROK_KEY}'; }")?)
+        let look = look_of(provide_none(l, [.Some(ask.clone())])[0], .GrokBuild)
+        assert look.starts_with("unreachable on auto,grok-9") && look.contains("HTTP 401") && !look.contains(GROK_KEY)
+
+        let gone = disconnect(d.paths, d.specs, .GrokBuild, [], .None, "s")?
+        assert gone.event.ok && gone.event.message.contains("https://grok.com/dashboard/api-keys") && gone.left_over.is_empty()
+        assert config.read_connections(d.paths)?.api_key(.GrokBuild).is_none() && !is_there(agent_runtimes.grok_build_home(d.paths.root))
+        assert config.read_discovery_cache(d.paths, .GrokBuild, .None).is_none()
+
+        // A key that the user typed works the same.
+        assert d.save(.GrokBuild, "api_key", GROK_KEY)?.ok && programs_to_ask(l.sources("")?, ask) == [.GrokBuild]
+
+        // What can't be removed doesn't hide where the key is revoked.
+        std.sys.Fs.make_dir_all(d.paths.config)?
+        std.sys.write_text(config.join(d.paths.config, "config.json"), "{")?
+        let partly = disconnect(d.paths, d.specs, .GrokBuild, [], .None, "s")?
+        assert partly.event.ok && !partly.left_over.is_empty()
+        assert partly.event.message.contains("could not be removed") && partly.event.message.contains("https://grok.com/dashboard/api-keys")
+    }
+}
+
+priv fn grok_sign_in(d: Files, how: GrokBuild, ms: u64) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let login = GrokLogin.start(how) catch { e => return e.message.clone() }
+    let got = login.finish(ms) catch { e => return e.message.clone() }
+    let saved: Option<protocol.ProviderAuthResultEvent> = try save_grok_login(d.paths, got, "s")
+    let .Some(done) = saved else { return "failed" }
+    done.message.clone()
+}
+
+test "a Grok Build sign-in that doesn't work saves nothing" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = Files.open(tmp.path())?
+        let page = r#"tell auth/url '{"url":"https://cursor.com/login"}'"#
+        let cases = [
+            (r#"tell auth/url '{"url":"https://evil.example/"}'"#, "Grok Build gave a sign-in page that isn't one of its own."),
+            ("bad Error 'not now'", "not now"),
+            ("ok '{}'", "Grok Build gave no sign-in page."),
+            ("${page}; bad Error 'Access denied'", "Access denied"),
+            ("${page}; ok '{}'", "Grok Build finished signing in without a key."),
+            (page.clone(), "Timed out waiting for the Grok Build sign-in."),
+        ]
+        for (does, message) in cases { assert grok_sign_in(d, fake_grok(tmp.path(), "login() { ${does}; }")?, 500) == message }
+        let waiting = GrokLogin.start(fake_grok(tmp.path(), "login() { ${page}; }")?)?
+        let early = try waiting.poll(100)
+        let again = try waiting.poll(100)
+        waiting.close()
+        assert early?.is_none() && again?.is_none()
+        let denied = GrokLogin.start(fake_grok(tmp.path(), "login() { ${page}; bad Error 'Access denied'; }")?)?
+        let no = try denied.poll(10_000)
+        denied.close()
+        assert no is .Err(e) && grok_login_problem(e) == .Some("Access denied")
+        assert grok_login_problem(inference.CallError { message: "/home/me/node ended" }).is_none()
+        let quick = GrokLogin.start(fake_grok(tmp.path(), "")?)?
+        let ready = try quick.poll(10_000)
+        quick.close()
+        assert ready?.is_some()
+        assert config.read_connections(d.paths)?.api_key(.GrokBuild).is_none()
+        assert grok_file(tmp.path(), "ended").lines().len() == 9
+    }
+}
+
+/// Stands in for the SDK behind the real bridge.
+priv const FAKE_SDK: str = r#"
+import { appendFileSync } from "node:fs";
+const note = (what) => appendFileSync(new URL("../../../noted", import.meta.url), what + "\n");
+export const emptyFs = () => ({ empty: true });
+export const Cursor = {
+  configure: (o) => note("http1 " + o.local.useHttp1ForAgent),
+  auth: { login: async (o) => {
+    if (o.store !== null || o.openBrowser !== false) throw new Error("wrong options");
+    o.onLoginUrl("https://cursor.com/login");
+    return { apiKey: "key_made_up_for_tests", email: "a@b.example" };
+  } },
+  models: { list: async ({ apiKey }) => { throw Object.assign(new Error("no " + apiKey), { name: "Error" }); } },
+};
+const agentOf = (o) => ({
+  agentId: "agent-7",
+  send: async (message, how) => {
+    console.log("noise");
+    process.stdout.write("noise\n");
+    how.onDelta({ update: { type: "text-delta", text: "Hi" } });
+    const wait = async () => {
+      if (message.text.includes("\u2028")) {
+        const got = await o.local.customTools.lines.execute({ a: 1 }, { toolCallId: "c" });
+        note("lines " + (got.content[0].text === "a\u2028b\u2029c") + " " + message.text.endsWith("x\u2028y\u2029z"));
+        return { status: "finished", result: "ok" };
+      }
+      if (message.text.includes("Limit")) return { status: "error", error: { message: "slow down", code: "resource_exhausted" } };
+      if (message.text.includes("Wait")) { appendFileSync(new URL("../../../stop", import.meta.url), "x"); return new Promise(() => {}); }
+      const got = await o.local.customTools.todoWrite.execute({ a: 1 }, { toolCallId: "c" });
+      const verdict = await o.local.onToolApproval({});
+      how.onDelta({ update: { type: "text-delta", text: got.content[0].text + " " + verdict.kind + " " + o.tools.join() } });
+      return { status: "finished", usage: { inputTokens: 1, outputTokens: 1 } };
+    };
+    return { id: "r", wait, cancel: async () => note("cancelled") };
+  },
+  [Symbol.asyncDispose]: async () => note("disposed"),
+});
+export const Agent = { create: async (o) => { if (!o.local.fs?.empty) throw new Error("no fs"); return agentOf(o); }, resume: async (id, o) => agentOf(o) };
+"#
+
+priv const FAKE_STORE: str = r#"export const SqliteLocalAgentStore = { open: async () => ({ dispose: async () => {} }) };"#
+
+test "the real bridge carries sign-in, turns and cancellation" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let sdk = config.join(dir, "node_modules/@cursor/sdk")
+        std.sys.Fs.make_dir_all(sdk)?
+        std.sys.write_text(config.join(sdk, "package.json"), r#"{"name":"@cursor/sdk","type":"module","exports":{".":"./index.js","./sqlite":"./sqlite.js"}}"#)?
+        std.sys.write_text(config.join(sdk, "index.js"), FAKE_SDK)?
+        std.sys.write_text(config.join(sdk, "sqlite.js"), FAKE_STORE)?
+        std.sys.write_text(config.join(dir, grok_build.BRIDGE_FILE), grok_build.BRIDGE)?
+        let how = fake_grok(dir, "")?
+        let node = ""
+        for d in (std.sys.Env.var("PATH") ?? "").split(":") { if node == "" && d.starts_with("/") && is_there(config.join(d, "node")) { node = config.join(d, "node") } }
+        // Without Node.js the bridge can't run.
+        if node == "" { return }
+        how.command = node
+        how.args = ["--no-warnings", config.join(dir, grok_build.BRIDGE_FILE)]
+        let d = Files.open(dir)?
+        assert grok_sign_in(d, how, 20_000) == "Signed in to Grok Build as a@b.example."
+        assert why(try list_grok(how, GROK_KEY)) == "no [REDACTED]"
+        let request = grok_request()
+        request.tools = [grok_tool("todoWrite")]
+        let r = grok_ok(dir, how, request)?
+        assert r.usage.total_tokens == 2 && grok_file(dir, "seen").contains("todoWrite got {\"a\":1} rejected mcp")
+        assert grok_file(dir, "noted").contains("disposed") && !grok_file(dir, "noted").contains("http1")
+
+        // JSON may hold these line separators as they are.
+        request.tools = [grok_tool("lines")]
+        request.messages = [a_message(.User, .Text { text: "x\u{2028}y\u{2029}z" })]
+        let _ = grok_ok(dir, how, request)?
+        assert grok_file(dir, "noted").contains("lines true true")
+        request.messages = [a_message(.User, .Text { text: "Limit" })]
+        let behind = how.clone()
+        behind.env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HTTPS_PROXY", "http://127.0.0.1:9")])?
+        assert grok_turn(dir, behind, request)? is .Err(e) && e.status == .Some(429)
+        assert grok_file(dir, "noted").contains("http1 true")
+
+        request.messages = [a_message(.User, .Text { text: "Wait" })]
+        assert grok_turn(dir, how, request)? is .Err(e) && e.kind is .Aborted
+        assert grok_file(dir, "noted").ends_with("cancelled\ndisposed\n")
+    }
+}

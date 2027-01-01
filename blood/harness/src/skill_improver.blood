@@ -54,10 +54,11 @@ fn skill_model(home: Home, chat: Option<SkillModel>) -> SkillModel fails { proto
     }
     for name in names {
         let .Some(r) = config.parse_child_model_ref(name ?? "",.Some(home.provider)) else { continue }
-        if !(r.provider is .AntigravityAcp) { return SkillModel { provider: r.provider, model: r.model.clone() } }
+        if !(r.provider is .AntigravityAcp | .GrokBuild) { return SkillModel { provider: r.provider, model: r.model.clone() } }
     }
     let last = if chat is .Some(c) { c.provider } else { home.provider }
     if last is .AntigravityAcp { fail invalid("Antigravity can't improve skills. Choose another model for it in Settings.") }
+    if last is .GrokBuild { fail invalid("Grok Build can't improve skills. Choose another model for it in Settings.") }
     if chat is .Some(c) { return SkillModel { provider: c.provider, model: checked_model(c.model)? } }
     SkillModel { provider: home.provider, model: checked_model(home.model)? }
 }

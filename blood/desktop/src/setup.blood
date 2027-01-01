@@ -136,7 +136,7 @@ fn State.setup_action(mut s: State, move action: SetupAction) {
     if s.setup.return_page is .Some(page) {
         if action is .Close | .Back | .Finish {
             if s.pending_auth { s.error = "Finish the account action before leaving."; return }
-            if s.challenge.is_some() { s.challenge = .None; return }
+            if s.challenge.is_some() { s.drop_challenge(); return }
             s.reset_setup_models()
             s.setup.return_page = .None
             s.setup.step = 0
@@ -190,7 +190,7 @@ priv fn State.go_to_setup_step(mut s: State, step: u64) {
         s.error = "Wait for the project settings to finish saving."
         return
     }
-    s.challenge = .None
+    s.drop_challenge()
     s.disconnect_for = ""
     s.error = ""
     s.info = ""

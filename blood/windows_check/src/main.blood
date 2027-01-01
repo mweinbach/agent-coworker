@@ -226,6 +226,11 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env), providers.Programs {}))
         let codex = providers.Codex { command: "c", args: [], home: "h", env: env.clone(), version: "1", setup: codex_app_server.Setup { cwd: "." } }
         reached(try providers.read_connectors(codex, "s", false))
+        let _ = grok_build.login_url(grok_build.login_params())
+        match (try providers.GrokLogin.start(providers.GrokBuild { command: "c", home: "h", env: env.clone(), cwd: "." })) {
+            .Ok(login) => login.close()
+            .Err(_) => {}
+        }
         reached(try providers.set_connector(codex, "s", "c", true))
         let known = inference.KnownEndpoints.new()
         let e = inference.Endpoint.of(specs.of(.Openai), .None, "m")
@@ -310,6 +315,7 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
         reached(try agent_runtimes.ready_codex(setup, env, [], mut known))
         reached(try agent_runtimes.ready_claude(setup, env, [], mut known))
         reached(try agent_runtimes.ready_antigravity(setup, env, [], mut known))
+        reached(try agent_runtimes.ready_grok_build(setup, env, [], mut known))
         reached(try providers.Programs.ready(.AntigravityAcp, setup, env, [], mut known, "1", "/", Set.new()))
         reached(try agent_runtimes.update_claude(setup, env, [], mut known, true))
         reached(try agent_runtimes.update_antigravity(setup, env, [], mut known, true))
@@ -318,6 +324,8 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
     let _ = agent_runtimes.codex_status(setup, env, [], mut known)
     let _ = agent_runtimes.claude_status(setup, env, [], mut known)
     let _ = agent_runtimes.antigravity_status(setup, env, [], mut known)
+    let _ = agent_runtimes.grok_build_status(setup, env, [], mut known)
+    reached(try agent_runtimes.grok_build_env("/nowhere", env))
     reached(try agent_runtimes.codex_env("/nowhere", env, "/"))
     reached(try agent_runtimes.own_codex_env(env, "/"))
     reached(try agent_runtimes.claude_env("/nowhere", env, agent_runtimes.ClaudeOptions {}, "/"))

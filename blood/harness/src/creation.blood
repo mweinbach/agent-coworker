@@ -12,6 +12,9 @@ priv fn preflight_check(
 
 priv fn can_start(home: Home, provider: protocol.ProviderId) -> bool needs { Disk } {
     // The server finds or downloads the program when a turn starts. Each can use the user's own sign-in.
+    if provider is .GrokBuild && enabled(home,provider) && home.profile is .Some(p) && p.runtime_updates {
+        return (try connections(home,p)) is .Ok(saved) && saved.api_key(provider).is_some()
+    }
     if is_program(provider) && enabled(home,provider) && home.profile is .Some(p) && p.runtime_updates { return true }
     let .Ok(auth) = try access(home,provider) else { return false }
     defer auth.wipe()

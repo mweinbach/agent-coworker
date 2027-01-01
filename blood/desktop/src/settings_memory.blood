@@ -44,8 +44,8 @@ priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, name: (str,str), u
         let items: Vec<MenuItem> = [MenuItem { label: usual.clone(), msg: choose(""), checked: value == "", group: .Some("Automatic") }]
         let last = ""
         for m in s.choices {
-            // Its terms only allow chats with Antigravity itself.
-            if m.provider == "antigravity-acp" { continue }
+            // Its terms only allow chats with Antigravity itself, and Grok Build runs no background work.
+            if m.provider is "antigravity-acp" | "grok-build" { continue }
             let id = "${m.provider}:${m.id}"
             let group: Option<str> = if m.provider != last { .Some(s.provider_title(m.provider)) } else { .None }
             last = m.provider.clone()

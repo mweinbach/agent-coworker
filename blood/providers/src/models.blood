@@ -72,7 +72,7 @@ pub fn saved_models(from: ModelSources, own_logins: Set<protocol.ProviderId>, mu
 /// them into `question.programs`.
 pub fn programs_to_ask(from: ModelSources, question: ModelsQuestion) -> Vec<protocol.ProviderId> needs { std.sys.Clock, std.sys.Fs } {
     let saved = from.saved(question.own_logins)
-    let ids: Vec<protocol.ProviderId> = [.ClaudeSdk, .CodexCli, .AntigravityAcp]
+    let ids: Vec<protocol.ProviderId> = [.ClaudeSdk, .CodexCli, .AntigravityAcp, .GrokBuild]
     ids.filter { id =>
         let o = from.look(saved, id, BedrockLogin.none())
         (question.only ?? id) == id && o.p.plan(o.situation(question.refresh)) is .Ask
@@ -212,6 +212,11 @@ priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, logi
             let .Some(how) = q.programs.antigravity else { fail not_installed(o.p.spec) }
             in_time(o.p.spec, q.timeout_ms) { try list_antigravity(how, o.access, from.proxies) }?
         }
+        .GrokBuild => try {
+            let .Some(how) = q.programs.grok else { fail not_installed(o.p.spec) }
+            let key = o.access.api_key ?? ""
+            in_time(o.p.spec, q.timeout_ms) { try list_grok(how, key) }?
+        }
         _ => try list_models(o.p, o.access, from.catalog, from.proxies, q.timeout_ms)
     }
     let is_ok = asked.is_ok()
@@ -220,7 +225,7 @@ priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, logi
     let (source, ttl): (config.DiscoverySource, i64) = match id {
         // It can change at any moment.
         .Lmstudio => (.LocalHttp, 0)
-        .CodexCli | .ClaudeSdk | .AntigravityAcp => (.AppServer, config.DISCOVERY_TTL_MS)
+        .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild => (.AppServer, config.DISCOVERY_TTL_MS)
         _ => (.Api, config.DISCOVERY_TTL_MS)
     }
     // It works without saving it too. What was saved has no repeats.

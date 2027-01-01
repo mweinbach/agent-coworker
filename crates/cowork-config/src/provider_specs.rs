@@ -251,7 +251,8 @@ mod tests {
     }
 
     /// `crates/cowork-protocol/src/ws_jsonrpc_schema.json` is generated from `blood/protocol`; every provider
-    /// enum it carries must list exactly the spec ids in canonical order.
+    /// enum it carries must list exactly the spec ids in canonical order, followed by the providers
+    /// that only the Blood server offers.
     #[test]
     fn protocol_schema_provider_enums_match_spec_ids() {
         fn walk(value: &serde_json::Value, found: &mut Vec<Vec<String>>) {
@@ -278,7 +279,8 @@ mod tests {
         let mut found = Vec::new();
         walk(&schema, &mut found);
         assert!(!found.is_empty(), "schema carries no provider enum");
-        let spec_ids: Vec<String> = provider_specs().iter().map(|s| s.id.clone()).collect();
+        let mut spec_ids: Vec<String> = provider_specs().iter().map(|s| s.id.clone()).collect();
+        spec_ids.push("grok-build".to_owned());
         for provider_enum in found {
             assert_eq!(provider_enum, spec_ids);
         }

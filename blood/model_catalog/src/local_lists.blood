@@ -165,6 +165,15 @@ pub fn antigravity_models(hello: std.json.Value, session: std.json.Value) -> Vec
     out
 }
 
+/// A model that the Grok Build SDK lists. `is_usual` marks the one that new chats begin with.
+pub fn grok_model(id: str, name: str, description: Option<str>, efforts: Vec<str>, effort: Option<str>, is_usual: bool) -> config.CachedModel {
+    config.CachedModel {
+        id: id.clone(), display_name: name.clone(), description: description.clone(), supports_image_input: .Some(true),
+        is_default: if is_usual { .Some(true) } else { .None },
+        reasoning: best_reasoning(efforts, effort_word(effort)), runtime_options: .Some(found_through("grok-build")),
+    }
+}
+
 priv fn best_reasoning(words: Vec<str>, usual: Option<str>) -> Option<config.CachedReasoning> {
     let said = [effort_word(.Some(w.clone())) ?? "" for w in words]
     let all = [e.clone() for e in config_core.REASONING_EFFORTS if said.contains(e)]

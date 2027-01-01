@@ -34,13 +34,16 @@ struct Account {
 fn Provider.title(p: Provider) -> str { if p.name.trim() == "" { p.id.clone() } else { p.name.clone() } }
 fn Provider.client_login(p: Provider) -> bool { p.ready && p.account.method == "oauth_client" }
 
+/// The user signed in to Grok Build in the browser. Cowork keeps that sign-in, and can end it.
+fn Provider.browser_login(p: Provider) -> bool { p.ready && p.id == "grok-build" && p.account.method == "oauth_cli" }
+
 /// The provider answered that the saved key is wrong.
 fn Provider.refused(p: Provider) -> bool { p.message.contains("did not accept this API key") }
 
 /// Whether the provider can answer in a chat now.
 fn State.connected(s: State, p: Provider) -> bool {
     if p.id == "lmstudio" && s.pages.options.no_studio { return false }
-    if client_app(p.id) != "" && p.account.known { return p.ready }
+    if (client_app(p.id) != "" || p.id == "grok-build") && p.account.known { return p.ready }
     p.ready || p.configured
 }
 

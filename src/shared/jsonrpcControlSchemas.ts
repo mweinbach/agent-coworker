@@ -212,6 +212,7 @@ const editableProviderOptionsSchema = z
     "opencode-zen": providerOptionsReasoningEffortSchema.optional(),
     "claude-sdk": providerOptionsReasoningEffortSchema.optional(),
     "antigravity-acp": providerOptionsReasoningEffortSchema.optional(),
+    "grok-build": providerOptionsReasoningEffortSchema.optional(),
   })
   .strict();
 

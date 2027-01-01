@@ -3,7 +3,7 @@
 namespace providers
 
 /// The user's settings and home. `SERVER` stands for the address of the test's server.
-priv struct Lab {
+struct Lab {
     home: str,
     env: Vec<(str, str)> = [],
     options: str = "{}",
@@ -14,7 +14,7 @@ priv const EVERYWHERE: str = r#"{"lmstudio":{"baseUrl":"SERVER/lm"},"openai":{"b
 
 priv fn lab(home: str) -> Lab { Lab { home: home.clone(), options: EVERYWHERE.clone() } }
 
-priv fn Lab.sources(l: Lab, server: str) -> ModelSources needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, wire.Invalid } {
+fn Lab.sources(l: Lab, server: str) -> ModelSources needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, wire.Invalid } {
     let pairs: Vec<(str, str)> = [("PATH", "/usr/bin:/bin")]
     for (name, value) in l.env { pairs.push((name.clone(), value.replace("SERVER", server))) }
     let (specs, catalog) = (config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)
@@ -26,7 +26,7 @@ priv fn Lab.sources(l: Lab, server: str) -> ModelSources needs { std.sys.Fs } fa
 }
 
 /// What a provider looks like in `event`: its state, whether it's connected, its models that are on or off, and the message.
-priv fn look_of(event: protocol.ProviderCatalogEvent, id: protocol.ProviderId) -> str {
+fn look_of(event: protocol.ProviderCatalogEvent, id: protocol.ProviderId) -> str {
     for e in event.all {
         if e.id != id { continue }
         let state = match e.state { .None => "-", .Some(.Ready) => "ready", .Some(.Empty) => "empty", .Some(.Unreachable) => "unreachable" }
@@ -164,7 +164,7 @@ priv fn openai_only(home: str) -> Lab {
     Lab { home: home.clone(), env: [("OPENAI_API_KEY", "made-up-1")], options: r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:1"},"openai":{"baseUrl":"SERVER/openai/v1"}}"# }
 }
 
-priv fn asking_only(id: protocol.ProviderId) -> ModelsQuestion { ModelsQuestion { refresh: true, only: .Some(id) } }
+fn asking_only(id: protocol.ProviderId) -> ModelsQuestion { ModelsQuestion { refresh: true, only: .Some(id) } }
 
 test "a provider that fails keeps its last list and says why" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
@@ -212,7 +212,7 @@ test "a provider that fails keeps its last list and says why" {
 }
 
 /// Reads without a server.
-priv fn provide_none(l: Lab, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
+fn provide_none(l: Lab, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
     needs {
         std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     } { reads(l, "http://127.0.0.1:1", questions) }

@@ -30,6 +30,12 @@ pub fn ProxySettings.from_env(env: std.sys.EnvMap) -> ProxySettings {
     ProxySettings { proxy, direct }
 }
 
+/// The scheme of the proxy on the way to `host`, if there is one.
+pub fn ProxySettings.scheme_for(s: ProxySettings, host: str) -> Option<str> {
+    let p = s.for_host(host)?
+    .Some(p.scheme.clone())
+}
+
 priv fn first_of(env: std.sys.EnvMap, name: str) -> str { env.get(name) ?? env.get(std.text.ascii_lower_str(name)) ?? "" }
 
 priv const SCHEMES: [str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"]

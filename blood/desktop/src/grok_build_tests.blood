@@ -1,0 +1,117 @@
+namespace desktop
+
+priv const GROK_TEST_METHODS: str = r#"{"methods":{"grok-build":[{"id":"oauth_cli","type":"oauth","label":"Sign in with Grok Build (browser)","oauthMode":"auto"},{"id":"api_key","type":"api","label":"Grok Build API key"}]}}"#
+priv const GROK_TEST_CHALLENGE: str = r#"{"type":"provider_auth_challenge","provider":"grok-build","methodId":"oauth_cli","challenge":{"url":"https://cursor.com/loginDeepControl","instructions":"Sign in to Grok Build in your browser."}}"#
+
+priv fn grok_state(screen: Page) -> State {
+    let s = State { root: "/Example", link: .Open, screen }
+    s.setup.step = 2
+    s.setup_models.grants = client.Startup { providers: [.GrokBuild], settings: true }
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"grok-build","name":"Grok Build","defaultModel":"auto","models":[{"id":"auto","displayName":"Auto"}]}],"connected":[]}"#) ?? .Null)
+    s.signin_methods(std.json.Value.parse(GROK_TEST_METHODS) ?? .Null)
+    s
+}
+
+priv fn grok_reply(mut s: State, event: str) { s.receive("{\"id\":\"desktop-${s.serial}\",\"result\":{\"event\":${event}}}") }
+
+priv fn grok_sent(s: State, method: str) -> bool {
+    for e in s.effects { match e { .Send(frame) => if frame.contains(method) { return true }, _ => {} } }
+    false
+}
+
+priv fn draw_grok(s: State, mut v: ui.View<Msg>) {
+    let p = s.paint()
+    v.scroll("page",ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        if s.screen == .Onboarding { setup_providers(s,mut v,p) } else { models_page(s,mut v,p) }
+    }
+}
+
+priv fn grok_tree(s: State) -> str {
+    let w = ui.Scene.open<Msg>(4096,1000.0,900.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw_grok)
+    accessibility_tree(w)
+}
+
+test "setup signs in to Grok Build through the browser and keeps waiting after an early check" {
+    let s = grok_state(.Onboarding)
+    s.act(.SetupModel(.Expand("grok-build")))
+    let tree = grok_tree(s)
+    assert tree.contains("Sign in with Grok Build") && tree.contains("Save key")
+    s.act(.SetupModel(.SignIn("grok-build","oauth_cli")))
+    assert s.pending_auth && grok_sent(s,"cowork/provider/auth/authorize")
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    assert s.challenge.is_some() && !s.pending_auth && s.effects.len() == 1
+    assert grok_tree(s).contains("Open sign-in page")
+    s.act(.OpenUrl("https://cursor.com/loginDeepControl"))
+    assert s.effects.len() == 2
+    s.act(.SetupModel(.FinishClientLogin))
+    assert s.pending_auth && grok_sent(s,"cowork/provider/auth/callback")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":false,"mode":"oauth_pending","message":"Not yet."}"#)
+    assert s.challenge.is_some() && !s.pending_auth && s.error == "Not yet."
+    s.act(.SetupModel(.FinishClientLogin))
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":true,"mode":"oauth","message":"Signed in."}"#)
+    assert s.challenge.is_none() && grok_sent(s,"\"refresh\":true") && s.allowed.providers.contains(.GrokBuild)
+}
+
+test "settings wait for the user before checking a Grok Build sign-in and drop a failed one" {
+    let s = grok_state(.Settings)
+    s.settings = .Models
+    s.act(.Set(.Models(.Open("grok-build"))))
+    assert s.effects.is_empty()
+    s.act(.Grant("grok-build","oauth_cli"))
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    assert s.challenge.is_some() && !s.pending_auth && !grok_sent(s,"auth/callback")
+    s.act(.Set(.Models(.SendCode)))
+    assert s.pending_auth && grok_sent(s,"auth/callback")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":false,"message":"Sign-in did not finish. Start again."}"#)
+    assert s.challenge.is_none() && s.error.contains("did not finish")
+}
+
+test "a Grok Build sign-in shows its account and disconnecting says where to revoke the key" {
+    let s = grok_state(.Settings)
+    s.settings = .Models
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"grok-build","authorized":true,"mode":"oauth","methodId":"oauth_cli","message":"Signed in to Grok Build as a@b.example."}]}"#)?)
+    assert s.providers[0].browser_login() && s.connected(s.providers[0])
+    let tree = grok_tree(s)
+    assert tree.contains("a@b.example") && tree.contains("Signed in")
+    s.act(.Set(.Models(.Disconnect("grok-build"))))
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":true,"message":"Revoke it at https://grok.com/dashboard/api-keys."}"#)
+    assert s.info.contains("grok.com/dashboard/api-keys") && !s.connected(s.providers[0])
+    s.providers[0].configured = true
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"grok-build","authorized":false,"mode":"error","methodId":"oauth_cli","message":"Your Grok Build sign-in has expired. Sign in again."}]}"#)?)
+    assert !s.connected(s.providers[0]) && grok_tree(s).contains("Sign in again")
+}
+
+test "every Grok Build scene opens" {
+    for name in GROK_SCENES.lines() {
+        if name == "" { continue }
+        let s = fixture(name)
+        assert s.providers.any({ p => p.id == "grok-build" }) && s.effects.is_empty()
+        assert s.challenge.is_some() == name.ends_with("waiting")
+    }
+    assert fixture("setup-grok-permission").setup_models.requested == .Some(.GrokBuild)
+}
+
+priv const GROK_LISTS: str = r#"{"method":"cowork/control/event","params":{"type":"provider_catalog","all":[{"id":"grok-build","name":"Grok Build","defaultModel":"auto","models":[{"id":"auto","displayName":"Auto"}]}],"connected":["grok-build"]}}"#
+
+test "a Grok Build sign-in ends by itself when the server is done, and cancelling tells the server" {
+    let s = grok_state(.Onboarding)
+    s.act(.SetupModel(.Expand("grok-build")))
+    s.act(.SetupModel(.SignIn("grok-build","oauth_cli")))
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    s.act(.CancelAuth)
+    assert s.challenge.is_none() && grok_sent(s,"oauth_cancel")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cancel","ok":false,"message":"Sign-in cancelled."}"#)
+    assert s.error == "" && !s.pending_auth
+
+    s.act(.SetupModel(.SignIn("grok-build","oauth_cli")))
+    grok_reply(mut s,GROK_TEST_CHALLENGE)
+    s.receive(GROK_LISTS)
+    assert grok_sent(s,"oauth_glance")
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":false,"mode":"oauth_pending","message":"Not yet."}"#)
+    assert s.challenge.is_some() && !s.pending_auth && s.error == ""
+    s.receive(GROK_LISTS)
+    grok_reply(mut s,r#"{"type":"provider_auth_result","provider":"grok-build","methodId":"oauth_cli","ok":true,"mode":"oauth","message":"Signed in."}"#)
+    assert s.challenge.is_none() && grok_sent(s,"\"refresh\":true") && s.allowed.providers.contains(.GrokBuild)
+}

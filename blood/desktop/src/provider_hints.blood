@@ -10,6 +10,7 @@ fn provider_needs(id: str) -> str {
         "codex-cli" => "With the Codex app and your ChatGPT account"
         "claude-sdk" => "With Claude Code and its own sign-in"
         "antigravity-acp" => "With Antigravity and its own sign-in"
+        "grok-build" => "With your account or an API key"
         "lmstudio" => "Runs models on this computer, without an account"
         _ => ""
     }
@@ -26,6 +27,7 @@ fn key_page(id: str) -> str {
         "nvidia" => "https://build.nvidia.com/settings/api-keys"
         "minimax" => "https://platform.minimax.io/user-center/basic-information/interface-key"
         "opencode-zen" | "opencode-go" => "https://opencode.ai/auth"
+        "grok-build" => "https://grok.com/dashboard/api-keys"
         _ => ""
     }
 }
@@ -36,7 +38,7 @@ fn key_link(mut v: ui.View<Msg>, p: Paint, id: str) {
 }
 
 /// Providers that a new person has probably heard of or already pays for.
-fn is_well_known(id: str) -> bool { id is "openai" | "anthropic" | "google" | "codex-cli" | "claude-sdk" | "antigravity-acp" | "lmstudio" }
+fn is_well_known(id: str) -> bool { id is "openai" | "anthropic" | "google" | "codex-cli" | "claude-sdk" | "antigravity-acp" | "grok-build" | "lmstudio" }
 
 /// The server calls a chat without a name of its own "New thread". People see only chats.
 fn shown_title(sent: str) -> str { if sent == "New thread" { "New chat" } else { sent.clone() } }

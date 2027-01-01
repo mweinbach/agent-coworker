@@ -82,9 +82,9 @@ priv fn is_port(s: str) -> bool {
 
 /// The provider sections a client may change. The server reduces each to its editable fields, and the
 /// config writer saves exactly these, so nothing the server accepts gets lost on its way to disk.
-pub const EDITABLE_SECTIONS: [str; 13] = [
+pub const EDITABLE_SECTIONS: [str; 14] = [
     "openai", "codex-cli", "claude-sdk", "antigravity-acp", "google", "anthropic", "bedrock", "lmstudio", "together",
-    "fireworks", "firepass", "opencode-go", "opencode-zen",
+    "fireworks", "firepass", "opencode-go", "opencode-zen", "grok-build",
 ]
 
 /// The editable sections of a client's `providerOptions`, without endpoints or credentials.

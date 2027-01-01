@@ -12,6 +12,22 @@ pub linear struct PendingProviderLogin {
 
 pub shareable service ProviderLogins {
     fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin>;
+    /// Each sign-in and sign-out of Grok Build begins a new round, which closes the login that waits. Only the latest
+    /// round may keep its login or save its key.
+    fn next_grok_round() -> u64;
+    fn grok_round() -> u64;
+    /// Keeps `next` if its round is the latest. Otherwise closes it and answers false.
+    fn keep_grok(move next: PendingGrokLogin) -> bool;
+    /// Takes the login that waits for `owner`. One of somebody else stays.
+    fn take_grok(owner: str) -> Option<PendingGrokLogin>;
+    fn grok_pending(owner: str) -> bool;
+    fn grok_owner() -> str;
+    fn grok_phase(owner: str) -> GrokPhase;
+    /// Moves the sign-in of `round` on, if that is the latest.
+    fn settle_grok(round: u64, phase: GrokPhase);
+    /// How the sign-in of `owner` went. Only the first caller hears it.
+    fn grok_outcome(owner: str) -> Option<protocol.ProviderAuthResultEvent>;
+    fn cancel_grok(owner: str);
     fn installer() -> Option<agent_runtimes.Setup>;
     fn claim() -> bool;
     fn release();
@@ -35,6 +51,34 @@ pub layer KeptProviderLogins(system: Option<agent_runtimes.Setup>): ProviderLogi
     let signed: std.sync.Mutex<sign_in.Logins> = std.sync.Mutex.new(sign_in.Logins {})
     let editing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     defer finish_pending(move current)
+    let grok: std.sync.Mutex<GrokSlot> = std.sync.Mutex.new(GrokSlot.empty())
+    defer finish_grok(move grok)
+
+    fn next_grok_round() -> u64 {
+        let (round, old) = grok.with { mut g => g.next_round() }
+        close_grok(move old)
+        round
+    }
+    fn grok_round() -> u64 { grok.with { mut g => g.round } }
+    fn keep_grok(move next: PendingGrokLogin) -> bool {
+        let (kept, old) = grok.with { mut g => keep_grok_locked(mut g, move next) }
+        close_grok(move old)
+        kept
+    }
+    fn take_grok(owner: str) -> Option<PendingGrokLogin> { grok.with { mut g => take_grok_locked(mut g, owner) } }
+    fn grok_pending(owner: str) -> bool { grok.with { mut g => g.phase_of(owner) is .Open | .Minted(_) } }
+    fn grok_owner() -> str { grok.with { mut g => g.owner.clone() } }
+    fn grok_phase(owner: str) -> GrokPhase { grok.with { mut g => g.phase_of(owner) } }
+    fn settle_grok(round: u64, phase: GrokPhase) { grok.with { mut g => g.settle(round, phase) } }
+    fn grok_outcome(owner: str) -> Option<protocol.ProviderAuthResultEvent> {
+        grok.with { mut g =>
+            if g.phase_of(owner) is .Over(event) {
+                g.phase = .Idle
+                .Some(event)
+            } else { .None }
+        }
+    }
+    fn cancel_grok(owner: str) { close_grok(grok.with { mut g => g.cancel(owner) }) }
 
     fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin> {
         current.with { mut old => std.mem.replace(mut old, move next) }
@@ -111,6 +155,7 @@ fn programs_of_turns(home: harness.Home, profile: harness.Profile, paths: config
         if is_own { mine.env = home.user_env.clone() }
         out.antigravity = .Some(mine)
     }
+    out.grok = private_grok(home, profile, paths)
     out
 }
 
@@ -133,6 +178,7 @@ fn authorize(
         } }
     }
     let method = known_method(specs, p.provider, p.method_id)?
+    if p.provider == .GrokBuild && method.id == "oauth_cli" { return authorize_grok(home, profile, paths, id)? }
     if p.provider != .CodexCli || method.id != "oauth_cli" { fail harness.invalid("This method does not use browser sign-in.") }
     let codex = private_codex(home, profile, paths) ?? fail codex_unavailable()
     claim_signin()?
@@ -162,6 +208,9 @@ fn complete_login(
             message: if ok { "Signed in through Claude Code." } else { "Sign in with /login inside Claude Code." },
         } }
     }
+    if p.provider == .GrokBuild && p.method_id.trim() == "oauth_cli" { return complete_grok(home, profile, paths, id, true)? }
+    if p.provider == .GrokBuild && p.method_id.trim() == GROK_GLANCE { return complete_grok(home, profile, paths, id, false)? }
+    if p.provider == .GrokBuild && p.method_id.trim() == GROK_CANCEL { return cancel_grok(id) }
     if p.provider != .CodexCli || p.method_id.trim() != "oauth_cli" { fail harness.invalid("Unsupported sign-in callback.") }
     let _ = private_codex(home, profile, paths) ?? fail codex_unavailable()
     claim_signin()?
@@ -196,11 +245,13 @@ fn logout(
         ProviderLogins.remember(false)
     }
     defer { if provider == .CodexCli { ProviderLogins.release() } }
+    if provider == .GrokBuild { drop_grok_login() }
     let codex: Option<providers.Codex> = if provider == .CodexCli { private_codex(home, profile, paths) } else { .None }
     let gone = providers.disconnect(paths, specs, provider, [], codex, id) catch { _ => fail provider_failed() }
     if !gone.event.ok { gone.event.message = "Could not finish signing out. Check the provider's own settings." }
     else if provider == .ClaudeSdk { gone.event.message = "Disconnected. Only Claude Code itself can sign out its own account." }
-    else if !gone.left_over.is_empty() { gone.event.message = "Disconnected. Some saved provider preferences could not be removed." }
+    // Grok Build's own message says this too, and where to revoke its key.
+    else if !gone.left_over.is_empty() && provider != .GrokBuild { gone.event.message = "Disconnected. Some saved provider preferences could not be removed." }
     protocol.ProviderAuthResult { event: gone.event }
 }
 

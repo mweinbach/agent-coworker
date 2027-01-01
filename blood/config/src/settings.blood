@@ -22,7 +22,7 @@ pub fn runtime_for(spec: config_core.ProviderSpec) -> Runtime {
         .AntigravityAcp => .AntigravityAcp,
         .OpenaiResponses => .OpenaiResponses,
         .GeminiInteractions => .GoogleInteractions,
-        .ChatCompletions | .AnthropicMessages | .BedrockConverse => .Pi,
+        .ChatCompletions | .AnthropicMessages | .BedrockConverse | .GrokBuild => .Pi,
     }
 }
 

@@ -109,7 +109,7 @@ fn memory_models(home: Home, d: storage.SessionData) -> Vec<MemoryModel> fails {
         let own = MemoryModel { provider: d.provider, model: d.model.clone() }
         if !out.contains(own) { out.push(own) }
     }
-    out.filter { m => m.provider != .AntigravityAcp }
+    out.filter { m => !(m.provider is .AntigravityAcp | .GrokBuild) }
 }
 
 priv layer ModelMemory(home: Home, data: storage.SessionData, models: Vec<MemoryModel>): MemoryExtractor needs { Services } {

@@ -163,7 +163,11 @@ test "fingerprints treat very deep JSON as before" {
         let c = context_of([carrying(deep)])
         assert digest(deep) == sha256_hex(sorted(deep).encode())
         c.tools = [deep.clone()]
-        c.options.insert("deep", deep)
+        c.options.insert("deep", deep.clone())
         check_canonical(c)
+        let shadowed = std.json.object()
+        shadowed.push("k", deep)
+        shadowed.push("k", .Null)
+        check_canonical(context_of([carrying(shadowed.finish())]))
     }
 }

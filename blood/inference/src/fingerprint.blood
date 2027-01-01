@@ -170,8 +170,13 @@ priv fn Canonical.object(mut w: Canonical, keys: [str], values: [std.json.Value]
         }
         for i in base..end {
             let at = w.order[i]
-            // Of equal keys the last one counts.
-            if i + 1 < end && keys[w.order[i + 1]] == keys[at] { continue }
+            // Of equal keys the last one counts. The others still count for the depth limit.
+            if i + 1 < end && keys[w.order[i + 1]] == keys[at] {
+                let mark = w.out.len()
+                w.value(values[at], depth + 1)
+                w.out.truncate(mark)
+                continue
+            }
             w.key(keys[at])
             w.value(values[at], depth + 1)
         }

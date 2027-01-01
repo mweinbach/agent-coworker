@@ -1,34 +1,106 @@
 name: Projections
 
+# The Projections action runs only on push and pull_request events, so this workflow runs the same CLI itself.
+# `projections compare --ci` reads only push and pull_request runs. To look at a result, download the artifact and
+# run `projections show --from <id>.json`.
 on:
-  push:
-    branches:
-      - main
-      - testing
-  pull_request:
+  schedule:
+    # Every four hours. GitHub runs schedules on the default branch only.
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: projections-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Skips a scheduled run only when there are no new commits and the last run passed.
+  gate:
+    name: Decide whether to run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Decide
+        id: gate
+        uses: ./.github/actions/ci-schedule-gate
+        with:
+          token: ${{ github.token }}
+
   projections:
     name: Projections
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           persist-credentials: false # extractors never see the token
 
-      - name: Run Projections
-        # Pinned to an immutable commit SHA (test/workflow-action-pinning.test.ts);
-        # version keeps the CLI aligned with @githubnext/projections-sdk 0.4.0.
-        uses: githubnext/projections@b51f670997b375db50d1e1253d02aa03e5f72b9f # v0.4.0
+      - name: Install Projections
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Kept aligned with @githubnext/projections-sdk 0.4.0. The pinned digest fixes the exact binary.
+          PROJECTIONS_VERSION: v0.4.0
+          PROJECTIONS_SHA256: 328d70361bf13367f77cb3648076d1244d6d60a5a9f15bf6b5e376d31247927b
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cli="$RUNNER_TEMP/bin/projections"
+          gh release download "$PROJECTIONS_VERSION" --repo githubnext/projections \
+            --pattern gh-projections-linux-amd64 --output "$cli"
+          echo "$PROJECTIONS_SHA256  $cli" | sha256sum --check
+          chmod +x "$cli"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Project this commit
+        run: |
+          out="$RUNNER_TEMP/projections"
+          batch="$RUNNER_TEMP/batch.json"
+          mkdir -p "$out"
+          # The CLI exits with an error after writing the batch when one projection failed. As with the action,
+          # that is only reported here. Broken structural rules fail the next step.
+          projections show --all "$GITHUB_SHA" --json --output "$batch" --trust --in-place || true
+          jq -e '.format == "projections.batch"' "$batch" > /dev/null
+          {
+            echo "## Projections"
+            echo
+            jq -r '.results[] | "- `\(.id)`: \(.status)"' "$batch"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.results[] | select(.status != "extracted")
+            | "::warning title=Projection \(.id)::\([(.diagnostics // [])[] | "\(.code): \(.message)"] | join("; ") | gsub("[\r\n]+"; " "))"' "$batch"
+          jq -r '.results[] | select(.status == "extracted") | .id' "$batch" | while IFS= read -r id; do
+            jq --arg id "$id" '.results[] | select(.id == $id) | .extraction' "$batch" > "$out/$id.json"
+          done
+
+      - name: Enforce structural rules
+        run: |
+          status=0
+          projections enforce "$GITHUB_SHA" --trust --in-place > "$RUNNER_TEMP/enforce.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/enforce.txt"
+          { echo; echo '```'; cat "$RUNNER_TEMP/enforce.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Keep the projections
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
         with:
-          version: v0.4.0
-          trust: true
+          name: projections
+          path: ${{ runner.temp }}/projections
+          if-no-files-found: error

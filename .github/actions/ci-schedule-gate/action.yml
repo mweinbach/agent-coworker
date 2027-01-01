@@ -1,0 +1,30 @@
+name: CI schedule gate
+description: Decide whether a scheduled CI run has anything new to check, or a failed run to try again.
+
+inputs:
+  token:
+    description: Token that may read this repository's workflow runs.
+    required: true
+  find-base:
+    description: Also look up the newest commit of main, other than this one, on which this workflow passed.
+    required: false
+    default: "false"
+
+outputs:
+  run:
+    description: '"false" only when this is a scheduled run and the last run passed on this same commit.'
+    value: ${{ steps.decide.outputs.run }}
+  base:
+    description: The commit found with find-base, or empty.
+    value: ${{ steps.decide.outputs.base }}
+
+runs:
+  using: composite
+  steps:
+    - name: Look at the last run
+      id: decide
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        FIND_BASE: ${{ inputs.find-base }}
+      run: bash "$GITHUB_ACTION_PATH/decide.sh"

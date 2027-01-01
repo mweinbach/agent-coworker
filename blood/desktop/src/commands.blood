@@ -1,5 +1,6 @@
-/// Local slash actions do not become model prompts. A user-picked skill or
-/// plugin travels as a typed turn reference, separate from the text.
+/// Local slash actions do not become model prompts. A skill or plugin that is picked
+/// before anything else is written travels as a typed turn reference, separate from the text.
+/// One picked inside other text stays in it, see `mentions.blood`.
 namespace desktop
 
 @derive(Eq)
@@ -91,8 +92,9 @@ fn State.run_command(mut s: State, name: str) {
 }
 
 fn State.pin_mention(mut s: State, kind: str, id: str, revision: u64) {
-    if s.has_draft_lines() || revision != s.extensions.revision || s.extensions.changing || s.extensions.loading || !s.tools
-        || !s.draft.value.starts_with("@") || s.references.len() >= 8 { return }
+    if revision != s.extensions.revision || s.extensions.changing || s.extensions.loading || !s.tools { return }
+    let .Some(word) = s.mention_word() else { return }
+    if word.alone && s.references.len() >= MOST_MENTIONS { return }
     let entries = match kind {
         "plugin" => s.extensions.plugins.clone()
         "skill" => s.extensions.skills.clone()
@@ -101,11 +103,13 @@ fn State.pin_mention(mut s: State, kind: str, id: str, revision: u64) {
     let .Some(row) = entries.find({ entry => entry.id == id && entry.enabled }) else { return }
     if row.title == "" || row.title.len() > 96 || row.title.contains("\u{0}") { return }
     let reference = Mention { kind: kind.clone(), name: row.title.clone() }
+    if !word.alone { s.write_mention(word,reference); return }
     if !s.references.contains(reference) { s.references.push(move reference) }
     s.draft.set("")
+    s.chat.naming = .None
 }
 
-/// A row of the menu that opens while the message is one word with @ or /.
+/// A row of the menu that opens while the message is one word with /, or while a word with @ is written.
 struct Suggestion { icon: str, label: str, about: str, badge: str, msg: Msg }
 
 const MAX_SUGGESTIONS: u64 = 40
@@ -113,9 +117,9 @@ const MAX_SUGGESTIONS: u64 = 40
 fn State.suggestions(s: State) -> Vec<Suggestion> {
     let found: Vec<Suggestion> = []
     let d = s.draft.value
-    if s.has_draft_lines() || d.len() > 100 || d.contains(" ") || !(d.starts_with("@") || d.starts_with("/")) || s.chat.unwanted == d { return move found }
-    let query = std.text.ascii_lower_str(d)
-    if d.starts_with("/") {
+    if !s.has_draft_lines() && d.len() <= 100 && d.starts_with("/") && !d.contains(" ") {
+        if s.chat.unwanted == d { return move found }
+        let query = std.text.ascii_lower_str(d)
         for (cmd,help) in shortcuts() {
             if cmd.starts_with(query) { found.push(Suggestion { icon: "terminal", label: cmd.clone(), about: help.clone(), badge: "", msg: .Command(cmd.clone()) }) }
         }
@@ -131,19 +135,11 @@ fn State.suggestions(s: State) -> Vec<Suggestion> {
         return move found
     }
     if !s.tools { return move found }
-    let a = s.extensions.skills
-    let b = s.extensions.plugins
-    for i in 0..a.len()+b.len() {
-        if found.len() >= MAX_SUGGESTIONS { break }
-        let row = if i < a.len() { a[i].clone() } else { b[i-a.len()].clone() }
-        if !row.enabled || !std.text.ascii_lower_str(row.title).contains(query[1..]) { continue }
-        let skill = i < a.len()
-        let kind = if skill { "skill" } else { "plugin" }
-        found.push(Suggestion {
-            icon: if skill { "sparkles" } else { "plug" }, label: shorten(row.title,64), about: shorten(row.description,160),
-            badge: if skill { "Skill" } else { "Plugin" }, msg: .Mention(kind,row.id.clone(),s.extensions.revision),
-        })
-    }
+    let .Some(word) = s.mention_word() else { return move found }
+    if word.alone && s.chat.unwanted == d { return move found }
+    found = s.mention_offers(word,MAX_SUGGESTIONS)
+    // Inside other text, an @ that fits nothing is just text, and Enter sends it.
+    if !word.alone { return move found }
     if found.is_empty() {
         if s.extensions.loading { found.push(Suggestion { icon: "loader-circle", label: "Looking up installed skills…", about: "", badge: "", msg: .Chat(.Focus) }) }
         else { found.push(Suggestion { icon: "settings", label: "Manage plugins and skills", about: "Nothing installed has this name", badge: "", msg: .Settings(.Tools) }) }

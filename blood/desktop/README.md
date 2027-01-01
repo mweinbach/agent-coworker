@@ -401,8 +401,11 @@ resolved attempt. The button requires tools and a server that advertised
 * The transcript uses a virtual list with bounded history, streaming deltas,
   tool and reasoning details, Markdown, copy actions, and a reader for longer
   messages. The UI indicates when the retained feed hits its display budget.
-* Drafts belong to a thread. Press Enter to send or use the send button. Use `/` to browse commands and `@` for catalog
-  references. Select project files from the composer or file browser. Send reads
+* Drafts belong to a thread. Press Enter to send or use the send button. Use `/` to browse commands and `@` anywhere in
+  the message for skills and plugins. The menu matches names, display names and descriptions. A choice made before any
+  other text becomes a card above the message. Inside other text the name is completed in place, and the server reads it
+  there. When nothing matches inside other text, the menu stays closed and Enter sends. Click a mention in a sent message
+  to see what it is and open its details. Select project files from the composer or file browser. Send reads
   the chosen files in order, up to eight files of 1.5 MiB each. Small payloads
   travel inline. Larger payloads use workspace uploads. Cancel drops any
   outstanding replies. Copies already saved in the workspace stay there.

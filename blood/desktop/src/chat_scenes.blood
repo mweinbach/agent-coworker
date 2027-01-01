@@ -34,6 +34,8 @@ composer-reconnecting
 composer-steer
 composer-lost
 composer-commands
+composer-mention
+composer-mention-card
 composer-long
 orbs
 days
@@ -272,6 +274,17 @@ priv fn State.composer_scene(mut s: State, name: str) -> bool {
         }
         "composer-lost" => s.chat.unsent = .Some(Unsent { text: "And the docs", refs: [], reason: "The reply ended before this could be added." })
         "composer-commands" => s.set_draft("/")
+        "composer-mention" | "composer-mention-card" => {
+            s.extensions.skills = [
+                Extension { id: "documents", title: "documents", scope: "built-in", description: "Write and edit Word documents with styles, tables and tracked changes.", enabled: true },
+                Extension { id: "slides", title: "slides", scope: "built-in", description: "Make and edit PowerPoint presentations from notes, outlines and data, with layouts that fit the story.", enabled: true },
+                Extension { id: "spreadsheets", title: "spreadsheets", scope: "built-in", description: "Build and analyze Excel workbooks with formulas and charts.", enabled: true },
+            ]
+            s.extensions.plugins = [Extension { id: "studio", title: "studio", label: "Studio", scope: "user", description: "Brand templates for decks and reports.", enabled: true, skills: 2 }]
+            s.sample_chat("Launch deck","Use @slides to turn the launch plan into five slides.","I made five slides from the launch plan and saved them as `launch.pptx`.\n\n- Why we launch now\n- What ships on Friday\n- The timeline and its risks\n- Who owns each milestone\n- What we need from the review")
+            if name == "composer-mention" { s.set_draft("Now add the budget numbers with @s"); s.follow_mention() }
+            else { s.popup = mention_popup("slides",ui.Rect.new(803.0,83.5,57.0,19.0)) }
+        }
         "composer-long" => {
             let text = "1. Look at the plan"
             for i in 2..30 { text.push("\n$i. Another point that belongs to the same message") }

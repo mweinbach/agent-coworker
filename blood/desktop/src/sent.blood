@@ -154,10 +154,17 @@ priv fn mention_end(text: str, at: u64, names: Vec<str>) -> Option<u64> {
     for name in names {
         let end = at+1+name.len()
         if end > text.len() || !text.is_char_boundary(end) || !std.text.ascii_lower_str(text[at+1..end].clone()).eq(std.text.ascii_lower_str(name)) { continue }
-        if end < text.len() && word_byte(text.byte(end)) { continue }
+        if end < text.len() && word_byte(text.byte(end)) && !ends_sentence(text,end) { continue }
         return .Some(end)
     }
     .None
+}
+
+/// A full stop behind a name ends the sentence.
+priv fn ends_sentence(text: str, at: u64) -> bool {
+    let end = at
+    while end < text.len() && text.byte(end) == '.' { end += 1 }
+    end > at && (end == text.len() || !word_byte(text.byte(end)))
 }
 
 priv fn word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '_' | '.' }

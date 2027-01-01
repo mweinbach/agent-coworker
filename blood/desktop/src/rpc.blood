@@ -531,6 +531,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             let seq = loose.count_at(v,"journalTailSeq") ?? loose.count_at(t,"lastEventSeq") ?? 0
             let data = loose.object([("threadId",loose.text(p.thread)),("afterSeq",number(seq))])
             s.ask("thread/resume",data,p.thread)
+            s.learn_mentions()
         }
         "thread/resume" => {
             s.feed.follow()
@@ -574,6 +575,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 if s.feed.rows.len() > 0 { s.feed.rows[s.feed.rows.len()-1].files = s.sending_files.clone() }
                 s.feed.follow = true
                 s.feed.settle()
+                s.learn_mentions()
             }
         }
         "turn/steer" => s.steer_accepted(p.value)

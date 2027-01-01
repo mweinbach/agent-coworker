@@ -374,9 +374,19 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     let w = ui.Sizing.Fixed { pt: run.width }
     let h = ui.Sizing.Fixed { pt: if chip { t.size+4.0 } else { t.height } }
     if s.link != "" { v.button_box(key,text,w,h,style,link_action(s.link)); return }
+    if s.mention && chip {
+        let named = v.style(ui.Style {
+            color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true, pad: ui.Insets.zero(), radius: 4.0,
+            bg: .Some(p.tint(p.accent,0.18)), hover_bg: .Some(p.tint(p.accent,0.30)), pressed_bg: .Some(p.tint(p.accent,0.30)),
+        })
+        v.button_box(key,text,w,h,named,.Popup(.Close))
+        let name = if s.text.starts_with("@") { s.text[1..].clone() } else { s.text.clone() }
+        opens_popup_in_chat(mut v) { at => mention_popup(name,at) }
+        return
+    }
     if chip || s.strike {
         // The colour belongs to the box, so that the mark of a selection is drawn over it.
-        let back = v.style(ui.Style { bg: .Some(if !chip { ui.Color.clear() } else if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 })
+        let back = v.style(ui.Style { bg: .Some(if !chip { ui.Color.clear() } else { p.code }), radius: 4.0 })
         v.stack(key,ui.Box { w, h, style: back }) { mut v =>
             let plain = v.style(ui.Style { color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true })
             v.text_box("text",text,.Fill,.Fill,plain)

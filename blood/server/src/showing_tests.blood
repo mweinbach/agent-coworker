@@ -39,7 +39,7 @@ test "a window gets a request once, and only for a chat that it follows" {
 }
 
 test "the assistant hears at once that no window is there, waits for the best answer, and stops with the turn" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-shows")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())

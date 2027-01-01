@@ -160,7 +160,7 @@ For provider requests, `model_http` selects Network.framework on macOS, Schannel
 
 Programs use one `SystemTls` through `model_http.Tls`. The `AppleTlsSys` binding kept its original name so existing callers still build. The bridge is chosen when compiling the program. A certificate failure ends that request without trying another verifier. Other targets are refused. `BloodTls` is for connections whose addresses Blood has to check itself, such as those of `web_tools`. Since Blood 0.0.28 it needs a `tls.Tls`. Programs provide `tls.Unaudited`, the same engine as before, which the upstream library describes as unaudited. The phone listener uses it too, and a listener must be opened, served and closed under one provider.
 
-Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
+Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows proxies. Since Blood 0.0.29 the first two also dial IPv6. `blood/model_http` uses only their parts that read and write HTTP.
 
 Started. OpenAI is ported, and so are Google, Amazon Bedrock, Anthropic with an API key and the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 

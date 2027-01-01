@@ -183,7 +183,7 @@ priv fn mobile_handshake_case(home: harness.Home, sticky: std.sync.Shared<std.sy
 }
 
 test "mobile handshake matches native capabilities and optional JSON-RPC version with sticky isolated sessions" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
         let dir = std.r#test.TempDir.with_prefix("mobile-handshake")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = mobile_sample(dir.path())
@@ -334,7 +334,7 @@ test "a device that went away still loses the turns it started, and one that is 
 }
 
 test "a device that overflows with no stream open can start over" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
         defer dispose_mobile(move bridge)
         let grants = paired()
@@ -364,7 +364,7 @@ priv fn answer_next_skill(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, fram
 }
 
 test "mobile rpc waits for skills improvement run and restore responses" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
         let dir = std.r#test.TempDir.with_prefix("mobile-skills")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = mobile_sample(dir.path())

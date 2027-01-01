@@ -4,10 +4,10 @@ In-progress Blood rewrite of Cowork (135+ packages; see [README.md](README.md), 
 
 ## Toolchain & Setup
 
-- Refresh Blood, `vendor/psychoscript`, `pkg/*`, `package.lock`, and all five embeds from the repo root with `blood/update.sh` (unpinned; pass `--no-toolchain` to keep `~/.blood/default`, `--force` to refresh everything, or `BLOOD_VERSION=X.Y.Z` to bisect; remote cloud pins `BLOOD_VERSION=0.0.28`). In a fresh git worktree, run `blood/bootstrap-worktree.sh` instead so sibling checkouts keep their compiler version.
+- Refresh Blood, `vendor/psychoscript`, `pkg/*`, `package.lock`, and all five embeds from the repo root with `blood/update.sh` (unpinned; pass `--no-toolchain` to keep `~/.blood/default`, `--force` to refresh everything, or `BLOOD_VERSION=X.Y.Z` to bisect; remote cloud pins `BLOOD_VERSION=0.0.29`). In a fresh git worktree, run `blood/bootstrap-worktree.sh` instead so sibling checkouts keep their compiler version.
 - Only add `${BLOOD_HOME:-$HOME/.blood}/bin` to `PATH` when `command -v blood` is missing (`command -v blood >/dev/null || export PATH="${BLOOD_HOME:-$HOME/.blood}/bin:$PATH"`); do not blindly prepend over an existing wrapper or override.
 - Run `blood pkg lock` after a compiler or `pdf` package update.
-- **Run one `blood` command at a time** (Blood 0.0.28 stores its shared cache under `BLOOD_CACHE_DIR` or `${XDG_CACHE_HOME:-~/.cache}/blood` instead of legacy `.blood/`; concurrent runs contend on the cache and are slower than sequential). Under an isolated `HOME` (e.g. `env -i`), forward `BLOOD_CACHE_DIR` and `XDG_CACHE_HOME` to avoid cold compiles.
+- **Run one `blood` command at a time** (Blood 0.0.29 stores its shared cache under `BLOOD_CACHE_DIR` or `${XDG_CACHE_HOME:-~/.cache}/blood` instead of legacy `.blood/`; concurrent runs contend on the cache and are slower than sequential). Under an isolated `HOME` (e.g. `env -i`), forward `BLOOD_CACHE_DIR` and `XDG_CACHE_HOME` to avoid cold compiles.
 - **Linux:** `clang` and `lld` must share the same major version (`Invalid attribute group entry` means mismatch — set `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 - **Windows:** point `BLOOD_CC` at standalone LLVM `clang.exe` (e.g. `C:\Program Files\LLVM\bin\clang.exe`) without placing LLVM ahead of Swift on `PATH`. If `winget install` hangs on `consent.exe` (UAC), stop cleanly and report the exact command instead of retrying.
 

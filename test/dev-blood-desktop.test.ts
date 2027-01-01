@@ -203,7 +203,12 @@ describe("scripts/dev_blood_desktop helpers", () => {
       modified: ["blood/protocol/src/frames_test.blood"],
     };
     const plan = () => classifyBloodChanges(diff, SAMPLE_GRAPH, { watchServer: true });
-    expect(plan()).toEqual({ rebuildDesktop: false, rebuildServer: false, reasons: [], embedScripts: [] });
+    expect(plan()).toEqual({
+      rebuildDesktop: false,
+      rebuildServer: false,
+      reasons: [],
+      embedScripts: [],
+    });
     diff.modified.push("blood/desktop/src/feed.blood");
     expect(plan()).toMatchObject({
       rebuildDesktop: true,

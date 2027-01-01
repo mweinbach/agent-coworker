@@ -17,7 +17,7 @@ priv fn heard_now(mut clients: Clients) -> Vec<(str,str,std.json.Value)> {
 }
 
 test "a chat's settings, budget and backups reach everyone who watches it, and a refused change reaches nobody" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("reply-news")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -60,7 +60,7 @@ test "a chat's settings, budget and backups reach everyone who watches it, and a
 }
 
 test "a changed skill, connector or agent profile reaches every client that may see the workspace" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("control-news")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -88,7 +88,7 @@ test "a changed skill, connector or agent profile reaches every client that may 
 }
 
 test "an accepted steer is announced once, also when the client sends it again" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let clients = Clients {}
         clients.live.insert("a",Active { id: "turn" })
         let ask = r#"{"threadId":"a","turnId":"turn","input":" Shorter ","clientMessageId":"m1"}"#

@@ -42,7 +42,7 @@ priv fn hosted_job_for_thread(home: harness.Home, id: str) -> harness.Job
 /// A process fixture, no provider SDK, network, accounts, credentials or installed runtimes.
 test "a disabled tool turn still completes and saves using an isolated local model program" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("isolated-host-turn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = config.canonicalize(tmp.path())

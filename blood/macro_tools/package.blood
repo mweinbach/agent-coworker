@@ -3,6 +3,7 @@ Package {
     name: "macro_tools"
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_text" }

@@ -79,7 +79,7 @@ fn pinned_entry(dir: Folder, name: str) -> Option<std.sys.Stat> needs { FileSys,
     let data = std.sys.zero_stat()
     provide { std.mem.Arena } {
         let c = leaf(name)?
-        let _ = FileSys.stat_at(at, c, mut data, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        let _ = NativeFiles.stat_at(at, c, mut data, std.os.AT_SYMLINK_NOFOLLOW) catch {
             e => if e.code == std.os.ENOENT { return .None } else { fail tool_core.error("Could not check '$name': ${e.message()}") }
         }
     }
@@ -100,7 +100,7 @@ fn make_folder(dir: Folder, name: str, mode: u32) needs { std.sys.Fs, FileSys } 
     }
     provide { std.mem.Arena } {
         let (at, c) = (dir.raw()?, leaf(name)?)
-        let _ = FileSys.mkdir_at(at, c, mode) catch {
+        let _ = NativeFiles.mkdir_at(at, c, mode) catch {
             e => fail tool_core.error("Failed to create folder '$name': ${e.message()}")
         }
     }
@@ -115,7 +115,7 @@ priv fn child_dir(dir: Folder, name: str, make: Option<u32>) -> Folder needs {
     let flags = std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow() | std.os.O_NONBLOCK
     provide { std.mem.Arena } {
         let c = leaf(name)?
-        let handle = FileSys.open_at(at, c, flags, 0) catch {
+        let handle = NativeFiles.open_at(at, c, flags, 0) catch {
             e => fail tool_core.error("Could not pin folder '$name': ${e.message()}")
         }
         Folder { dir: .None, fd: .Some(std.os.from_raw(handle)) }
@@ -168,7 +168,7 @@ fn temp_file(dir: Folder, name: str, mode: u32) -> std.os.Fd from {} needs {
     let flags = std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR
     provide { std.mem.Arena } {
         let (at, c) = (dir.raw()?, leaf(name)?)
-        let n = FileSys.open_at(at, c, flags, mode) catch {
+        let n = NativeFiles.open_at(at, c, flags, mode) catch {
             e => fail tool_core.error("Failed to create staging file: ${e.message()}")
         }
         std.os.from_raw(n)
@@ -183,7 +183,7 @@ fn erase(dir: Folder, name: str, how: i32) needs { FileSys, std.sys.Fs } fails {
         return
     }
     provide { std.mem.Arena } {
-        if FileSys.unlink_at(dir.raw()?, leaf(name)?, how) != 0 { fail tool_core.error("Failed to remove '$name'.") }
+        if NativeFiles.unlink_at(dir.raw()?, leaf(name)?, how) != 0 { fail tool_core.error("Failed to remove '$name'.") }
     }
 }
 
@@ -207,7 +207,7 @@ fn put_name(dir: Folder, stage: str, name: str, replacing: bool) needs { FileSys
     provide { std.mem.Arena } {
         let from = leaf(stage)?
         let to = leaf(name)?
-        let _ = try { if replacing { FileSys.rename_at(at, from, at, to)? } else { FileSys.link_at(at, from, at, to, 0)? } } catch {
+        let _ = try { if replacing { NativeFiles.rename_at(at, from, at, to)? } else { NativeFiles.link_at(at, from, at, to, 0)? } } catch {
             std.os.Errno { code } => fail tool_core.error("Failed to publish '$name': ${(std.os.Errno { code }).message()}")
         }
     }

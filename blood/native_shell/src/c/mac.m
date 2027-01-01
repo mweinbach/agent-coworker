@@ -341,6 +341,9 @@ typedef struct {
 } CoworkEdge;
 
 static CoworkEdge g_edge;
+// The last press of the button: in which window, and where on the screen.
+static __weak NSWindow *g_pressed;
+static NSPoint g_press;
 
 // How far an edge reaches into the window, and a corner along an edge.
 static const CGFloat EDGE = 8, CORNER = 24;
@@ -371,10 +374,11 @@ static void edge_begins(NSWindow *win) {
     NSEvent *event = NSApp.currentEvent;
     if (number_of(win) == COWORK_WINDOWS || (win.styleMask & NSWindowStyleMaskFullScreen)) return;
     // Zooming a window is a live resize too, and a double click on an edge moves it out to the end of the screen.
-    if (event.type != NSEventTypeLeftMouseDown || event.window != win || event.clickCount > 1) return;
+    // AppKit waits for the first step of the mouse before it begins, and by then that step is the current event.
+    if ((event.type != NSEventTypeLeftMouseDown && event.type != NSEventTypeLeftMouseDragged) || g_pressed != win || event.clickCount > 1) return;
     if (g_edge.win == win) { end_loop_of(win, event); return; }
     NSRect from = win.frame;
-    NSPoint grip = mouse_of(event);
+    NSPoint grip = g_press;
     CGFloat left = grip.x - NSMinX(from), right = NSMaxX(from) - grip.x, bottom = grip.y - NSMinY(from), top = NSMaxY(from) - grip.y;
     CGFloat across = MIN(left, right), along = MIN(bottom, top);
     if (MIN(across, along) > EDGE) return;
@@ -429,6 +433,7 @@ static void follow_edges(void) {
     NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         if (event.type == NSEventTypeLeftMouseUp && event.eventNumber == OUR_RELEASE) return nil;
+        if (event.type == NSEventTypeLeftMouseDown) { g_pressed = event.window; g_press = mouse_of(event); }
         if (!g_edge.win) return event;
         if (event.type == NSEventTypeLeftMouseDragged) { edge_moves(event); return nil; }
         if (event.type == NSEventTypeLeftMouseUp) { edge_moves(event); g_edge.win = nil; return nil; }

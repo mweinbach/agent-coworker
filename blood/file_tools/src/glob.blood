@@ -21,7 +21,7 @@ priv fn Folder.cost(f: Folder) -> u64 { f.path.len() + f.relative.len() + 8 * f.
 
 /// A workspace can be changing while we walk. Never let a very broad tree fill memory with
 /// pending absolute names and automaton states. A failed directory read cannot authorize a child.
-priv fn matching(ctx: tool_core.Context, root: str, p: Pattern, limit: u64) -> (Vec<Hit>, bool)
+priv fn matching(mut gate: tool_files.ReadGate, root: str, p: Pattern, limit: u64) -> (Vec<Hit>, bool)
 needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error } {
     let hits: Vec<Hit> = []
     let clipped = false
@@ -32,7 +32,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error
         let dir = stack.pop() catch { NotFound { .. } => break }
         pending -= dir.cost()
         if !p.descends(dir.states) { continue }
-        let entries = tool_files.list(ctx, dir.path, 100_000) catch {
+        let entries = gate.list(dir.path, 100_000) catch {
             e => {
                 if dir.relative.is_empty() || e.message.starts_with("Too many entries") || tool_core.Host.cancelled() { fail e }
                 continue
@@ -50,9 +50,9 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error
                 if pending > 32 * 1024 * 1024 { fail tool_core.error("Too many pending directories. Narrow the pattern or cwd.") }
                 stack.push(move child)
             } else if entry.kind == .File && p.accepts(next) {
-                let .Ok(real) = try tool_files.read_path(ctx, path) else { continue }
+                let .Ok(real) = try gate.read_path(path) else { continue }
                 if real != path { continue }
-                let .Ok(meta) = try tool_files.info(ctx, real) else { continue }
+                let .Ok(meta) = try gate.info(real) else { continue }
                 if meta.kind != .File { continue }
                 hits.push(Hit { path: relative, modified: meta.modified.ns })
                 if hits.len() > 2 * limit { clipped = true; newest(mut hits, limit) }
@@ -77,12 +77,13 @@ needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error
     }
     check_pattern(body)?
     let p = Pattern.compile(body, .Glob) catch { e => fail tool_core.error("Invalid glob pattern '$body': ${e.message}") }
-    let root = tool_files.read_path(ctx, if cwd.trim().is_empty() { ctx.cwd } else { cwd })?
-    let directory = match try tool_files.info(ctx, root) { .Ok(stat) => stat.kind == .Dir, .Err(_) => false }
+    let gate = tool_files.ReadGate.of(ctx)
+    let root = gate.read_path(if cwd.trim().is_empty() { ctx.cwd } else { cwd })?
+    let directory = match try gate.info(root) { .Ok(stat) => stat.kind == .Dir, .Err(_) => false }
     if !directory {
         fail tool_core.error("glob cwd is not a directory: $root")
     }
-    let (hits, truncated) = matching(ctx, root, p, limit)?
+    let (hits, truncated) = matching(mut gate, root, p, limit)?
     if hits.is_empty() { return .Text("No files found.") }
     let out = std.text.join([h.path.clone() for h in hits], "\n")
     if truncated { out.push("\n... truncated to $limit matches") }

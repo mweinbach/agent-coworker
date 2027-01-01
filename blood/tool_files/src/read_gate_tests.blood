@@ -1,0 +1,121 @@
+namespace tool_files
+
+priv fn outcome(r: Result<str, tool_core.Error>) -> str {
+    match r { .Ok(path) => path.clone(), .Err(e) => "refused: ${e.message}" }
+}
+
+priv fn opens(mut gate: ReadGate, path: str) -> bool needs { std.sys.Fs, tool_core.Host, FileSys } {
+    let .Ok(fd) = try gate.open_checked(path) else { return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+test "a read gate answers as read_path, open_checked and list do" {
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-gate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let base = local(root)?
+        std.sys.Fs.make_dir_all(config.join(base.cwd, "src"))?
+        std.sys.Fs.make_dir_all(config.join(base.cowork_home, "skills"))?
+        let file = config.join(base.cwd, "src/a.txt")
+        std.sys.write_text(file, "a")?
+        std.sys.write_text(config.join(base.cwd, "b.txt"), "b")?
+        let chat = tool_core.Context.local(config.join(base.cowork_home, "chats/one"), base.home)
+        std.sys.Fs.make_dir_all(chat.cwd)?
+        for ctx in [
+            base.clone(),
+            tool_core.Context { targets: ["src"], read_roots: [base.home.clone(), base.cwd.clone()], ..base.clone() },
+            tool_core.Context { strictness: sandbox_core.Strictness { scoped: true }, ..base.clone() },
+            tool_core.Context.local(root, base.home),
+            move chat,
+        ] {
+            let gate = ReadGate.of(ctx)
+            assert gate.witnesses.hold()
+            for p in [
+                "", "b.txt", "src/a.txt", "src/../b.txt", ".cowork/auth/x", ".cowork/.cowork-scratchpad/x", "../home/x",
+                "/net/host/x", ".cowork-stage-1.tmp", file.clone(), config.join(base.home, ".ssh/id"),
+                config.join(base.home, "public"), config.join(base.cowork_home, "skills/x"),
+                config.join(base.cowork_home, "sessions/x"), config.join(base.cowork_home, "chats/two/x"),
+            ] {
+                assert outcome(try gate.read_path(p)) == outcome(try read_path(ctx, p))
+            }
+            for dir in [ctx.cwd.clone(), config.join(base.cwd, "src"), base.cowork_home.clone()] {
+                match (try gate.list(dir, 100), try list(ctx, dir, 100)) {
+                    (.Ok(a), .Ok(b)) => assert a == b
+                    (.Err(a), .Err(b)) => assert a.message == b.message
+                    _ => fail tool_core.error("listings of $dir differ")
+                }
+            }
+        }
+        let gate = ReadGate.of(base)
+        assert gate.info(file)?.len == 1
+        assert opens(mut gate, file)
+        assert !opens(mut gate, "src/a.txt")
+    }
+}
+
+test "a read gate notices at once when a credential folder moves" {
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-gate-moves")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = local(root)?
+        for name in ["one", "two", "three"] {
+            std.sys.Fs.make_dir_all(config.join(ctx.cwd, name))?
+            std.sys.write_text(config.join(ctx.cwd, "${name}/key"), "k")?
+        }
+        let gate = ReadGate.of(ctx)
+        let one = config.join(ctx.cwd, "one/key")
+        let two = config.join(ctx.cwd, "two/key")
+        let three = config.join(ctx.cwd, "three/key")
+        // Work inside the workspace leaves the roots alone.
+        std.sys.write_text(config.join(ctx.cwd, "notes"), "n")?
+        assert gate.witnesses.hold()
+        assert gate.read_path(one)? == one
+        if std.os.target() is .Windows { return }
+        assert !gate.witnesses.all.any({ w => w.seen is .Leads(_) })
+
+        // A missing folder appears as a link.
+        let state = config.join(ctx.cwd, ".cowork")
+        let auth = config.join(state, "auth")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.symlink(config.join(ctx.cwd, "one"), auth)?
+        assert (try gate.read_path(one)).is_err()
+        assert !opens(mut gate, one)
+        assert gate.list(ctx.cwd, 100)?.all({ e => e.name != "one" })
+
+        // The link points elsewhere.
+        std.sys.Fs.remove(auth)?
+        std.sys.Fs.symlink(config.join(ctx.cwd, "two"), auth)?
+        assert gate.read_path(one)? == one
+        assert (try gate.info(two)).is_err()
+
+        // A real folder is swapped for a link.
+        std.sys.Fs.remove(auth)?
+        std.sys.Fs.make_dir_all(auth)?
+        assert gate.read_path(two)? == two
+        std.sys.Fs.rename(auth, config.join(state, "old"))?
+        std.sys.Fs.symlink(config.join(ctx.cwd, "three"), auth)?
+        assert (try gate.read_path(three)).is_err()
+
+        // A folder above a credential folder is swapped for a link.
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, "one/auth"))?
+        std.sys.Fs.rename(state, config.join(ctx.cwd, "saved"))?
+        std.sys.Fs.symlink(config.join(ctx.cwd, "one"), state)?
+        assert gate.read_path(three)? == three
+        assert (try gate.read_path(config.join(ctx.cwd, "one/auth/x"))).is_err()
+
+        // A link in the home folder that led nowhere gets a target.
+        std.sys.Fs.symlink(config.join(ctx.cwd, "later"), config.join(ctx.home, ".ssh"))?
+        let later = config.join(ctx.cwd, "later/key")
+        assert (try gate.read_path(later)).is_err()
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, "later"))?
+        assert (try gate.read_path(later)).is_err()
+
+        // The workspace itself is replaced by a link out of it.
+        std.sys.Fs.rename(ctx.cwd, "${ctx.cwd}.saved")?
+        std.sys.Fs.symlink(ctx.home, ctx.cwd)?
+        assert (try gate.read_path("notes")).is_err()
+    }
+}

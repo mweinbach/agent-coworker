@@ -63,23 +63,33 @@ priv fn names_of(dir: str, limit: u64) -> Vec<str> needs { std.sys.Fs, FileSys, 
 pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEntry> needs {
     std.sys.Fs, FileSys, tool_core.Host
 } fails { tool_core.Error } {
-    let dir = read_path(ctx, path)?
+    let requested = lexical_path(ctx, path)?
+    ReadRules.of(ctx).list_requested(ctx, requested, path, limit, false)?
+}
+
+/// With `kept`, the caller vouches for these rules and checks afterwards that they still hold.
+fn ReadRules.list_requested(r: ReadRules, ctx: tool_core.Context, requested: str, path: str, limit: u64, kept: bool) -> Vec<std.sys.DirEntry> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let dir = r.admit(ctx, requested)?
     if dir != path { fail link_error(path) }
     let folder = directory(dir, .None)?
     defer Folder.close(move folder)
     let before = folder.stat()?
-    let hidden = hidden_roots(ctx)
     let entries: Vec<std.sys.DirEntry> = []
     for name in list_names(dir, limit)? {
         tool_core.check_cancelled()?
         if name.starts_with(".cowork-stage-") && name.ends_with(".tmp") { continue }
         let child = config.join(dir, name)
-        if child.len() > MAX_PATH || hidden.any({ root => under_any_case(child, root) }) { continue }
-        if (ctx.strictness.scoped || !ctx.targets.is_empty() || in_home(ctx, child)) && (try check_read(ctx, child)).is_err() { continue }
+        if child.len() > MAX_PATH { continue }
+        let key = parsed(child)
+        if under_any_root(key, r.hidden) { continue }
+        if (r.scope.limited || r.scope.in_home(key)) && (try r.scope.check(child, key)).is_err() { continue }
         let .Ok(.Some(meta)) = try pinned_entry(folder, name) else { continue }
         if !(meta.kind == .Dir || (meta.kind == .File && meta.nlink == 1)) { continue }
         entries.push(std.sys.DirEntry { name: name.clone(), kind: meta.kind })
     }
-    if read_path(ctx, dir)? != dir || folder.name()? != dir || folder.stat()? != before { fail changed(dir) }
+    let after = if kept { r.admit(ctx, lexical_path(ctx, dir)?)? } else { read_path(ctx, dir)? }
+    if after != dir || folder.name()? != dir || folder.stat()? != before { fail changed(dir) }
     entries
 }

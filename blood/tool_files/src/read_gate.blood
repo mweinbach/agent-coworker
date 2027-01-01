@@ -1,0 +1,239 @@
+/// The read policy with its roots resolved and parsed once, for callers that check many paths in a row.
+namespace tool_files
+
+fn parsed(path: str) -> config.LexicalPath { config.LexicalPath.parse(path, std.path.host_flavor()) }
+
+/// Each distinct root once. A root's written and real spelling are usually the same.
+fn parsed_roots(roots: [str]) -> Vec<config.LexicalPath> {
+    let out = Vec.with_capacity<config.LexicalPath>(roots.len)
+    for i in 0..roots.len {
+        if roots[i].is_empty() || (i > 0 && roots[i] == roots[i - 1]) { continue }
+        out.push(parsed(roots[i]))
+    }
+    out
+}
+
+fn under_any_root(key: config.LexicalPath, roots: [config.LexicalPath]) -> bool {
+    for root in roots { if key.is_inside_any_case(root) { return true } }
+    false
+}
+
+priv fn under_root(key: config.LexicalPath, roots: [config.LexicalPath]) -> bool { key.verdict(roots) is .Inside }
+
+/// What decides about a real path that passed the lexical checks.
+struct ReadScope {
+    own: Vec<config.LexicalPath>,
+    scratch: Vec<config.LexicalPath>,
+    skills: Vec<config.LexicalPath>,
+    external: Vec<config.LexicalPath>,
+    /// Both spellings of Cowork's home.
+    home: Vec<config.LexicalPath>,
+    /// The workspace, when it lies inside Cowork's home.
+    home_workspace: Vec<config.LexicalPath>,
+    targets: Vec<config.LexicalPath>,
+    /// Whether only `targets` count.
+    limited: bool,
+}
+
+fn ReadScope.of(ctx: tool_core.Context) -> ReadScope needs { std.sys.Fs } {
+    let home = parsed_roots([ctx.cowork_home.clone(), config.canonicalize(ctx.cowork_home)])
+    let inside = under_any_case(ctx.cwd, ctx.cowork_home)
+    ReadScope {
+        own: parsed_roots(anchors([ctx.cwd.clone(), ctx.output.clone(), ctx.uploads.clone()])),
+        scratch: parsed_roots(anchors([scratchpad(ctx)])),
+        skills: parsed_roots(anchors(home_read_roots(ctx.cowork_home))),
+        external: parsed_roots(anchors(ctx.read_roots)),
+        home,
+        home_workspace: if inside { parsed_roots([fixed_root(ctx.cwd)]) } else { [] },
+        targets: parsed_roots(target_roots(ctx)),
+        limited: !ctx.targets.is_empty() || ctx.strictness.scoped,
+    }
+}
+
+fn ReadScope.in_home(s: ReadScope, key: config.LexicalPath) -> bool { under_any_root(key, s.home) }
+
+fn ReadScope.check(s: ReadScope, real: str, key: config.LexicalPath) fails { tool_core.Error } {
+    let own = under_root(key, s.own)
+    let scratch = under_root(key, s.scratch)
+    let skills = under_root(key, s.skills)
+    let state = s.in_home(key)
+    if state && !skills && !under_root(key, s.home_workspace) { fail outside_read(real) }
+    let external = under_root(key, s.external) && (!state || skills)
+    if (own || !external) && !scratch && s.limited && !under_root(key, s.targets) {
+        fail tool_core.error("Path '$real' is outside assigned targetPaths scope.")
+    }
+    if !(own || external || skills) { fail outside_read(real) }
+}
+
+/// The roots of one context at one moment.
+struct ReadRules {
+    hidden: Vec<config.LexicalPath>,
+    /// Both spellings, for paths as written.
+    granted: Vec<config.LexicalPath>,
+    /// The fixed names, for real paths.
+    fixed: Vec<config.LexicalPath>,
+    scope: ReadScope,
+}
+
+fn ReadRules.of(ctx: tool_core.Context) -> ReadRules needs { std.sys.Fs } {
+    let roots = read_grants(ctx)
+    ReadRules {
+        hidden: parsed_roots(hidden_roots(ctx)),
+        granted: parsed_roots(config.root_spellings(roots)),
+        fixed: parsed_roots(anchors(roots)),
+        scope: ReadScope.of(ctx),
+    }
+}
+
+/// [[read_path]] for a result of [[lexical_path]].
+fn ReadRules.admit(r: ReadRules, ctx: tool_core.Context, requested: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    Access.Read.check_written(ctx, requested, r.granted, r.hidden)?
+    let physical = resolved(requested)?
+    let key = parsed(physical)
+    Access.Read.check_names(ctx, physical, key, r.fixed, r.hidden)?
+    r.scope.check(physical, key)?
+    physical
+}
+
+/// What one look at a path on the way to a root found.
+@derive(Eq)
+priv enum Seen {
+    Missing,
+    Entry { kind: std.sys.FileKind, id: std.sys.FileId },
+    /// A link, or a path that the cheaper looks can't vouch for. Only resolving it again tells.
+    Leads(str),
+}
+
+priv struct Witness { path: str, seen: Seen }
+
+priv fn Witness.holds(w: Witness) -> bool needs { std.sys.Fs } {
+    match w.seen {
+        .Missing => match try std.sys.Fs.lstat(w.path) { .Err(e) => e.kind is .NotFound, .Ok(_) => false }
+        .Entry { kind, id } => match try std.sys.Fs.lstat(w.path) {
+            .Ok(st) => st.kind == kind && st.file_id() == .Some(id),
+            .Err(_) => false,
+        }
+        .Leads(real) => config.canonicalize_physical(w.path) == real
+    }
+}
+
+/// Everything that decides where a set of roots leads. While all of it holds, resolving them again finds the same.
+struct Witnesses {
+    priv all: Vec<Witness> = [],
+    priv index: Map<str, u64> = Map.new(),
+}
+
+priv fn Witnesses.note(mut w: Witnesses, path: str, move seen: Seen) {
+    if w.index.get_cloned(path).is_none() { w.index.insert(path.clone(), w.all.len()) }
+    w.all.push(Witness { path: path.clone(), seen })
+}
+
+/// None when the look failed in a way other than a missing name.
+priv fn Witnesses.look(mut w: Witnesses, path: str) -> Option<Seen> needs { std.sys.Fs } {
+    if w.index.get_cloned(path) is .Some(i) { return .Some(w.all[i].seen.clone()) }
+    let seen: Seen = match try std.sys.Fs.lstat(path) {
+        .Err(e) => if e.kind is .NotFound { .Missing } else { return .None }
+        .Ok(st) => if st.kind is .Symlink { .Leads(config.canonicalize_physical(path)) } else {
+            let .Some(id) = st.file_id() else { return .None }
+            .Entry { kind: st.kind, id }
+        }
+    }
+    w.note(path, seen.clone())
+    .Some(seen)
+}
+
+/// Follows `path` name by name and notes each. None when that doesn't work out.
+priv fn Witnesses.follow(mut w: Witnesses, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux | .MacOs) || !path.starts_with("/") { return .None }
+    let at = "/"
+    let missing = false
+    for name in host_path.names(path) {
+        let next = config.join(at, name)
+        if missing { at = next; continue }
+        match w.look(next) ?? return .None {
+            .Missing => { missing = true; at = next }
+            .Entry { .. } => at = next
+            .Leads(real) => at = real.clone()
+        }
+    }
+    .Some(at)
+}
+
+priv fn Witnesses.watch(mut w: Witnesses, root: str) needs { std.sys.Fs } {
+    if root.is_empty() { return }
+    let written = host_path.normalize(root)
+    let walked = w.follow(written)
+    let real = config.canonicalize_physical(written)
+    // macOS gives folders their stored case, which none of these checks depends on.
+    if walked is .Some(found) && (found == real || (std.os.target() is .MacOs && std.text.eq_ignore_ascii_case(found, real))) { return }
+    if w.index.get_cloned(written) is .Some(i) && w.all[i].seen is .Leads(_) { return }
+    w.note(written, .Leads(real))
+}
+
+fn Witnesses.of(ctx: tool_core.Context) -> Witnesses needs { std.sys.Fs } {
+    let w = Witnesses {}
+    for root in hidden_names(ctx) { w.watch(root) }
+    for root in read_grants(ctx) { w.watch(root) }
+    w.watch(ctx.cowork_home)
+    w
+}
+
+fn Witnesses.hold(w: Witnesses) -> bool needs { std.sys.Fs } {
+    for one in w.all { if !one.holds() { return false } }
+    true
+}
+
+/// [[read_path]], [[info]], [[open_checked]] and [[list]] for one walk through many files, such as a search.
+///
+/// Each path is still resolved, and each opened handle checked, at the point of use. Where the context's own
+/// roots and the protected credential folders lead is worked out once. Every call first makes sure that no
+/// name on the way to those roots has appeared, vanished or been replaced, and starts over if one has.
+pub struct ReadGate {
+    priv ctx: tool_core.Context,
+    priv rules: ReadRules,
+    priv witnesses: Witnesses,
+}
+
+pub fn ReadGate.of(ctx: tool_core.Context) -> ReadGate needs { std.sys.Fs } {
+    // Look before resolving, so that a change in between fails the next call's check.
+    let witnesses = Witnesses.of(ctx)
+    ReadGate { ctx: ctx.clone(), rules: ReadRules.of(ctx), witnesses }
+}
+
+priv fn ReadGate.refresh(mut g: ReadGate) needs { std.sys.Fs } {
+    if g.witnesses.hold() { return }
+    g.witnesses = Witnesses.of(g.ctx)
+    g.rules = ReadRules.of(g.ctx)
+}
+
+pub fn ReadGate.read_path(mut g: ReadGate, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let requested = lexical_path(g.ctx, path)?
+    g.refresh()
+    g.rules.admit(g.ctx, requested)?
+}
+
+pub fn ReadGate.info(mut g: ReadGate, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { tool_core.Error } {
+    stat_real(g.read_path(path)?, path)?
+}
+
+pub fn ReadGate.open_checked(mut g: ReadGate, path: str) -> std.os.Fd from {} needs {
+    std.sys.Fs, tool_core.Host, FileSys
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    g.refresh()
+    g.rules.open(g.ctx, path)?
+}
+
+pub fn ReadGate.list(mut g: ReadGate, path: str, limit: u64) -> Vec<std.sys.DirEntry> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let requested = lexical_path(g.ctx, path)?
+    g.refresh()
+    let entries = g.rules.list_requested(g.ctx, requested, path, limit, true)?
+    if !g.witnesses.hold() {
+        g.witnesses = Witnesses.of(g.ctx)
+        g.rules = ReadRules.of(g.ctx)
+        if g.rules.admit(g.ctx, requested)? != path { fail changed(path) }
+    }
+    entries
+}

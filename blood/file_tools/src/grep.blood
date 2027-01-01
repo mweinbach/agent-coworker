@@ -16,7 +16,7 @@ priv struct FolderFrame {
 priv fn enter(ctx: tool_core.Context, dir: str, mut filters: Ignores, git_from: u64, timer: Deadline) -> FolderFrame
 needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
     timer.check()?
-    let entries = tool_files.list(ctx, dir, 100_000)?
+    let entries = filters.gate.list(dir, 100_000)?
     let start = filters.rules.len()
     let used = filters.budget
     let compiled = filters.compiled
@@ -27,9 +27,9 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { 
     FolderFrame { dir: dir.clone(), names: move entries, inherited: start, used, compiled, git_from: current, cost }
 }
 
-priv fn Search.file(mut s: Search, ctx: tool_core.Context, path: str, explicit: bool)
+priv fn Search.file(mut s: Search, mut gate: tool_files.ReadGate, path: str, explicit: bool)
 needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
-    let fd = tool_files.open_checked(ctx, path) catch {
+    let fd = gate.open_checked(path) catch {
         e => {
             s.timer.check()?
             if !explicit { return }
@@ -45,11 +45,11 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { 
     }
 }
 
-priv fn Search.walk(mut s: Search, ctx: tool_core.Context, root: str, file_glob: str)
+priv fn Search.walk(mut s: Search, ctx: tool_core.Context, move gate: tool_files.ReadGate, root: str, file_glob: str)
 needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
     let windows = std.os.target() is .Windows
     let display_root = if windows { root.replace("\\", "/") } else { root.clone() }
-    let filters = Ignores.new(display_root, file_glob, windows)?
+    let filters = Ignores.new(move gate, display_root, file_glob, windows)?
     let git_from = filters.parents(ctx, root, s.timer)?
     let stack: Vec<FolderFrame> = [enter(ctx, root, mut filters, git_from, s.timer)?]
     let live = stack[0].cost
@@ -85,9 +85,9 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { 
             stack.push(move sub)
         } else if document(path).is_some() {
             // An inaccessible file must not affect even the skipped document count.
-            if (try tool_files.read_path(ctx, path)) == .Ok(path) { s.skipped += 1 }
+            if (try filters.gate.read_path(path)) == .Ok(path) { s.skipped += 1 }
         } else {
-            s.file(ctx, path, false)?
+            s.file(mut filters.gate, path, false)?
         }
     }
 }
@@ -119,16 +119,17 @@ priv fn Search.execute(move s: Search, ctx: tool_core.Context, args: std.json.Va
 needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, PdfText } fails { tool_core.Error, Stop } {
     s.timer.check()?
     let path = loose.string_at(args, "path") ?? ""
-    let root = tool_files.read_path(ctx, if path.trim().is_empty() { ctx.cwd } else { path })?
-    let stat = tool_files.info(ctx, root) catch { e => fail tool_core.error("Search path not found '$root': ${e.message}") }
+    let gate = tool_files.ReadGate.of(ctx)
+    let root = gate.read_path(if path.trim().is_empty() { ctx.cwd } else { path })?
+    let stat = gate.info(root) catch { e => fail tool_core.error("Search path not found '$root': ${e.message}") }
     if stat.kind == .Dir {
-        s.walk(ctx, root, loose.string_at(args, "fileGlob") ?? "")?
+        s.walk(ctx, move gate, root, loose.string_at(args, "fileGlob") ?? "")?
     } else if document(root) is .Some(kind) && stat.kind == .File {
         let text = kind.text(ctx, root, stat.len)?
         s.in_document(text)?
         return s.finish(true)
     } else {
-        s.file(ctx, root, true)?
+        s.file(mut gate, root, true)?
     }
     s.finish(false)
 }

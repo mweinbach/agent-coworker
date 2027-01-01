@@ -18,7 +18,7 @@ priv fn sign_in_with(d: Desk, login: str, read: str, ms: u64) -> Result<sign_in.
     try { CodexLogin.start(codex)?.finish(ms)? }
 }
 
-priv fn why<T>(r: Result<T, inference.CallError>) -> str { if r is .Err(e) { e.message.clone() } else { "" } }
+fn why<T>(r: Result<T, inference.CallError>) -> str { if r is .Err(e) { e.message.clone() } else { "" } }
 
 /// Whether the last thing that happened is that the program ended.
 priv fn Desk.has_ended(d: Desk) -> bool needs { std.sys.Fs } {
@@ -488,20 +488,20 @@ test "a turn with the user's own Codex" {
 }
 
 /// Cowork's folder and what is in it.
-priv struct Files { paths: config.CoworkPaths, specs: config_core.ProviderSpecs }
+struct Files { paths: config.CoworkPaths, specs: config_core.ProviderSpecs }
 
-priv fn Files.open(dir: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+fn Files.open(dir: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
     let paths = config.CoworkPaths.of_home(dir)
     paths.create()?
     Files { paths, specs: config_core.ProviderSpecs.bundled()? }
 }
 
-priv fn Files.save(d: Files, provider: protocol.ProviderId, method_id: str, key: str) -> protocol.ProviderAuthResultEvent
+fn Files.save(d: Files, provider: protocol.ProviderId, method_id: str, key: str) -> protocol.ProviderAuthResultEvent
     needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
     save_api_key(d.paths, d.specs, protocol.ProviderAuthSetApiKeyParams { cwd: .None, provider, method_id: method_id.clone(), api_key: key.clone() }, "s")?
 }
 
-priv fn Files.fill_in(d: Files, method_id: str, values: Map<str, str>) -> protocol.ProviderAuthResultEvent
+fn Files.fill_in(d: Files, method_id: str, values: Map<str, str>) -> protocol.ProviderAuthResultEvent
     needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
     save_credentials(d.paths, d.specs, protocol.ProviderAuthSetConfigParams { cwd: .None, provider: .Bedrock, method_id: method_id.clone(), values: values.clone() }, "s")?
 }

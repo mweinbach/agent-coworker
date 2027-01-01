@@ -43,10 +43,11 @@ pub fn ConnectionStore.empty() -> ConnectionStore needs { std.sys.Clock } {
     ConnectionStore { updated_at: now_iso() }
 }
 
-/// The saved API key of a provider that is signed in with one.
+/// The saved API key of a provider that is signed in with one. Signing in to Grok Build in the browser
+/// mints such a key too.
 pub fn ConnectionStore.api_key(s: ConnectionStore, p: protocol.ProviderId) -> Option<str> {
     let .Some(c) = s.services.get_view(p.text()) else { return .None }
-    if c.mode != .ApiKey { return .None }
+    if c.mode != .ApiKey && !(p is .GrokBuild && c.mode == .Oauth) { return .None }
     let .Some(key) = c.api_key else { return .None }
     non_empty(key)
 }

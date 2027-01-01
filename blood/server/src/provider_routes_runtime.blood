@@ -56,6 +56,7 @@ priv fn runtime_info(
         .CodexCli => profile.programs.codex is .Some(p) && p.home == home.root && trusted_program(home, p.command)
         .ClaudeSdk => profile.programs.claude is .Some(p) && p.home == home.root && trusted_program(home, p.command)
         .AntigravityAcp => profile.programs.antigravity is .Some(p) && p.home == home.root && trusted_program(home, p.command)
+        .GrokBuild => profile.programs.grok is .Some(p) && p.home == home.root && trusted_program(home, p.command)
         _ => fail harness.invalid("This provider does not use a managed runtime.")
     }
     let info = offline_runtime()

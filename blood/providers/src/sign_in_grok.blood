@@ -1,0 +1,133 @@
+/// Signing in to Grok Build in the browser. The SDK gets a key of its own for Cowork, which we keep with the other keys.
+/// The SDK itself stores none. [[disconnect]] forgets it.
+namespace providers
+
+/// Where the user manages the keys of their account. The SDK has no way to revoke one.
+priv const GROK_KEYS_PAGE: str = "https://grok.com/dashboard/api-keys"
+
+/// A login that has begun. The user has to open its page, and the SDK waits for them until this is finished or closed.
+pub linear struct GrokLogin {
+    priv peer: agent_program.Peer,
+    priv url: str,
+}
+
+/// Asks the SDK for a page to sign in on.
+pub fn GrokLogin.start(how: GrokBuild) -> GrokLogin needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { inference.CallError } {
+    let peer = how.start()?
+    match (try grok_page(mut peer)) {
+        .Ok(url) => GrokLogin { peer, url }
+        .Err(e) => {
+            peer.close()
+            fail e
+        }
+    }
+}
+
+priv fn grok_page(mut peer: agent_program.Peer) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let _ = peer.ask("auth/login", grok_build.login_params())?
+    match next_of_login(mut peer, GROK_CALL_MS)? {
+        .Notice { params, .. } => {
+            let url = grok_build.login_url(params) ?? ""
+            if url == "" || !sign_in.may_open(url) { fail inference.CallError { message: "Grok Build gave a sign-in page that isn't one of its own." } }
+            url
+        }
+        .Reply { result: .Err(e), .. } => fail grok_build.explained(e, "")
+        _ => fail inference.CallError { message: "Grok Build gave no sign-in page." }
+    }
+}
+
+/// The notice with the page, or the end of the login.
+priv fn next_of_login(mut peer: agent_program.Peer, ms: u64) -> agent_program.Message needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let outbox = agent_program.Outbox.new(true)
+    defer outbox.close()
+    loop {
+        if inference.is_cancelled() { fail inference.CallError.aborted() }
+        if std.sys.Clock.now() >= until { fail inference.CallError.timed_out("Timed out waiting for the Grok Build sign-in.") }
+        match peer.next(outbox)? {
+            .Some(.Notice { method, params }) => if method == "auth/url" { return .Notice { method, params } }
+            .Some(.Reply { id, result }) => return .Reply { id, result }
+            .Some(.Call { id, .. }) => outbox.refuse(id, -32601, "Unsupported during sign-in.")
+            .None => {}
+        }
+    }
+}
+
+/// The page to sign in.
+pub fn GrokLogin.url(l: GrokLogin) -> str { l.url.clone() }
+
+/// For `cowork/provider/auth/authorize`.
+pub fn GrokLogin.event(l: GrokLogin, session_id: str) -> protocol.ProviderAuthorizeEvent {
+    .ProviderAuthChallenge {
+        session_id: .Some(session_id.clone()), provider: .GrokBuild, method_id: "oauth_cli", challenge: protocol.ProviderAuthChallenge {
+            method: .Auto, url: .Some(l.url()), command: .None,
+            instructions: "Sign in to Grok Build in your browser. It creates an API key named \"${grok_build.KEY_NAME}\" that Cowork keeps on this computer.",
+        },
+    }
+}
+
+/// Gives up.
+pub fn GrokLogin.close(move l: GrokLogin) needs { std.sys.Clock, std.sys.Process } {
+    let GrokLogin { peer, .. } = move l
+    peer.close()
+}
+
+/// Waits until the user is done, for at most `ms`. [[save_grok_login]] keeps what came of it.
+fn GrokLogin.finish(move l: GrokLogin, ms: u64) -> grok_build.Login needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { inference.CallError } {
+    let GrokLogin { peer, .. } = move l
+    let outcome = try wait_for_grok(mut peer, ms)
+    peer.close()
+    outcome?
+}
+
+priv fn wait_for_grok(mut peer: agent_program.Peer, ms: u64) -> grok_build.Login needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    loop {
+        if next_of_login(mut peer, ms)? is .Reply { result, .. } {
+            return match result { .Ok(v) => grok_build.login_of(v)?, .Err(e) => fail grok_build.explained(e, "") }
+        }
+    }
+}
+
+/// Later than any key lasts, and early enough to be a date.
+priv const LATEST_MS: u64 = 4_000_000_000_000
+
+/// Keeps the key with the other keys. For `cowork/provider/auth/callback`.
+fn save_grok_login(paths: config.CoworkPaths, login: grok_build.Login, session_id: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let values: Map<str, str> = Map.new()
+    if config_core.non_empty(login.email ?? "") is .Some(email) { values.insert(sign_in.GROK_EMAIL.clone(), email) }
+    if login.expires_ms is .Some(ms) && ms > 0 && ms < LATEST_MS {
+        values.insert(sign_in.GROK_EXPIRES.clone(), config_core.iso_millis(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }))
+    }
+    let _ = config.save_connection(paths, config.StoredConnection {
+        service: .GrokBuild, mode: .Oauth, method_id: .Some("oauth_cli"), api_key: .Some(login.key.clone()), values: .Some(values.clone()), updated_at: config.now_iso(),
+    })?
+    let _ = config.clear_discovery_cache(paths, .GrokBuild)
+    let who = if values.get_view(sign_in.GROK_EMAIL) is .Some(email) { " as ${email}" } else { "" }
+    auth_result(session_id, .GrokBuild, "oauth_cli", .Ok((.Some(.Oauth), "Signed in to Grok Build${who}.")))
+}
+
+/// What [[GrokLogin.finish]] gave, for a caller that saves it later.
+pub struct GrokAccount { priv login: grok_build.Login }
+
+/// Waits up to `ms` for the user. Nothing means that they aren't done yet, and the login goes on. After an answer or a
+/// failure, [[GrokLogin.close]] ends it.
+pub fn GrokLogin.poll(mut l: GrokLogin, ms: u64) -> Option<GrokAccount> needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let outbox = agent_program.Outbox.new(true)
+    defer outbox.close()
+    loop {
+        if inference.is_cancelled() { fail inference.CallError.aborted() }
+        match l.peer.next(outbox)? {
+            .Some(.Reply { result: .Ok(v), .. }) => return .Some(GrokAccount { login: grok_build.login_of(v)? })
+            .Some(.Reply { result: .Err(e), .. }) => fail grok_build.explained(e, "")
+            .Some(.Call { id, .. }) => outbox.refuse(id, -32601, "Unsupported during sign-in.")
+            _ => {}
+        }
+        if std.sys.Clock.now() >= until { return .None }
+    }
+}
+
+/// [[save_grok_login]] for this account.
+pub fn GrokAccount.save(a: GrokAccount, paths: config.CoworkPaths, session_id: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } { save_grok_login(paths, a.login, session_id)? }

@@ -16,6 +16,8 @@ pub fn codex_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env
 
 pub fn claude_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_CLAUDE_SDK") }
 
+pub fn grok_build_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_GROK_BUILD") }
+
 pub fn antigravity_override(env: std.sys.EnvMap) -> Option<Override> { override_in(env, "COWORK_ANTIGRAVITY_ACP") }
 
 /// The value of `name` without space around it, unless that leaves nothing.

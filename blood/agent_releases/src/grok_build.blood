@@ -1,0 +1,58 @@
+/// The Grok Build SDK, which npm publishes as `@cursor/sdk`.
+namespace agent_releases
+
+pub const GROK_BUILD_VERSION: str = "1.7.0"
+
+/// The oldest Node.js that the SDK runs on.
+pub const GROK_BUILD_NODE: str = "22.13.0"
+
+pub const NPM_REGISTRY: str = "https://registry.npmjs.org"
+
+/// One release of an npm package.
+pub struct NpmPackage { pub name: str, pub version: str, pub sha512: str }
+
+/// Where the registry `base` has it.
+pub fn NpmPackage.url(p: NpmPackage, base: str) -> str {
+    let short = std.path.file_name_in(.Posix, p.name) catch { NotFound => p.name.clone() }
+    "${config_core.without_end_slashes(base)}/${p.name}/-/${short}-${p.version}.tgz"
+}
+
+/// The SDK, what it needs, and its programs for `target`.
+pub fn grok_build_packages(target: Target) -> Vec<NpmPackage> fails { Refused } {
+    let dir = target.dir_name()
+    let sha512 = match dir {
+        "darwin-arm64" => "2cd3ef7aa7cdf85fa4b62d6a1243006368699d64528c43c39e8715f84665e48b4ce99a5880c3469c916fb9310dce383f3a148a9a7dc6210329b73e9d6a7c191f"
+        "darwin-x64" => "ddd1a7fe0877b6713f3469eebf58efaa651638d5dd0be467fdc3009803fbad35c99162b8d83ba1f8a642f75570f66f8b42d1dbe3e1d44491b366b81d9c59bab8"
+        "linux-arm64" => "89234c4e550d9bf21b87cd9603c6e960c1e016a277e9918b860998922c14ce8aede883a7d2830e963bf0cb287bce84153ad72882a7be3d9650759cf4cef59935"
+        "linux-x64" => "cc454a89c18d2c01036de00a5cc6d7f0d14ecd01dac441cb4240ae21ef28ab8f6b87a01e0193427cca8671b684ab3239d59e2cb8f0d52c65780765079f693ba7"
+        "win32-x64" => "53bf1194794a61ed1fa979c06afd06df7b602abc3e48d6f86db44960e317cbadb01c1efa9b877ab508c5adc79903061deb611235714d2cdcb6951a4aa4281abd"
+        _ => fail refused("Grok Build publishes no SDK for ${dir}.")
+    }
+    [
+        NpmPackage { name: "@cursor/sdk", version: "1.7.0", sha512: "3a49fcb73ba05956c7a46a771504abfee4365089c6ec637f699780088b6d29d60752eb514422b13c7f89aa7e393ae6563989226cde38f3270589bcee4116bc0f" },
+        NpmPackage { name: "@statsig/js-client", version: "3.31.0", sha512: "2c56b91342e34fab137d9bf7b0d1a8c912d2675d3bf3e6a0760380f959b579c8c6f8a6d239f04b4d6ee13308a6ac9dbdb254706d80f36ed29a3c9a3f477ecdda" },
+        NpmPackage { name: "@statsig/client-core", version: "3.31.0", sha512: "4aec500fa4e656cccf1bb16830ac1393fbb206e54593b5e7c48dd3fc4d2ec9becf2fb18d8ce36d7eca21f8da8105550956c7b409479215f8093e8672d593ac95" },
+        NpmPackage { name: "zod", version: "4.6.7", sha512: "83c5b60f6914e9af2e9ed734e777d7d6e5412b333bcaa0315bfdf3c24f37fba472176f9228eb95f9cd30043854c335753da19aa66647fab99c5333dffb7086c2" },
+        NpmPackage { name: "@cursor/sdk-${dir}", version: GROK_BUILD_VERSION, sha512 },
+    ]
+}
+
+/// The version that Node.js printed. None if something else printed it.
+pub fn node_version_in(printed: str) -> Option<str> {
+    let text = printed.trim()
+    if !text.starts_with("v") { return .None }
+    antigravity_version_in(text)
+}
+
+/// Where a file of an npm package goes below the package's folder. npm puts everything into one folder, mostly `package`.
+/// Empty for that folder itself.
+pub fn npm_entry(path: str) -> str fails { Refused } {
+    let parts: Vec<str> = []
+    let first = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." || part.contains("\\") || part.contains(":") { fail refused("The package has a file that would land outside of it.") }
+        if first { first = false } else { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}

@@ -12,6 +12,7 @@ pub enum Transport {
     CodexAppServer,
     ClaudeSdk,
     AntigravityAcp,
+    GrokBuild,
 }
 
 /// Where a provider's list of models comes from.
@@ -83,7 +84,30 @@ pub struct ProviderSpecs { priv items: Vec<ProviderSpec> }
 /// The specs built into the program. A test makes sure this can't fail and no provider is missing.
 pub fn ProviderSpecs.bundled() -> ProviderSpecs fails { wire.Invalid, std.json.Bad } {
     let SpecFile { providers } = wire.parse<SpecFile>(PROVIDERS_JSON)?
+    providers.push(grok_build_spec())
     ProviderSpecs { items: providers }
+}
+
+/// Grok Build runs through its SDK, which only this build drives, so `config/providers.json` doesn't list it.
+priv fn grok_build_spec() -> ProviderSpec {
+    ProviderSpec {
+        id: .GrokBuild,
+        display_name: "Grok Build",
+        prompt_display_name: .None,
+        transport: .GrokBuild,
+        user_facing: true,
+        discovery: .Static,
+        api_key_env_vars: [],
+        inference_base_url: .None,
+        discovery_base_url: .None,
+        default_model: "auto",
+        title_model: .None,
+        models_dev: .None,
+        auth_methods: [
+            AuthMethod { id: "oauth_cli", method_type: "oauth", label: "Sign in with Grok Build (browser)", oauth_mode: .Some("auto"), fields: .None },
+            AuthMethod { id: "api_key", method_type: "api", label: "Grok Build API key", oauth_mode: .None, fields: .None },
+        ],
+    }
 }
 
 pub fn ProviderSpecs.all(s: ProviderSpecs) -> [ProviderSpec] { s.items.view_of() }
@@ -104,7 +128,7 @@ pub fn ProviderSpecs.of(s: ProviderSpecs, p: protocol.ProviderId) -> view Provid
 
 /// Whether users may add their own model ids.
 pub fn supports_custom_models(p: protocol.ProviderId) -> bool {
-    !(p is .Lmstudio | .CodexCli | .ClaudeSdk | .AntigravityAcp)
+    !(p is .Lmstudio | .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild)
 }
 
 /// Whether users may turn models on and off.

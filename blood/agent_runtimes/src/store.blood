@@ -92,7 +92,7 @@ fn Store.install(s: Store, a: Artifact, force: bool, setup: Setup) -> Installed
 
 /// Waits until no other install of this program runs, in this process or another. The system ends the lock of a
 /// process that died.
-priv fn Store.wait_for_turn(s: Store) -> config.FileLock needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+fn Store.wait_for_turn(s: Store) -> config.FileLock needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
     loop {
         match move s.lock(config.join(s.root, "install"), 0)? {
             .Some(lock) => return move lock
@@ -115,7 +115,7 @@ priv fn Store.lock(s: Store, place: str, wait_ms: u64) -> Option<config.FileLock
 priv fn Store.staging_root(s: Store) -> str { config.join(s.root, ".staging") }
 
 /// A folder that nobody else uses.
-priv fn Store.create_staging(s: Store) -> str needs { std.sys.Fs } fails { inference.CallError } {
+fn Store.create_staging(s: Store) -> str needs { std.sys.Fs } fails { inference.CallError } {
     let root = s.staging_root()
     let (pid, nonce) = std.sys.Fs.temp_seed("install")
     let dir = config.join(root, "${pid}-${std.text.fmt_hex_u64(nonce, 16)}")
@@ -126,7 +126,7 @@ priv fn Store.create_staging(s: Store) -> str needs { std.sys.Fs } fails { infer
     dir
 }
 
-priv fn Store.remove_abandoned(s: Store) needs { std.sys.Clock, std.sys.Fs } {
+fn Store.remove_abandoned(s: Store) needs { std.sys.Clock, std.sys.Fs } {
     let root = s.staging_root()
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
     let now = std.sys.Clock.wall()
@@ -138,7 +138,7 @@ priv fn Store.remove_abandoned(s: Store) needs { std.sys.Clock, std.sys.Fs } {
 }
 
 /// Says whether it's gone. If not, a later install tries again.
-priv fn removed_tree(dir: str) -> bool needs { std.sys.Fs } {
+fn removed_tree(dir: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove_tree(dir)?
         true
@@ -231,7 +231,7 @@ priv fn Store.lock_place(s: Store, place: str) -> config.FileLock needs { std.sy
 }
 
 /// Removes the oldest versions, but not `used`.
-priv fn Store.prune(s: Store, used: str) needs { std.sys.Fs } {
+fn Store.prune(s: Store, used: str) needs { std.sys.Fs } {
     let dir = config.join(s.root, "versions")
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
     let others: Vec<str> = []

@@ -43,6 +43,14 @@ pub enum Continuation {
         /// What the whole session had cost after the last turn.
         @wire.Json(optional) session_cost_usd: Option<f64> = .None,
     },
+    GrokBuild {
+        model: str,
+        agent_id: str,
+        updated_at: str,
+        @wire.Json(optional) request_fingerprint: Option<str>,
+        /// As in `CodexCli`.
+        @wire.Json(optional) told: Option<Told> = .None,
+    },
 }
 
 @derive(Copy, Eq, wire.Json)
@@ -86,26 +94,27 @@ pub fn Continuation.provider(c: Continuation) -> protocol.ProviderId {
         .CodexCli { .. } => .CodexCli,
         .ClaudeSdk { .. } => .ClaudeSdk,
         .AntigravityAcp { .. } => .AntigravityAcp,
+        .GrokBuild { .. } => .GrokBuild,
     }
 }
 
 pub fn Continuation.model(c: Continuation) -> str {
     match c {
-        .Openai { model, .. } | .Google { model, .. } | .CodexCli { model, .. } | .ClaudeSdk { model, .. } | .AntigravityAcp { model, .. } => model.clone()
+        .Openai { model, .. } | .Google { model, .. } | .CodexCli { model, .. } | .ClaudeSdk { model, .. } | .AntigravityAcp { model, .. } | .GrokBuild { model, .. } => model.clone()
     }
 }
 
 pub fn Continuation.fingerprint(c: Continuation) -> Option<str> {
     match c {
         .Openai { request_fingerprint, .. } | .Google { request_fingerprint, .. } => .Some(request_fingerprint.clone())
-        .CodexCli { request_fingerprint, .. } | .ClaudeSdk { request_fingerprint, .. } | .AntigravityAcp { request_fingerprint, .. } => request_fingerprint.clone()
+        .CodexCli { request_fingerprint, .. } | .ClaudeSdk { request_fingerprint, .. } | .AntigravityAcp { request_fingerprint, .. } | .GrokBuild { request_fingerprint, .. } => request_fingerprint.clone()
     }
 }
 
 /// What a program knows besides the messages, if it can hear about changes.
 pub fn Continuation.told(c: Continuation) -> Option<Told> {
     match c {
-        .CodexCli { told, .. } | .ClaudeSdk { told, .. } => told.clone()
+        .CodexCli { told, .. } | .ClaudeSdk { told, .. } | .GrokBuild { told, .. } => told.clone()
         _ => .None
     }
 }

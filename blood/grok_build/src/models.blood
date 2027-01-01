@@ -1,0 +1,100 @@
+/// The models that an account has, and how to ask for one.
+namespace grok_build
+
+/// Grok Build picks a model itself. Its list may call this `default`.
+pub const AUTO: str = "auto"
+
+/// The names that models give their reasoning effort.
+priv const EFFORTS: [str; 3] = ["effort", "reasoning", "reasoning_effort"]
+
+/// A model as we list it.
+pub struct Model {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub efforts: Vec<str> = [],
+    pub effort: Option<str> = .None,
+}
+
+fn list_in(v: std.json.Value, key: str) -> Vec<std.json.Value> { loose.items_of(loose.value_at(v, key) ?? .Null) }
+
+fn is_on(v: std.json.Value, key: str) -> bool { loose.value_at(v, key) is .Some(.Bool { value: true }) }
+
+/// The models in the answer to `models/list`.
+pub fn models_of(answer: std.json.Value) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for entry in list_in(answer, "models") {
+        let raw = (loose.text_at(entry, "id") ?? "").trim().clone()
+        if raw == "" { continue }
+        let id = if raw == "default" { AUTO.clone() } else { raw }
+        if out.any({ m => m.id == id }) { continue }
+        let m = Model {
+            id: id.clone(), name: config_core.non_empty(loose.text_at(entry, "displayName") ?? "") ?? id,
+            description: config_core.non_empty(loose.text_at(entry, "description") ?? ""),
+        }
+        for p in list_in(entry, "parameters") {
+            let name = loose.text_at(p, "id") ?? ""
+            if !config_core.one_of(name, EFFORTS) { continue }
+            m.efforts = values_of(p)
+            m.effort = usual_value(entry, name)
+            break
+        }
+        out.push(m)
+    }
+    out
+}
+
+priv fn values_of(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in list_in(p, "values") { if loose.text_at(v, "value") is .Some(word) { out.push(word) } }
+    out
+}
+
+/// What the model's default variant has for the parameter `name`.
+priv fn usual_value(entry: std.json.Value, name: str) -> Option<str> {
+    for v in list_in(entry, "variants") {
+        if !is_on(v, "isDefault") { continue }
+        for p in list_in(v, "params") { if (loose.text_at(p, "id") ?? "") == name { return loose.text_at(p, "value") } }
+    }
+    .None
+}
+
+/// Whether asking for `model` needs the list of models first.
+pub fn needs_list(model: str) -> bool { model != AUTO && model != "" }
+
+/// The model of `request` as the SDK wants it. `answer` is what `models/list` said, or null.
+///
+/// Some plans refuse a model whose parameters are left out, so each gets the value of the default variant.
+pub fn selection(request: inference.StepRequest, answer: std.json.Value) -> std.json.Value {
+    let wanted = if request.model == "" { AUTO.clone() } else { request.model.clone() }
+    let found: Option<std.json.Value> = .None
+    for entry in list_in(answer, "models") {
+        let id = loose.text_at(entry, "id") ?? ""
+        if id == wanted || (wanted == AUTO && id == "default") {
+            found = .Some(entry.clone())
+            break
+        }
+    }
+    let params: Vec<std.json.Value> = []
+    if found is .Some(entry) {
+        let effort = request.word(.GrokBuild, ["reasoningEffort", "reasoning_effort"]) ?? ""
+        for p in list_in(entry, "parameters") {
+            let name = loose.text_at(p, "id") ?? ""
+            let values = values_of(p)
+            if name == "" || values.is_empty() { continue }
+            let value = usual_value(entry, name) ?? ""
+            if config_core.one_of(name, EFFORTS) && values.contains(effort) { value = effort.clone() }
+            if name == "optimize_for" && (!values.contains(value) || value == "default") {
+                value = if values.contains("balanced") { "balanced" } else { values[0].clone() }
+            }
+            if values.contains(value) { params.push(param(name, value)) }
+        }
+        wanted = loose.text_at(entry, "id") ?? wanted.clone()
+    } else if wanted == "auto-smart" {
+        params.push(param("optimize_for", "balanced"))
+    }
+    if params.is_empty() { return loose.object([("id", loose.text(wanted))]) }
+    loose.object([("id", loose.text(wanted)), ("params", loose.list(params))])
+}
+
+priv fn param(id: str, value: str) -> std.json.Value { loose.object([("id", loose.text(id)), ("value", loose.text(value))]) }

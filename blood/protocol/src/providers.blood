@@ -20,12 +20,13 @@ pub enum ProviderId {
     CodexCli,
     ClaudeSdk,
     AntigravityAcp,
+    GrokBuild,
 }
 
-/// Every provider, in the order of `config/providers.json`.
-pub const ALL_PROVIDERS: [ProviderId; 16] = [
+/// Every provider, in the order of `config/providers.json`, then those only this build has.
+pub const ALL_PROVIDERS: [ProviderId; 17] = [
     .Google, .Openai, .Anthropic, .Bedrock, .Baseten, .Together, .Fireworks, .Firepass,
-    .Nvidia, .Lmstudio, .Minimax, .OpencodeGo, .OpencodeZen, .CodexCli, .ClaudeSdk, .AntigravityAcp,
+    .Nvidia, .Lmstudio, .Minimax, .OpencodeGo, .OpencodeZen, .CodexCli, .ClaudeSdk, .AntigravityAcp, .GrokBuild,
 ]
 
 /// Zero-based index of `p` in [[ALL_PROVIDERS]]. Exhaustive so adding a [[ProviderId]] fails to
@@ -48,6 +49,7 @@ pub fn ProviderId.index(p: ProviderId) -> u64 {
         .CodexCli => 13,
         .ClaudeSdk => 14,
         .AntigravityAcp => 15,
+        .GrokBuild => 16,
     }
 }
 
@@ -70,6 +72,7 @@ pub fn ProviderId.text(p: ProviderId) -> str {
         .CodexCli => "codex-cli",
         .ClaudeSdk => "claude-sdk",
         .AntigravityAcp => "antigravity-acp",
+        .GrokBuild => "grok-build",
     }
 }
 
@@ -97,6 +100,7 @@ pub struct ProviderOptions {
     @wire.Json(name: "opencode-zen", optional) pub opencode_zen: Option<BedrockOptions>,
     @wire.Json(name: "claude-sdk", optional) pub claude_sdk: Option<BedrockOptions>,
     @wire.Json(name: "antigravity-acp", optional) pub antigravity_acp: Option<BedrockOptions>,
+    @wire.Json(name: "grok-build", optional) pub grok_build: Option<BedrockOptions>,
 }
 
 /// `cowork/provider/catalog/read`

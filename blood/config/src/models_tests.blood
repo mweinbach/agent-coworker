@@ -59,6 +59,11 @@ test "every default and title model has a file in config/models" {
         for spec in specs.all() {
             // LM Studio's models are the user's.
             if spec.discovery == .Local { continue }
+            // Grok Build's models come from its SDK, and its default is built in.
+            if spec.id is .GrokBuild {
+                assert registry.default_for(specs, spec.id).id == spec.default_model
+                continue
+            }
             assert ids.contains(model_ref(spec.id, spec.default_model))
             if spec.title_model is .Some(title) { assert ids.contains(model_ref(spec.id, title)) }
             assert !registry.default_for(specs, spec.id).origin.catalog_only

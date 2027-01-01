@@ -112,7 +112,7 @@ priv fn claude_run(script: str, asked: inference.StepRequest, profile: Option<st
 }
 
 /// Cancels `token` once the file `stop` is there, unless the turn is over before.
-priv fn cancel_once(stop: str, token: std.tasks.CancelToken, over: std.sync.WaitFlag) needs { std.sys.Fs, std.tasks.Tasks } {
+fn cancel_once(stop: str, token: std.tasks.CancelToken, over: std.sync.WaitFlag) needs { std.sys.Fs, std.tasks.Tasks } {
     while !over.wait_timeout(5_000_000) {
         if std.sys.Fs.exists(stop) ?? false { return token.cancel() }
     }

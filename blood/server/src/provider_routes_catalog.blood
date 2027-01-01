@@ -47,7 +47,7 @@ fn profile_catalog(
             if (only ?? p) != p || !provider_can_call(home, profile, p) { continue }
             if p == .Lmstudio { continue }
             if p == .Bedrock && !harness.has_bedrock_login(saved) { continue }
-            let is_program = p is .ClaudeSdk | .CodexCli | .AntigravityAcp
+            let is_program = p is .ClaudeSdk | .CodexCli | .AntigravityAcp | .GrokBuild
             if is_program && !has_program(commands, p) { continue }
             let question = providers.ModelsQuestion {
                 refresh: true, only: .Some(p), programs: commands.clone(), own_logins: own.clone(),
@@ -94,7 +94,7 @@ fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogE
     if harness.enabled(home, .Lmstudio) && (try profile_catalog(home, profile, paths, specs, id, .Some(.Lmstudio), true, .None)) is .Ok(event) {
         asked = event.connected.contains("lmstudio")
     }
-    for p in [protocol.ProviderId.ClaudeSdk, protocol.ProviderId.CodexCli, protocol.ProviderId.AntigravityAcp] {
+    for p in [protocol.ProviderId.ClaudeSdk, protocol.ProviderId.CodexCli, protocol.ProviderId.AntigravityAcp, protocol.ProviderId.GrokBuild] {
         if std.tasks.scope_cancelled() { return .None }
         if !provider_can_call(home, profile, p) || !has_program(profile.programs, p) { continue }
         if (try profile_catalog(home, profile, paths, specs, id, .Some(p), true, .None)).is_ok() { asked = true }
@@ -152,7 +152,7 @@ fn profile_status(
     }
     let rows = sign_in.statuses(specs, facts)
     for row in mut rows {
-        if row.provider == .CodexCli && ProviderLogins.pending(id) {
+        if (row.provider == .CodexCli && ProviderLogins.pending(id)) || (row.provider == .GrokBuild && ProviderLogins.grok_pending(id)) {
             row.mode = .OauthPending
             row.message = "Complete sign-in in your browser."
             row.method_id = .Some("oauth_cli")

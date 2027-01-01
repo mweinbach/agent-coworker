@@ -50,7 +50,7 @@ fn with_downloads(env: std.sys.EnvMap) -> std.sys.EnvMap {
 }
 
 priv fn agent_name(id: protocol.ProviderId) -> str {
-    match id { .ClaudeSdk => "Claude Code", .CodexCli => "Codex", _ => "Antigravity" }
+    match id { .ClaudeSdk => "Claude Code", .CodexCli => "Codex", .GrokBuild => "Grok Build", _ => "Antigravity" }
 }
 
 fn has_program(p: providers.Programs, id: protocol.ProviderId) -> bool {
@@ -58,13 +58,14 @@ fn has_program(p: providers.Programs, id: protocol.ProviderId) -> bool {
         .ClaudeSdk => p.claude.is_some()
         .CodexCli => p.codex.is_some()
         .AntigravityAcp => p.antigravity.is_some()
+        .GrokBuild => p.grok.is_some()
         _ => false
     }
 }
 
 /// The finder, if it's up to us to get the program of this provider.
 priv fn finder_for(home: harness.Home, id: protocol.ProviderId) -> Option<AgentFinder> needs { RuntimeSettings } {
-    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp) { return .None }
+    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .GrokBuild) { return .None }
     let .Some(profile) = home.profile else { return .None }
     if !profile.runtime_updates || !provider_can_call(home,profile,id) || has_program(profile.programs,id) { return .None }
     RuntimeSettings.finder()
@@ -72,7 +73,7 @@ priv fn finder_for(home: harness.Home, id: protocol.ProviderId) -> Option<AgentF
 
 /// Whether a link could make the installer write outside Cowork's home.
 priv fn installs_at_home(root: str, id: protocol.ProviderId) -> bool needs { std.sys.Fs } {
-    let dir = config.join(root,if id is .ClaudeSdk { "claude-sdk" } else { "antigravity-acp" })
+    let dir = config.join(root,if id is .ClaudeSdk | .GrokBuild { id.text() } else { "antigravity-acp" })
     for name in ["current", "versions", "manifests", ".staging"] {
         if !config.is_confined_below(root,config.join(dir,name)) { return false }
     }
@@ -89,6 +90,7 @@ fn with_found_programs(home: harness.Home) -> harness.Home needs { RuntimeSettin
     if found.claude is .Some(c) && provider_can_call(home,profile,.ClaudeSdk) && trusted_program(home,c.command) { more.claude = .Some(c.clone()) }
     if found.codex is .Some(c) && provider_can_call(home,profile,.CodexCli) && trusted_program(home,c.command) { more.codex = .Some(c.clone()) }
     if found.antigravity is .Some(a) && provider_can_call(home,profile,.AntigravityAcp) && trusted_program(home,a.command) { more.antigravity = .Some(a.clone()) }
+    if found.grok is .Some(g) && provider_can_call(home,profile,.GrokBuild) && trusted_program(home,g.command) { more.grok = .Some(g.clone()) }
     add_programs(mut profile,more)
     out.profile = .Some(profile)
     bind_program_workspace(mut out)
@@ -120,6 +122,7 @@ priv fn get_program(home: harness.Home, id: protocol.ProviderId, finder: AgentFi
         match id {
             .ClaudeSdk => agent_runtimes.ready_claude(finder.setup,finder.env,finder.off_limits,mut known)?
             .CodexCli => agent_runtimes.ready_codex(finder.setup,finder.env,finder.off_limits,mut known)?
+            .GrokBuild => agent_runtimes.ready_grok_build(finder.setup,finder.env,finder.off_limits,mut known)?
             _ => agent_runtimes.ready_antigravity(finder.setup,finder.env,finder.off_limits,mut known)?
         }
     } catch {
@@ -127,6 +130,10 @@ priv fn get_program(home: harness.Home, id: protocol.ProviderId, finder: AgentFi
             if e.kind is .Aborted { fail harness.invalid("Turn interrupted.") }
             // How to install Codex. The others can name addresses and folders.
             if id is .CodexCli { fail harness.invalid(e.message) }
+            if id is .GrokBuild {
+                if e.message == agent_runtimes.no_node() { fail harness.invalid(e.message) }
+                fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not download the Grok Build SDK. Check the connection and try again.")
+            }
             fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not download ${agent_name(id)}. Check the connection and try again, or install it on this computer.")
         }
     }
@@ -165,6 +172,7 @@ priv fn agent_status(home: harness.Home, id: protocol.ProviderId, action: Runtim
             match id {
                 .ClaudeSdk => { let _ = agent_runtimes.update_claude(setup,env,roots,mut known,force)? }
                 .AntigravityAcp => { let _ = agent_runtimes.update_antigravity(setup,env,roots,mut known,force)? }
+                .GrokBuild => { let _ = agent_runtimes.ready_grok_build(setup,env,roots,mut known)? }
                 _ => {}
             }
         }
@@ -177,6 +185,7 @@ priv fn agent_status(home: harness.Home, id: protocol.ProviderId, action: Runtim
     let status = match id {
         .ClaudeSdk => agent_runtimes.claude_status(setup,env,roots,mut known)
         .CodexCli => agent_runtimes.codex_status(setup,env,roots,mut known)
+        .GrokBuild => agent_runtimes.grok_build_status(setup,env,roots,mut known)
         _ => agent_runtimes.antigravity_status(setup,env,roots,mut known)
     }
     // It's there, so this downloads nothing big. A new version replaces the one from before.
@@ -196,7 +205,8 @@ priv fn public_status(id: protocol.ProviderId, status: protocol.CodexStatus, act
     if status.available {
         out.message = if status.source is .System { "Using the $name that is installed on this computer." } else { "Using $name, which Cowork keeps up to date." }
         if status.source is .System && action is .Update { .. } { out.message = "$name is installed on this computer. Update it there." }
-    } else if !(id is .CodexCli) { out.message = "Cowork downloads $name before its first turn." }
+    } else if id is .GrokBuild && status.message == agent_runtimes.no_node() { out.message = agent_runtimes.no_node() }
+    else if !(id is .CodexCli) { out.message = "Cowork downloads $name before its first turn." }
     out
 }
 
@@ -232,7 +242,7 @@ priv fn keep_lists(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Cli
 }
 
 priv fn find_programs(home: harness.Home) needs { ProviderEffects, RuntimeSettings } {
-    for id in [protocol.ProviderId.ClaudeSdk,protocol.ProviderId.CodexCli,protocol.ProviderId.AntigravityAcp] {
+    for id in [protocol.ProviderId.ClaudeSdk,protocol.ProviderId.CodexCli,protocol.ProviderId.AntigravityAcp,protocol.ProviderId.GrokBuild] {
         if std.tasks.scope_cancelled() { return }
         let .Some(finder) = finder_for(home,id) else { continue }
         // One that fails now is looked for again before its first turn, which says why.
@@ -270,7 +280,10 @@ priv fn try_runtime() -> bool needs { RuntimeIoWithoutHost, RuntimeSettings } {
     let error: Option<str> = .None
     let got = provide { StartupNews } { try runtimes.ready(RuntimeSettings.setup()) }
     match move got {
-        .Ok(lease) => lease.release()
+        .Ok(lease) => {
+            RuntimeSettings.keep_node(lease.runtime.node)
+            lease.release()
+        }
         .Err(e) => if !(e.kind is .Disabled | .NetworkDisabled | .Stopped) { error = .Some("Cowork could not prepare its runtime. Shell commands use the programs of this computer until it can.") }
     }
     RuntimeSettings.keep_startup(settled(error))
@@ -298,4 +311,27 @@ priv fn learn_google(home: harness.Home) needs { ProviderEffects, RuntimeSetting
     defer aws.wipe()
     let event = providers.saved_models(source,Set.new(),mut aws)
     let _ = providers.probe_google_models(source,providers.google_models_to_probe(source,event,false))
+}
+
+/// Signing in to Grok Build, or listing its models with a key, needs its SDK before any turn. A failure to get it for a
+/// list leaves the models that are known.
+fn with_grok_for(home: harness.Home, request: protocol.Request) -> harness.Home needs { ProviderEffects, RuntimeSettings } fails { protocol.Fault } {
+    let now = with_found_programs(home)
+    if finder_for(now,.GrokBuild).is_none() { return now }
+    let .Some(profile) = now.profile else { return now }
+    let .Some(paths) = profile.paths else { return now }
+    match request {
+        .ProviderAuthAuthorize(p) => if p.provider is .GrokBuild && p.method_id == "oauth_cli" {
+            provider_store(now,paths,p.cwd)?
+            return with_agent_program(now,.GrokBuild)?
+        }
+        .ProviderCatalogRead(p) => if p.refresh == .Some(true) && (p.provider ?? .GrokBuild) == .GrokBuild {
+            if (try provider_store(now,paths,p.cwd)).is_err() { return now }
+            if (try private_connections(paths)) is .Ok(saved) && saved.api_key(.GrokBuild).is_some() {
+                return with_agent_program(now,.GrokBuild) catch { protocol.Fault { .. } => now.clone() }
+            }
+        }
+        _ => {}
+    }
+    now
 }

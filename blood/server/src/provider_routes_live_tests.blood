@@ -730,3 +730,60 @@ test "connection errors carry neither values nor a file path and hostile method 
         }
     }
 }
+
+priv const GROK_BRIDGE: str = r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$seq" "$1"; }
+while IFS= read -r line; do
+  seq=${line#*\"id\":}; seq=${seq%%,*}
+  case "$line" in
+    *auth/login*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"auth/url","params":{"url":"https://cursor.com/loginDeepControl"}}'
+      answer '{"apiKey":"fictional-grok-key","email":"a@b.example"}' ;;
+    *models/list*) answer '{"models":[{"id":"default","displayName":"Auto"},{"id":"grok-9","displayName":"Grok 9"}]}' ;;
+  esac
+done
+"#
+
+test "Grok Build signs in, lists its models and signs out without showing its key" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-grok")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let login = r#"{"provider":"grok-build","methodId":"oauth_cli"}"#
+            assert (try setting(home, "auth/authorize", login)).is_err()
+            let .Some(programs) = launched_program(.GrokBuild, "/bin/sh", ["-c", GROK_BRIDGE.clone()], home.root, "1", std.sys.EnvMap.empty()) else { assert false; return }
+            home.profile = .Some(harness.Profile { paths: .Some(paths.clone()), programs, enabled: [.GrokBuild] })
+            bind_program_workspace(mut home)
+            assert home.profile is .Some(p) && p.programs.grok is .Some(g) && g.cwd == home.cwd
+
+            let .ProviderAuthAuthorize(start) = setting(home, "auth/authorize", login)? else { assert false; return }
+            let .ProviderAuthChallenge { challenge, .. } = start.event else { assert false; return }
+            assert challenge.url == .Some("https://cursor.com/loginDeepControl")
+            let at = protocol.ProviderId.GrokBuild.index()
+            let .ProviderStatusRefresh(waiting) = setting(home, "status/refresh", "{}")? else { assert false; return }
+            assert waiting.event.providers[at].mode == .OauthPending
+            let other = protocol.ProviderAuthCallbackParams { provider: .GrokBuild, method_id: "oauth_cli", cwd: .None, code: .None }
+            assert (try provider_route(home, .ProviderAuthCallback(other), "another-workspace")).is_err()
+            let .ProviderAuthCallback(answer) = setting(home, "auth/callback", login)? else { assert false; return }
+            assert answer.event.ok && answer.event.mode == .Some(.Oauth)
+            assert !wire.encode<protocol.ProviderAuthResult>(answer).contains("fictional-grok-key")
+            assert (try setting(home, "auth/callback", login)).is_err()
+            assert config.read_connections(paths)?.api_key(.GrokBuild) == .Some("fictional-grok-key")
+
+            let .ProviderStatusRefresh(rows) = setting(home, "status/refresh", "{}")? else { assert false; return }
+            assert rows.event.providers[at].authorized && rows.event.providers[at].mode == .Oauth
+            assert !wire.encode<protocol.ProviderStatusRefreshResult>(rows).contains("fictional-grok-key")
+            let .ProviderCatalogRead(list) = setting(home, "catalog/read", r#"{"provider":"grok-build","refresh":true}"#)? else { assert false; return }
+            assert list.event.connected.contains("grok-build")
+            for e in list.event.all { if e.id == .GrokBuild { assert [m.id.clone() for m in e.models] == ["auto", "grok-9"] } }
+
+            let _ = setting(home, "auth/authorize", login)?
+            let .ProviderAuthLogout(out) = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)? else { assert false; return }
+            assert out.event.ok && (try setting(home, "auth/callback", login)).is_err()
+            assert config.read_connections(paths)?.api_key(.GrokBuild).is_none()
+        }
+    }
+}

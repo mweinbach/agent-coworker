@@ -1,0 +1,150 @@
+/// What a run says while it goes on, and what it comes to.
+namespace grok_build
+
+pub struct Reader {
+    priv request: inference.StepRequest,
+    priv prompt: str,
+    priv agent: str,
+    priv went_on: bool,
+    priv texts: Vec<str> = [],
+    priv thoughts: Vec<str> = [],
+    /// The text or thought that is still coming.
+    priv open: str = "",
+    priv kind: Open = .Nothing,
+    priv calls: u64 = 0,
+    priv used: Vec<protocol.TurnUsage> = [],
+    priv done: Option<std.json.Value> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Open { Nothing, Text, Thought }
+
+pub fn Reader.new(request: inference.StepRequest, prompt: str, agent: str, resume: Option<Resume>) -> Reader {
+    Reader { request: request.clone(), prompt: prompt.clone(), agent: agent.clone(), went_on: resume.is_some() }
+}
+
+/// Takes a notice of the bridge. True if the run is over.
+pub fn Reader.add(mut r: Reader, method: str, params: std.json.Value, mut out: Vec<inference.StreamEvent>) -> bool
+    fails { inference.CallError } {
+    if method == "run/done" {
+        r.end(params, mut out)?
+        return true
+    }
+    if method != "run/update" { return false }
+    match loose.text_at(params, "type") ?? "" {
+        "text-delta" => r.more(.Text, loose.text_at(params, "text") ?? "", mut out)
+        "thinking-delta" => r.more(.Thought, loose.text_at(params, "text") ?? "", mut out)
+        "thinking-completed" => if r.kind == .Thought { r.close(mut out) }
+        "model-call-completed" => if loose.value_at(params, "usage") is .Some(u) { r.used.push(usage_of(u)) }
+        _ => {}
+    }
+    false
+}
+
+priv fn Reader.stream(r: Reader) -> str { "grok-thought-${r.thoughts.len()}" }
+
+priv fn Reader.more(mut r: Reader, kind: Open, delta: str, mut out: Vec<inference.StreamEvent>) {
+    if delta == "" { return }
+    if r.kind != kind {
+        r.close(mut out)
+        r.kind = kind
+        if kind == .Text { out.push(.TextStart { block_index: r.texts.len() }) } else { out.push(.ThinkingStart { stream_id: r.stream(), mode: .Summary }) }
+    }
+    r.open.push(delta)
+    if kind == .Text { out.push(.TextDelta { block_index: r.texts.len(), delta: delta.clone() }) } else {
+        out.push(.ThinkingDelta { stream_id: r.stream(), mode: .Summary, delta: delta.clone() })
+    }
+}
+
+priv fn Reader.close(mut r: Reader, mut out: Vec<inference.StreamEvent>) {
+    let text = std.mem.take(mut r.open)
+    match r.kind {
+        .Nothing => {}
+        .Text => {
+            out.push(.TextEnd { block_index: r.texts.len(), text: text.clone() })
+            r.texts.push(text)
+        }
+        .Thought => {
+            out.push(.ThinkingEnd { stream_id: r.stream(), mode: .Summary, text: text.clone() })
+            r.thoughts.push(text)
+        }
+    }
+    r.kind = .Nothing
+}
+
+/// Shows that a tool begins. Returns the key for its result.
+pub fn Reader.calls_tool(mut r: Reader, call: ToolCall, mut out: Vec<inference.StreamEvent>) -> str {
+    r.close(mut out)
+    r.calls += 1
+    let key = "grok-${r.request.turn_id}-${r.calls}"
+    let args = config_core.object_of(call.args) ?? Map.new()
+    out.push(.ToolCallStart { key: key.clone(), name: call.name.clone(), initial_args: .Some(args.clone()) })
+    out.push(.ToolCallEnd { key: key.clone(), name: call.name.clone(), arguments: .Some(args) })
+    key
+}
+
+priv fn Reader.end(mut r: Reader, done: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    r.close(mut out)
+    r.done = .Some(done.clone())
+    let status = loose.text_at(done, "status") ?? ""
+    if status == "cancelled" { fail inference.CallError.aborted() }
+    if status != "finished" {
+        let e = loose.value_at(done, "error") ?? .Null
+        let said = loose.text_at(e, "message") ?? "${PROGRAM} ended the run with status \"${status}\"."
+        fail explained(inference.CallError.in_stream(loose.text_at(e, "code") ?? "", said), r.request.api_key ?? "")
+    }
+    if r.texts.is_empty() {
+        r.more(.Text, loose.text_at(done, "result") ?? "", mut out)
+        r.close(mut out)
+    }
+}
+
+pub fn Reader.requests(r: Reader) -> Vec<protocol.TurnUsage> { r.used.clone() }
+
+/// How the next turn can go on if this one has no end.
+pub fn Reader.left(r: Reader, now: str) -> inference.Continuation { continuation_after(r.request, r.prompt, .None, r.agent, now) }
+
+pub fn Reader.finish(r: Reader, id: str, now: str) -> inference.StepResult fails { inference.CallError } {
+    let .Some(done) = r.done else { fail inference.CallError { message: "${PROGRAM} ended before it was done." } }
+    let content: Vec<inference.ContentBlock> = []
+    if !r.thoughts.is_empty() { content.push(.Thinking { text: std.text.join(r.thoughts, "\n\n") }) }
+    if !r.texts.is_empty() { content.push(.Text { text: std.text.join(r.texts, "\n\n") }) }
+    let message = inference.Message {
+        id: id.clone(), role: .Assistant, content, provider: .Some("grok-build"), api: .Some("grok-build"), model: .Some(r.request.model.clone()),
+        stop_reason: .Some(.Stop), created_at: now.clone(),
+    }
+    let usage = if loose.value_at(done, "usage") is .Some(u) { usage_of(u) } else { sum_of(r.used) }
+    let next = continuation_after(r.request, r.prompt, .Some(message.clone()), r.agent, now)
+    inference.StepResult {
+        message, usage, requests: r.used.clone(), went_on: .Some(r.went_on), continuation: .Some(next), notes: r.request.notes.clone(),
+    }
+}
+
+/// The SDK counts cached tokens as part of the input, as we do.
+fn usage_of(u: std.json.Value) -> protocol.TurnUsage {
+    let input = loose.count_at(u, "inputTokens") ?? 0
+    let output = loose.count_at(u, "outputTokens") ?? 0
+    protocol.TurnUsage {
+        prompt_tokens: input, completion_tokens: output, total_tokens: input.saturating_add(output),
+        cached_prompt_tokens: loose.count_at(u, "cacheReadTokens"), cache_write_prompt_tokens: loose.count_at(u, "cacheWriteTokens"),
+        reasoning_output_tokens: loose.count_at(u, "reasoningTokens"),
+    }
+}
+
+priv fn sum_of(all: Vec<protocol.TurnUsage>) -> protocol.TurnUsage {
+    let out = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    for u in all {
+        out.prompt_tokens = out.prompt_tokens.saturating_add(u.prompt_tokens)
+        out.completion_tokens = out.completion_tokens.saturating_add(u.completion_tokens)
+        out.total_tokens = out.total_tokens.saturating_add(u.total_tokens)
+        out.cached_prompt_tokens = plus(out.cached_prompt_tokens, u.cached_prompt_tokens)
+        out.cache_write_prompt_tokens = plus(out.cache_write_prompt_tokens, u.cache_write_prompt_tokens)
+        out.reasoning_output_tokens = plus(out.reasoning_output_tokens, u.reasoning_output_tokens)
+    }
+    out
+}
+
+priv fn plus(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(more) = b else { return a }
+    .Some((a ?? 0).saturating_add(more))
+}

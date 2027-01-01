@@ -1,0 +1,158 @@
+/// A step with the Grok Build SDK, which is a whole turn. See `grok_build`.
+namespace providers
+
+/// What it takes to start the SDK's bridge. [[Programs.ready]] makes one.
+pub struct GrokBuild {
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// Our environment. The SDK only gets a few harmless variables of it.
+    pub env: std.sys.EnvMap,
+    /// `~/.cowork`, where the SDK keeps its conversations.
+    pub home: str,
+    /// Where it works.
+    pub cwd: str,
+}
+
+/// The SDK asks Grok Build's servers before it answers.
+priv const GROK_CALL_MS: u64 = 60_000
+
+fn GrokBuild.start(how: GrokBuild) -> agent_program.Peer needs { std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let env = agent_runtimes.grok_build_env(how.home, how.env)?
+    // Not in the workspace, where Node.js could find settings of a repository.
+    agent_program.Peer.start(agent_program.Launch {
+        name: grok_build.PROGRAM.clone(), command: how.command.clone(), args: how.args.clone(), cwd: agent_runtimes.grok_build_home(how.home), env,
+    }, true)?
+}
+
+priv fn grok_call(mut peer: agent_program.Peer, method: str, params: std.json.Value, key: str) -> std.json.Value
+    needs { std.sys.Clock } fails { inference.CallError } {
+    peer.call(method, params, GROK_CALL_MS) catch { e => fail grok_build.explained(e, key) }
+}
+
+fn grok_build_step(spec: config_core.ProviderSpec, how: GrokBuild, request: inference.StepRequest) -> inference.StepResult
+    needs { inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let .Some(key) = key_for(spec, request, "authorization")? else {
+        fail inference.CallError { message: "Sign in to ${grok_build.PROGRAM} in Settings first.", status: .Some(401) }
+    }
+    let cwd = working_dir(request, how.cwd)?
+    let left: std.sync.Mutex<Option<agent_program.Leftover>> = std.sync.Mutex.new(.None)
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_grok(how, key, cwd, request, left, mut gate) }
+    let rest = std.sync.Mutex.into_inner(move left)
+    if answer is .Err(_) && rest is .Some(r) { agent_program.RunningTurn.broke_off(r) }
+    answer?
+}
+
+priv fn ask_grok(
+    how: GrokBuild, key: str, cwd: str, request: inference.StepRequest, left: std.sync.Mutex<Option<agent_program.Leftover>>, mut gate: inference.Gate,
+) -> inference.StepResult
+    needs { inference.StreamOutput, agent_program.HostTools, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let peer = how.start()?
+    // Closing its input cancels a run that is still going.
+    defer peer.close()
+    let list: std.json.Value = .Null
+    if grok_build.needs_list(request.model) {
+        match (try peer.call("models/list", grok_build.models_params(key), GROK_CALL_MS)) {
+            .Ok(found) => list = found
+            // Without the list the SDK still takes the model's id.
+            .Err(e) => if grok_build.refused_key(e) || e.kind is .Aborted { fail grok_build.explained(e, key) }
+        }
+    }
+    let model = grok_build.selection(request, list)
+    let tools = grok_build.offered_tools(request)
+    let prompt = grok_build.instructions(request)
+    let place = grok_build.Place { cwd: cwd.clone(), state: agent_runtimes.grok_build_state(how.home) }
+    let resume = grok_build.resume_from(request, prompt)
+    let agent = ""
+    if resume is .Some(r) {
+        match (try peer.call("agent/open", grok_build.open_params(key, .Some(r.agent.clone()), model, tools, place), GROK_CALL_MS)) {
+            .Ok(opened) => agent = grok_build.agent_of(opened)?
+            .Err(e) => {
+                if !grok_build.is_forgotten(e) { fail grok_build.explained(e, key) }
+                resume = .None
+            }
+        }
+    }
+    if resume.is_none() { agent = grok_build.agent_of(grok_call(mut peer, "agent/open", grok_build.open_params(key, .None, model, tools, place), key)?)? }
+    let _ = grok_call(mut peer, "run/start", grok_build.start_params(grok_build.message(request, prompt, resume), model, resume), key)?
+    let reader = grok_build.Reader.new(request, prompt, agent, resume)
+    let followed = try follow_grok(mut peer, tools, mut reader, mut gate)
+    let now = config_core.iso_millis(std.sys.Clock.wall())
+    if followed is .Err(e) {
+        let rest = agent_program.Leftover { continuation: .Some(reader.left(now)), requests: reader.requests(), went_on: resume.is_some() }
+        left.with { mut l => l = .Some(rest) }
+        fail e
+    }
+    reader.finish(message_id()?, now)?
+}
+
+priv struct GrokCall { id: std.json.Value, key: str, call: grok_build.ToolCall }
+
+/// Goes on until the run is over. Tools run beside this, so several can run at once.
+priv fn follow_grok(mut peer: agent_program.Peer, tools: Vec<inference.ToolDefinition>, mut reader: grok_build.Reader, mut gate: inference.Gate)
+    needs { inference.StreamOutput, agent_program.HostTools, std.tasks.Tasks } fails { inference.CallError } {
+    let outbox = agent_program.Outbox.new(true)
+    defer outbox.close()
+    let calls: std.sync.Channel<GrokCall> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move calls)
+    let results: std.sync.Channel<inference.StreamEvent> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move results)
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer { running.drain_with { move t => t.cancel() } }
+        loop {
+            let next = peer.next(outbox)?
+            let found: Vec<inference.StreamEvent> = []
+            results.drain(mut found)
+            let over = false
+            match next {
+                .None | .Some(.Reply { .. }) => {}
+                .Some(.Notice { method, params }) => {
+                    let heard = try reader.add(method, params, mut found)
+                    // What came before an error counts too.
+                    for f in std.mem.take(mut found) { gate.send(f) }
+                    over = heard?
+                }
+                .Some(.Call { id, method, params }) => {
+                    if grok_build.tool_call(tools, method, params) is .Some(call) {
+                        let key = reader.calls_tool(call, mut found)
+                        let _ = calls.try_send(GrokCall { id, key, call })
+                        running.push(fork { run_grok_tool(calls, results, outbox) })
+                    } else {
+                        outbox.answer(id, grok_build.tool_failure([grok_build.text_item("This tool isn't available in this turn.")]))
+                    }
+                }
+            }
+            for f in found { gate.send(f) }
+            if over { break }
+        }
+    }
+}
+
+priv fn run_grok_tool(calls: std.sync.Channel<GrokCall>, results: std.sync.Channel<inference.StreamEvent>, outbox: agent_program.Outbox)
+    needs { agent_program.HostTools } {
+    let .Ok(GrokCall { id, key, call }) = calls.try_recv() else { return }
+    let out = agent_program.HostTools.run(call.name, call.args, false)
+    if std.tasks.scope_cancelled() { return }
+    let _ = results.try_send(.ToolResult { key, name: call.name.clone(), result: grok_build.shown_result(out.parts), is_error: out.is_error })
+    let items = out.items({ t => grok_build.text_item(t) }, { mime, data => grok_build.image_item(mime, data) })
+    outbox.answer(id, if out.is_error { grok_build.tool_failure(items) } else { grok_build.tool_answer(items) })
+}
+
+/// The models that the account of `key` has.
+fn list_grok(how: GrokBuild, key: str) -> Vec<config.CachedModel> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let peer = how.start()?
+    defer peer.close()
+    let answer = peer.call("models/list", grok_build.models_params(key), GROK_CALL_MS) catch {
+        e => {
+            if grok_build.refused_key(e) { fail inference.CallError.http(401, "grok-build model list failed: HTTP 401", Map.new()) }
+            fail grok_build.explained(e, key)
+        }
+    }
+    let out: Vec<config.CachedModel> = []
+    for m in grok_build.models_of(answer) {
+        out.push(model_catalog.grok_model(m.id, m.name, m.description, m.efforts, m.effort))
+    }
+    out
+}

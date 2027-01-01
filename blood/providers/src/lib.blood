@@ -2,7 +2,8 @@
 ///
 /// So far it has OpenAI, Anthropic, Google, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
 /// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity, Claude
-/// Code and Codex are there too, which are programs that run on this computer.
+/// Code and Codex are there too, which are programs that run on this computer, and so is Grok Build through its SDK.
+/// [[GrokLogin]] signs in to that.
 ///
 /// Different from Rust on purpose:
 /// - A key that can't be in a header fails with a message that doesn't come from a library.
@@ -50,7 +51,7 @@ namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
 /// `programs` are for the providers that are one, see [[Programs.ready]]. They use `agent_program.HostTools` to run Cowork's
-/// tools and to ask for permission. Only Codex uses `agent_program.RunningTurn` and [[CodexServers]]. A step with a
+/// tools and to ask for permission. Only Codex and Grok Build use `agent_program.RunningTurn`, and only Codex [[CodexServers]]. A step with a
 /// program is a whole turn, so `request.policy` should give it no time limit.
 ///
 /// `request.api_key` has to be there already if the provider needs one. `catalog` says what the models can do.
@@ -107,6 +108,10 @@ priv fn step_of(
     if spec.id == .CodexCli {
         let .Some(codex) = programs.codex else { fail inference.CallError { message: "Codex isn't installed." } }
         return codex_step(codex, request)?
+    }
+    if spec.id == .GrokBuild {
+        let .Some(how) = programs.grok else { fail inference.CallError { message: "The Grok Build SDK isn't installed." } }
+        return grok_build_step(spec, how, request)?
     }
     fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }
 }

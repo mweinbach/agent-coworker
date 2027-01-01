@@ -45,7 +45,7 @@ fn computer_aws(all: std.sys.EnvMap, user_env: std.sys.EnvMap) -> providers.AwsL
 fn select_program(mut args: Args, value: str) -> bool {
     let .Ok(pair) = try value.split_once("=") else { return false }
     let .Some(id) = protocol.ProviderId.parse(pair.before) else { return false }
-    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .Lmstudio) || args.programs.contains(id) { return false }
+    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .GrokBuild | .Lmstudio) || args.programs.contains(id) { return false }
     let path = pair.after
     if path.len() > 4096 || path.contains("\0") || !host_path.is_abs(path) { return false }
     args.programs.insert(id,path.clone())
@@ -113,6 +113,15 @@ fn launched_program(id: protocol.ProviderId, command: str, args: Vec<str>, home:
                 command: command.clone(), args: args.clone(), home: home.clone(), cwd: home.clone(), version: version.clone(), env,
             }) })
         }
+        .GrokBuild => {
+            if !config.is_confined_below(home,agent_runtimes.grok_build_state(home)) { return .None }
+            // The SDK only reaches Grok Build's servers, so it follows the user's proxy.
+            let reached = with_proxies(env,ours)
+            for name in ["TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"] {
+                if ours.get(name) is .Some(value) { reached = runtime_core.with(reached,name,value) }
+            }
+            .Some(providers.Programs { grok: .Some(providers.GrokBuild { command: command.clone(), args: args.clone(), home: home.clone(), cwd: home.clone(), env: reached }) })
+        }
         _ => .None
     }
 }
@@ -122,6 +131,7 @@ fn add_programs(mut profile: harness.Profile, more: providers.Programs) {
     if profile.programs.claude.is_none() { profile.programs.claude = more.claude.clone() }
     if profile.programs.codex.is_none() { profile.programs.codex = more.codex.clone() }
     if profile.programs.antigravity.is_none() { profile.programs.antigravity = more.antigravity.clone() }
+    if profile.programs.grok.is_none() { profile.programs.grok = more.grok.clone() }
 }
 
 fn configure_programs(mut listener: harness.Home, args: Args, roots: Roots, dirs: config.CoworkPaths, version: str) -> bool needs { std.sys.Fs } {
@@ -156,6 +166,10 @@ fn bind_program_workspace(mut home: harness.Home) {
     if std.mem.replace(mut profile.programs.antigravity,.None) is .Some(a) {
         a.cwd = home.cwd.clone()
         profile.programs.antigravity = .Some(a)
+    }
+    if std.mem.replace(mut profile.programs.grok,.None) is .Some(g) {
+        g.cwd = home.cwd.clone()
+        profile.programs.grok = .Some(g)
     }
     home.profile = .Some(profile)
 }

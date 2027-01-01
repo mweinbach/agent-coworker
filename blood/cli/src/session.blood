@@ -68,7 +68,7 @@ fn Repl.begin(mut s: Repl, w: client.Worker, method: str, params: std.json.Value
 
 fn Repl.call(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) -> std.json.Value needs { Rpc } fails { Error } {
     let id = s.begin(w,method,params)?
-    let budget: u64 = if method == "cowork/provider/auth/callback" { 330_000 } else { 30_000 }
+    let budget: u64 = if method == "cowork/provider/auth/callback" { 330_000 } else if method == "cowork/provider/auth/authorize" { 180_000 } else { 30_000 }
     let start = std.sys.Clock.now()
     let held = s.hold_interrupts()
     defer let_go(move held)

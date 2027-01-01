@@ -55,12 +55,12 @@ fn is_retired(id: str) -> bool { id == "baseten" }
 /// The guide for new users leaves out Bedrock, which needs a whole form. Settings has it.
 priv fn State.setup_lists(s: State, id: str) -> bool { may_allow(id) && (id != "bedrock" || s.setup.return_page.is_some()) }
 
-// Only the provider’s primary key and Codex's supported browser flow belong
+// Only the provider’s primary key and the supported browser flows belong
 // here. An optional tool key cannot connect a model.
 priv fn SetupModels.offers(m: SetupModels, id: str, choice: SignIn) -> bool {
     if !m.grants.settings || !m.enabled(id) || id is "claude-sdk" | "lmstudio" { return false }
     if choice.api { return choice.method == "api_key" && choice.fields.is_empty() }
-    id == "codex-cli" && choice.method == "oauth_cli"
+    id is "codex-cli" | "grok-build" && choice.method == "oauth_cli"
 }
 
 priv fn State.setup_online(s: State) -> bool {
@@ -225,7 +225,7 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
             // CLI sign-in completes in the client. No browser code or subscription
             // credential is read from a file or accepted by the onboarding UI.
             if action is .FinishClientLogin && s.setup_models.grants.settings && s.setup_models.enabled(c.provider)
-                && c.provider == "codex-cli" && c.method == "oauth_cli" && c.url == "" {
+                && c.method == "oauth_cli" && ((c.provider == "codex-cli" && c.url == "") || (c.provider == "grok-build" && c.url != "")) {
                 s.pending_auth = s.issue("cowork/provider/auth/callback",loose.object([
                     ("provider",loose.text(c.provider)),("methodId",loose.text(c.method)),
                 ]),"",c.provider)
@@ -365,13 +365,26 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         check_again(s,mut v,p,if row.ready { "Manage your account in Claude Code." } else { "Sign in to Claude Code with /login, then check again." })
         return
     }
-    if s.pending_auth { line(mut v,"Waiting for the server…",p.dim,13.0); return }
+    if s.pending_auth {
+        let words = if row.id != "grok-build" { "Waiting for the server…" } else if s.challenge.is_some() { "Checking your sign-in…" } else { "Preparing Grok Build…" }
+        line(mut v,words,p.dim,13.0)
+        return
+    }
     if s.challenge is .Some(c) {
         if c.provider != row.id { return }
         let current = s.auth_method(c.provider,c.method)
         if !(current is .Some(method) && s.setup_models.offers(row.id,method)) {
             paragraph(mut v,"changed","The sign-in options changed. Cancel and refresh to try again.",p.dim,13.0)
             action(mut v,p,"cancel","Cancel",.Soft,.CancelAuth)
+            return
+        }
+        if c.provider == "grok-build" && c.url != "" {
+            paragraph(mut v,"login",c.instructions,p.text,13.0)
+            v.row("client",ui.Box { gap: 6.0 }) { mut v =>
+                action(mut v,p,"url","Open sign-in page",.Primary,.OpenUrl(c.url.clone()))
+                action(mut v,p,"done","I’ve signed in",.Soft,.SetupModel(.FinishClientLogin))
+                action(mut v,p,"cancel","Cancel",.Quiet,.CancelAuth)
+            }
             return
         }
         if c.method == "oauth_cli" && c.url == "" {
@@ -396,7 +409,7 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
             if !s.setup_models.offers(row.id,method) { continue }
             let start = Msg.SetupModel(.SignIn(row.id.clone(),method.method.clone()))
             if method.api { setup_key(s,mut v,p,"signin-$i",row,method,move start) }
-            else { action(mut v,p,"signin-$i","Sign in with Codex",.Primary,move start) }
+            else { action(mut v,p,"signin-$i",if row.id == "grok-build" { "Sign in with Grok Build" } else { "Sign in with Codex" },.Primary,move start) }
             available = true
         }
     }

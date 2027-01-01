@@ -107,7 +107,7 @@ priv fn go_directly(mut set: Map<str, str>, ours: std.sys.EnvMap) {
     set.insert("no_proxy", list)
 }
 
-priv fn create_home(dir: str) needs { std.sys.Fs } fails { inference.CallError } {
+fn create_home(dir: str) needs { std.sys.Fs } fails { inference.CallError } {
     config.ensure_private_dir(dir) catch { e => fail file_failure("Failed to create ${dir}", e) }
 }
 

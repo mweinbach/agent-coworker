@@ -94,4 +94,33 @@ describe("mobile shared control contract", () => {
       }).event.providers[0]?.provider,
     ).toBe("minimax");
   });
+
+  test("accepts the Blood-only grok-build provider on mobile", () => {
+    expect(canonicalTypes.resolveProviderName("grok-build")).toBe("grok-build");
+    expect(
+      mobileControlResultSchemas["cowork/provider/status/refresh"].parse({
+        event: {
+          type: "provider_status",
+          sessionId: "session-1",
+          providers: [
+            {
+              provider: "grok-build",
+              authorized: true,
+              verified: false,
+              mode: "oauth",
+              account: { email: "a@b.example" },
+              message: "Signed in to Grok Build as a@b.example.",
+              checkedAt: new Date(0).toISOString(),
+              methodId: "oauth_cli",
+            },
+          ],
+        },
+      }).event.providers[0]?.provider,
+    ).toBe("grok-build");
+    expect(
+      canonicalOpenAiCompatibleOptions.pickEditableOpenAiCompatibleProviderOptions({
+        "grok-build": { reasoningEffort: "high" },
+      }),
+    ).toEqual({ "grok-build": { reasoningEffort: "high" } });
+  });
 });

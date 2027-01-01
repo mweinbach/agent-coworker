@@ -426,6 +426,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     }
     if p.method.starts_with("cowork/provider/auth/") {
         s.pending_auth = false
+        if p.value == "grok-build" && p.method.ends_with("/callback") { s.challenge = .None }
         let task = if p.method.ends_with("/logout") { "disconnect ${s.provider_title(p.value)}" } else { "connect ${s.provider_title(p.value)}" }
         s.error = "Couldn’t $task. ${shorten(message,300)}"
         return
@@ -575,6 +576,11 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.default_may_change(p.value,is_in)
             }
             s.auth_result(event,p.value)
+            // The server says where the key of Grok Build can be revoked.
+            if p.value == "grok-build" && p.method.ends_with("/logout") && get(event,"ok").as_bool() == .Some(true) && s.info == "Account settings updated." {
+                let said = shorten(string(event,"message"),300)
+                if said != "" { s.info = said }
+            }
         }
         "cowork/provider/auth/authorize" => s.auth_result(get(v,"event"),p.value)
         "cowork/provider/status/refresh" => { s.statuses(get(v,"event")); s.settle_default() }

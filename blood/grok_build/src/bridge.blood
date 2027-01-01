@@ -1,0 +1,161 @@
+/// The JavaScript that carries our messages to the Grok Build SDK.
+///
+/// The SDK is only a Node.js library, so something has to call it. This does no more than that: it turns each call into
+/// one of the SDK and passes back what the SDK says. Which tools there are, what is approved, where state lives and what
+/// happens to the key is decided in Blood.
+namespace grok_build
+
+/// The file name of [[BRIDGE]]. Node.js reads it as a module.
+pub const BRIDGE_FILE: str = "bridge.mjs"
+
+pub const BRIDGE: str = r#"// Carries JSON-RPC between Cowork and the Grok Build SDK. Cowork decides what to ask for.
+import { createInterface } from "node:readline";
+
+const write = process.stdout.write.bind(process.stdout);
+// Standard output belongs to the protocol, whatever the SDK prints.
+process.stdout.write = () => true;
+for (const name of ["log", "info", "debug", "warn", "error", "trace"]) console[name] = () => {};
+process.on("unhandledRejection", () => {});
+
+const secrets = [];
+const waiting = new Map();
+const stop = new AbortController();
+const passed = new Set(["text-delta", "thinking-delta", "thinking-completed", "model-call-completed", "step-completed"]);
+let next = 1;
+let sdk, store, agent, run, leaving;
+
+const send = (message) => {
+  if (!leaving) write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+};
+const tell = (method, params) => send({ method, params });
+const ask = (method, params) =>
+  new Promise((resolve, reject) => {
+    const id = "t" + next++;
+    waiting.set(id, { resolve, reject });
+    send({ id, method, params });
+  });
+const clean = (text) => secrets.reduce((all, secret) => all.split(secret).join("[REDACTED]"), String(text ?? ""));
+const keyOf = (params) => {
+  if (typeof params.apiKey !== "string" || params.apiKey === "") {
+    throw Object.assign(new Error("No API key was given."), { name: "AuthenticationError" });
+  }
+  secrets.push(params.apiKey);
+  return params.apiKey;
+};
+const load = async () => (sdk ??= await import("@cursor/sdk"));
+const quiet = (work) => Promise.resolve().then(work).catch(() => {});
+
+const toolsOf = (list) =>
+  Object.fromEntries(
+    list.map((tool) => [
+      tool.name,
+      {
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        execute: (args, context) => ask("tool/call", { name: tool.name, args: args ?? {}, callId: context?.toolCallId }),
+      },
+    ]),
+  );
+
+const methods = {
+  async "auth/login"(params) {
+    const { Cursor } = await load();
+    const got = await Cursor.auth.login({
+      openBrowser: false,
+      store: null,
+      signal: stop.signal,
+      apiKeyName: params.apiKeyName,
+      onLoginUrl: (url) => tell("auth/url", { url }),
+    });
+    return { apiKey: got.apiKey, email: got.email, apiKeyExpiresAtMs: got.apiKeyExpiresAtMs };
+  },
+  async "models/list"(params) {
+    const apiKey = keyOf(params);
+    const { Cursor } = await load();
+    return { models: await Cursor.models.list({ apiKey }) };
+  },
+  async "agent/open"(params) {
+    const apiKey = keyOf(params);
+    const { Agent } = await load();
+    const { SqliteLocalAgentStore } = await import("@cursor/sdk/sqlite");
+    store ??= await SqliteLocalAgentStore.open({ workspaceRef: params.cwd, stateRoot: params.stateRoot });
+    const options = {
+      apiKey,
+      model: params.model,
+      name: params.name,
+      tools: params.tools,
+      local: {
+        cwd: params.cwd,
+        store,
+        settingSources: params.settingSources,
+        customTools: toolsOf(params.customTools),
+        onToolApproval: async () => params.approval,
+      },
+    };
+    agent = params.agentId ? await Agent.resume(params.agentId, options) : await Agent.create(options);
+    return { agentId: agent.agentId };
+  },
+  async "run/start"(params) {
+    run = await agent.send(params.message, {
+      model: params.model,
+      local: { force: params.force },
+      onDelta: ({ update }) => {
+        if (passed.has(update.type)) tell("run/update", update);
+      },
+    });
+    run.wait().then(
+      (r) =>
+        tell("run/done", {
+          status: r.status,
+          result: r.result,
+          usage: r.usage,
+          error: r.error && { message: clean(r.error.message), code: r.error.code },
+        }),
+      (e) => tell("run/done", { status: "error", error: { message: clean(e?.message ?? e), code: e?.name } }),
+    );
+    return { runId: run.id };
+  },
+};
+
+const answer = async ({ id, method, params }) => {
+  try {
+    if (!Object.hasOwn(methods, method)) throw new Error("Unknown method " + method);
+    send({ id, result: await methods[method](params ?? {}) });
+  } catch (e) {
+    send({ id, error: { code: -32000, message: clean(e?.message ?? e), data: { type: e?.name ?? "Error" } } });
+  }
+};
+
+// Cowork closes the input when the turn is over or was stopped.
+const leave = async () => {
+  if (leaving) return;
+  leaving = true;
+  setTimeout(() => process.exit(0), 800);
+  stop.abort();
+  if (run) await quiet(() => run.cancel());
+  if (agent) await quiet(() => agent[Symbol.asyncDispose]());
+  if (store) await quiet(() => store.dispose());
+  process.exit(0);
+};
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (message.method) {
+    answer(message);
+    return;
+  }
+  const call = waiting.get(message.id);
+  if (!call) return;
+  waiting.delete(message.id);
+  if (message.error) call.reject(new Error(message.error.message));
+  else call.resolve(message.result);
+});
+lines.on("close", leave);
+process.on("SIGTERM", leave);
+"#

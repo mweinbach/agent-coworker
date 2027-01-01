@@ -103,11 +103,12 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
             .ClaudeSdk => "Cowork uses the Claude Code installed on this computer, or downloads it from Anthropic before the first message. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
             .CodexCli => "Cowork uses the Codex installed on this computer. It may launch it to check status, sign in at your request and run your chats."
             .AntigravityAcp => "Cowork uses the Antigravity installed on this computer, or downloads it from Google before the first message. It may launch it to check status and run your chats."
+            .GrokBuild => "Cowork downloads the Grok Build SDK and runs your chats through it. Grok Build acts only through Cowork’s tools, with the permissions of each chat. Your plan or account may be charged for what you use."
             .Lmstudio => "Cowork may check the LM Studio server on this computer and use local models for chats."
             _ => "Cowork can then use its models in your projects. The provider may charge you for the messages you send."
         }
         setup_title(mut v,p,"Allow $title?",detail)
-        paragraph(mut v,"duration",if account_access(id) && installed == "" { "Next, you add your key. Nothing is sent before you write a message, and you can disconnect it again in Settings." } else { "Nothing is sent before you write a message, and you can disconnect it again in Settings." },p.dim,13.0)
+        paragraph(mut v,"duration",if id is .GrokBuild { "Next, you sign in with your browser or add a key. You can disconnect it again in Settings." } else if account_access(id) && installed == "" { "Next, you add your key. Nothing is sent before you write a message, and you can disconnect it again in Settings." } else { "Nothing is sent before you write a message, and you can disconnect it again in Settings." },p.dim,13.0)
         if account_access(id) && !s.setup_models.grants.settings {
             paragraph(mut v,"accounts","This also lets Cowork keep the keys and sign-ins of your providers on this computer.",p.dim,13.0)
         }

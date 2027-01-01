@@ -1,0 +1,101 @@
+/// Signing in to Grok Build. The client opens the checked page, and the key that comes of it goes to the private store.
+/// A new sign-in or a sign-out replaces one that still waits, which then saves nothing.
+namespace server
+
+pub linear struct PendingGrokLogin {
+    pub owner: str,
+    pub began_ns: u64,
+    pub round: u64,
+    pub login: providers.GrokLogin,
+}
+
+fn close_grok(move pending: Option<PendingGrokLogin>) needs { std.sys.Clock, std.sys.Process } {
+    match move pending {
+        .Some(p) => { let PendingGrokLogin { login, .. } = move p; login.close() }
+        .None => {}
+    }
+}
+
+fn drop_grok_login() needs { ProviderLogins, std.sys.Clock, std.sys.Process } {
+    let _ = ProviderLogins.next_grok_round()
+    close_grok(ProviderLogins.exchange_grok(.None))
+}
+
+fn private_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> Option<providers.GrokBuild> needs { std.sys.Fs } {
+    if !provider_can_call(home, profile, .GrokBuild) { return .None }
+    let .Some(how) = profile.programs.grok else { return .None }
+    if how.home != paths.root || !trusted_program(home, how.command) { return .None }
+    .Some(how.clone())
+}
+
+priv fn grok_unavailable() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "The Grok Build SDK isn't available. Allow downloads for this server, or supply its program.")
+}
+
+priv fn grok_unreachable() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Grok Build sign-in could not start. Check the connection and try again.")
+}
+
+fn authorize_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, id: str) -> protocol.ProviderAuthorizeResult
+    needs { ProviderEffects } fails { protocol.Fault } {
+    let how = private_grok(home, profile, paths) ?? fail grok_unavailable()
+    let round = ProviderLogins.next_grok_round()
+    close_grok(ProviderLogins.exchange_grok(.None))
+    let login = providers.GrokLogin.start(how) catch { _ => fail grok_unreachable() }
+    if login.url().len() > 8192 {
+        login.close()
+        fail grok_unreachable()
+    }
+    if ProviderLogins.grok_round() != round {
+        login.close()
+        fail harness.invalid("Another Grok Build sign-in replaced this one.")
+    }
+    let event = login.event(id)
+    close_grok(ProviderLogins.exchange_grok(.Some(PendingGrokLogin { owner: id.clone(), began_ns: std.sys.Clock.now(), round, login })))
+    protocol.ProviderAuthorizeResult { event }
+}
+
+/// How long one check for a finished sign-in waits. A connection answers one request at a time, so a longer wait would
+/// hold up everything else. A sign-in that isn't done by then stays open for the next check.
+priv const GROK_CHECK_MS: u64 = 8_000
+
+fn complete_grok(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, id: str) -> protocol.ProviderAuthResult
+    needs { ProviderEffects } fails { protocol.Fault } {
+    let _ = private_grok(home, profile, paths) ?? fail grok_unavailable()
+    let .Some(active) = ProviderLogins.exchange_grok(.None) else { fail harness.invalid("No active sign-in challenge.") }
+    if active.owner != id {
+        close_grok(ProviderLogins.exchange_grok(.Some(active)))
+        fail harness.invalid("No active sign-in challenge.")
+    }
+    let PendingGrokLogin { login, began_ns, round, .. } = move active
+    let now = std.sys.Clock.now()
+    let elapsed = if now >= began_ns { (now - began_ns) / 1_000_000 } else { providers.LOGIN_WAIT_MS }
+    if elapsed >= providers.LOGIN_WAIT_MS {
+        login.close()
+        fail harness.invalid("Sign-in expired. Start a new challenge.")
+    }
+    let failed = protocol.ProviderAuthResult { event: protocol.ProviderAuthResultEvent {
+        session_id: .Some(id.clone()), provider: .GrokBuild, method_id: "oauth_cli", ok: false, mode: .None,
+        message: "Sign-in did not finish. Start again.",
+    } }
+    let left = providers.LOGIN_WAIT_MS - elapsed
+    let polled = try login.poll(std.num.min(left, GROK_CHECK_MS))
+    if polled is .Ok(.None) && left > GROK_CHECK_MS && ProviderLogins.grok_round() == round {
+        close_grok(ProviderLogins.exchange_grok(.Some(PendingGrokLogin { owner: id.clone(), began_ns, round, login })))
+        return protocol.ProviderAuthResult { event: protocol.ProviderAuthResultEvent {
+            session_id: .Some(id.clone()), provider: .GrokBuild, method_id: "oauth_cli", ok: false, mode: .Some(.OauthPending),
+            message: "Grok Build hasn't confirmed the sign-in yet. Finish it in your browser, then try again.",
+        } }
+    }
+    login.close()
+    let .Ok(.Some(account)) = polled else { return failed }
+    if !wait_to_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
+    defer ProviderLogins.end_edit()
+    if ProviderLogins.grok_round() != round { return failed }
+    let event = account.save(paths, id) catch { _ => fail provider_failed() }
+    protocol.ProviderAuthResult { event }
+}
+
+fn finish_grok(move current: std.sync.Mutex<Option<PendingGrokLogin>>) needs { std.sys.Clock, std.sys.Process } {
+    close_grok(std.sync.Mutex.into_inner(move current))
+}

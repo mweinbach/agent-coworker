@@ -111,6 +111,7 @@ fn MobileDevice.send(mut d: MobileDevice, frame: str) -> bool {
     }
     // SSE frames contain exactly one data line, even for externally formatted JSON.
     let raw = if frame.contains("\n") || frame.contains("\r") { v.encode() } else { frame.clone() }
+    if d.older && !request && method.starts_with("cowork/") { raw = for_older_mobile(raw,"params") }
     let shown = if request { raw } else { visible_frame(d.peer,method,v,raw) ?? return true }
     d.out.put(shown,method == "item/agentMessage/delta" || method == "item/reasoning/delta")
 }

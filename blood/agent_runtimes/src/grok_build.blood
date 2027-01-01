@@ -1,0 +1,328 @@
+/// The Grok Build SDK. Cowork downloads one pinned release of it from npm, checks every package against its checksum,
+/// and runs it with the Node.js of Cowork's runtime or else with one on this computer.
+namespace agent_runtimes
+
+priv const GROK_LABEL: str = "Grok Build"
+
+/// Marks a folder whose packages are all there.
+priv const GROK_DONE: str = "installed"
+
+/// How large one package may be once it's unpacked.
+priv const MOST_PACKAGE: u64 = 256 * 1024 * 1024
+
+/// What the SDK gets of our environment. It has a home of its own, and its key comes over its input.
+priv const GROK_PASSED_ON: [str; 19] = [
+    "PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE",
+    "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+]
+
+/// Where the SDK keeps its conversations. `home` is `~/.cowork`.
+pub fn grok_build_home(home: str) -> str { config.join(home, "auth/grok-build") }
+
+/// Where the SDK stores its agents.
+pub fn grok_build_state(home: str) -> str { config.join(grok_build_home(home), "state") }
+
+/// Where the SDK stores the agent of one chat. Without a chat, `chat` is a name used only once.
+pub fn grok_chat_state(home: str, chat: str) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(chat)))
+    config.join(grok_build_state(home), hash[0..32].clone())
+}
+
+/// Whether the SDK has stored an agent for `chat`.
+pub fn has_grok_chat(home: str, chat: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(grok_chat_state(home, chat)) ?? false }
+
+/// An empty folder for a new agent of `chat`. What an earlier one stored is gone.
+pub fn new_grok_chat(home: str, chat: str) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = grok_chat_state(home, chat)
+    if !config.is_confined_below(home, dir) { fail failed("The folder for ${GROK_LABEL}'s conversations leads elsewhere.") }
+    if !forget_grok_chat(home, chat) { fail failed("Could not remove an earlier conversation of ${GROK_LABEL}.") }
+    create_home(dir)?
+    dir
+}
+
+/// Removes what the SDK stored for `chat`. False if that didn't work.
+pub fn forget_grok_chat(home: str, chat: str) -> bool needs { std.sys.Fs } {
+    let dir = grok_chat_state(home, chat)
+    if !has_grok_chat(home, chat) { return true }
+    config.is_confined_below(home, grok_build_state(home)) && removed_tree(dir)
+}
+
+priv fn grok_models_file(home: str) -> str { config.join(grok_build_home(home), "models.json") }
+
+priv fn owner_of(key: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key))) }
+
+/// Remembers the models that the account of `key` has, in case the next list doesn't come. False if it couldn't.
+/// Without it the next turn only has to get the list itself.
+pub fn keep_grok_models(home: str, key: str, list: std.json.Value) -> bool needs { std.sys.Fs } {
+    if grok_build.models_of(list).is_empty() { return false }
+    let file = grok_models_file(home)
+    if !config.is_confined_below(home, file) { return false }
+    let text = loose.object([("owner", loose.text(owner_of(key))), ("list", list.clone())]).encode()
+    config.write_text_atomic(file, text, .Some(config.PRIVATE_FILE_MODE)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// What [[keep_grok_models]] remembered for `key`, or null.
+pub fn kept_grok_models(home: str, key: str) -> std.json.Value needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(grok_models_file(home))
+    let .Some(text) = read else { return .Null }
+    let .Ok(v) = try std.json.Value.parse(text) else { return .Null }
+    if (loose.text_at(v, "owner") ?? "") != owner_of(key) { return .Null }
+    loose.value_at(v, "list") ?? .Null
+}
+
+priv fn variable(env: std.sys.EnvMap, name: str) -> str {
+    let upper = (env.get(name) ?? "").trim().clone()
+    if upper != "" { upper } else { (env.get(std.text.ascii_lower_str(name)) ?? "").trim().clone() }
+}
+
+/// The proxy that the SDK has to use, as Node.js takes it. "" if there is none.
+fn grok_proxy(env: std.sys.EnvMap) -> str fails { inference.CallError } {
+    if variable(env, "NO_PROXY") == "*" { return "" }
+    let raw = variable(env, "HTTPS_PROXY")
+    if raw == "" { raw = variable(env, "ALL_PROXY") }
+    if raw == "" { return "" }
+    let url = if raw.contains("://") { raw.clone() } else { "http://${raw}" }
+    let low = std.text.ascii_lower_str(url)
+    if !low.starts_with("http://") && !low.starts_with("https://") { fail failed(ODD_PROXY) }
+    url
+}
+
+priv const ODD_PROXY: str = "Grok Build can't use this kind of proxy. Set HTTPS_PROXY to an http:// proxy."
+
+/// Whether the SDK will have to use a proxy. The server keeps it out of `env`.
+priv fn behind_proxy(setup: Setup, env: std.sys.EnvMap) -> bool fails { inference.CallError } {
+    if grok_proxy(env)? != "" { return true }
+    let .Some(scheme) = setup.proxies.scheme_for("api2.cursor.sh") else { return false }
+    if scheme != "http" && scheme != "https" { fail failed(ODD_PROXY) }
+    true
+}
+
+/// The environment for the SDK, with a home of its own.
+pub fn grok_build_env(home: str, ours: std.sys.EnvMap) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = grok_build_home(home)
+    create_home(dir)?
+    create_home(grok_build_state(home))?
+    let out = std.sys.EnvMap.empty()
+    for e in ours.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if config_core.one_of(std.text.ascii_upper_str(name), GROK_PASSED_ON) { out = with_variable(move out, name, std.text.from_utf8_lossy(e.value)) }
+    }
+    out = living_in(move out, dir)
+    let proxy = grok_proxy(ours)?
+    if proxy == "" { return out }
+    // Node.js only follows the proxy variables with this, and the bridge then keeps to HTTP/1.1.
+    out = with_variable(move out, "HTTPS_PROXY", proxy)
+    with_variable(move out, "NODE_USE_ENV_PROXY", "1")
+}
+
+priv fn living_in(move m: std.sys.EnvMap, dir: str) -> std.sys.EnvMap {
+    for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        m = with_variable(move m, name, dir)
+    }
+    m
+}
+
+/// [[grok_build_env]] for a turn of `chat`. Whatever the SDK writes to its home goes away with the chat.
+pub fn grok_chat_env(home: str, chat: str, ours: std.sys.EnvMap) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let env = grok_build_env(home, ours)?
+    let dir = grok_chat_state(home, chat)
+    if !config.is_confined_below(home, dir) { fail failed("The folder for ${GROK_LABEL}'s conversations leads elsewhere.") }
+    create_home(dir)?
+    living_in(move env, dir)
+}
+
+priv fn with_variable(move m: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap {
+    let same = m.clone()
+    m.set_bytes(name, value) catch { std.Malformed { .. } => same }
+}
+
+/// How to start the SDK's bridge. This may download the SDK.
+pub fn ready_grok_build(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> Ready
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    } fails { inference.CallError } {
+    if agent_releases.grok_build_override(env) is .Some(o) { return Ready { command: o.command, args: o.args } }
+    let packages = agent_releases.grok_build_packages(setup.target) catch { e => fail shown(e.message) }
+    let proxied = behind_proxy(setup, env) catch { e => fail shown(e.message) }
+    let .Some(node) = find_node(setup, env, roots, proxied, mut known) else { fail shown(missing_node(setup, env, roots, proxied, mut known)) }
+    let dir = install_grok(setup, agent_releases.NPM_REGISTRY, packages) catch {
+        e => {
+            if e.kind is .Aborted { fail e }
+            if grok_install_problem(e.message) is .Some(why) { fail shown(why) }
+            fail while_doing("Failed to install the ${GROK_LABEL} SDK ${agent_releases.GROK_BUILD_VERSION}", e)
+        }
+    }
+    Ready { command: node, args: grok_args(dir), version: .Some(agent_releases.GROK_BUILD_VERSION) }
+}
+
+priv const GROK_SHOWN: str = "grok_build_shown"
+
+/// An error whose message names no addresses or folders, so that anyone may read it.
+priv fn shown(message: str) -> inference.CallError { inference.CallError { message: message.clone(), code: .Some(GROK_SHOWN) } }
+
+/// What to tell the user about an error of [[ready_grok_build]]. None if it's about the download itself.
+pub fn grok_build_problem(e: inference.CallError) -> Option<str> { if (e.code ?? "") == GROK_SHOWN { .Some(e.message.clone()) } else { .None } }
+
+fn grok_install_problem(message: str) -> Option<str> {
+    if message.contains("checksum verification") {
+        return .Some("The downloaded ${GROK_LABEL} SDK failed its checksum verification, so Cowork didn't install it. Try again later.")
+    }
+    if message.starts_with("Failed to write") || message.starts_with("Failed to create") {
+        return .Some("Cowork could not save the ${GROK_LABEL} SDK in its folder. Check that the disk has free space.")
+    }
+    if message.contains("redirected to a server") { return .Some("The download of the ${GROK_LABEL} SDK was redirected to a server that Cowork doesn't trust.") }
+    if message.starts_with("Failed to extract") || message.starts_with("@") || message.starts_with("zod:") {
+        return .Some("Cowork could not unpack the downloaded ${GROK_LABEL} SDK.")
+    }
+    .None
+}
+
+priv fn grok_args(dir: str) -> Vec<str> { ["--no-warnings", config.join(dir, grok_build.BRIDGE_FILE)] }
+
+/// What [[ready_grok_build]] fails with if there is no Node.js for the SDK.
+pub fn no_node() -> str {
+    "${GROK_LABEL} needs Node.js ${agent_releases.GROK_BUILD_NODE} or newer. Wait for Cowork's runtime to finish installing, or install Node.js on this computer."
+}
+
+fn no_proxy_node() -> str {
+    "${GROK_LABEL} needs Node.js 22.21 or 24.5 or newer to use the proxy set on this computer. Wait for Cowork's runtime to finish installing, or update Node.js."
+}
+
+priv fn missing_node(setup: Setup, env: std.sys.EnvMap, roots: [str], proxied: bool, mut known: KnownVersions) -> str needs { std.sys.Fs, std.sys.Process } {
+    if proxied && find_node(setup, env, roots, false, mut known).is_some() { no_proxy_node() } else { no_node() }
+}
+
+/// Whether `message` of [[grok_build_status]] is one that anyone may read.
+pub fn is_grok_build_note(message: str) -> bool {
+    message == no_node() || message == no_proxy_node() || message.starts_with("${GROK_LABEL} publishes no SDK for ") || message == ODD_PROXY
+}
+
+/// What the settings say about the SDK.
+pub fn grok_build_status(setup: Setup, env: std.sys.EnvMap, roots: [str], mut known: KnownVersions) -> protocol.CodexStatus needs { std.sys.Fs, std.sys.Process } {
+    let wanted = agent_releases.GROK_BUILD_VERSION
+    let dir = grok_dir(setup)
+    let status = if agent_releases.grok_build_override(env) is .Some(o) { overridden(o, GROK_LABEL) }
+    else if (try agent_releases.grok_build_packages(setup.target)) is .Err(e) { missing(e.message) }
+    else if (try behind_proxy(setup, env)) is .Err(e) { missing(e.message) }
+    else if is_file(config.join(dir, GROK_DONE)) {
+        let proxied = behind_proxy(setup, env) ?? false
+        if find_node(setup, env, roots, proxied, mut known) is .Some(node) {
+            present(.Managed, node, grok_args(dir), .Some(wanted.clone()), "Using Cowork-managed ${GROK_LABEL} SDK ${wanted}.")
+        } else { missing(missing_node(setup, env, roots, proxied, mut known)) }
+    } else { missing("Cowork downloads the ${GROK_LABEL} SDK ${wanted} when you first sign in or start a turn.") }
+    status.pinned_version = .Some(wanted.clone())
+    status.pin_matches_current = .Some(status.version == .Some(wanted))
+    status.managed_path = .Some(dir)
+    status
+}
+
+priv fn find_node(setup: Setup, env: std.sys.EnvMap, roots: [str], proxied: bool, mut known: KnownVersions) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let programs: Vec<str> = []
+    if setup.node is .Some(own) { programs.push(own.clone()) }
+    for d in program_dirs(setup.target, env, roots, []) { programs.push(config.join(d, setup.target.program_name("node"))) }
+    let ask = VersionQuestion { within_ms: 10_000, must_succeed: true, env: env.clone(), roots: [r.clone() for r in roots] }
+    let found = first_with_version(programs, ask, mut known, { printed => agent_releases.node_version_in(printed) }, { v =>
+        if proxied { agent_releases.node_follows_proxy(v) } else { !agent_releases.is_older(v, agent_releases.GROK_BUILD_NODE) }
+    })?
+    .Some(found.command.clone())
+}
+
+fn grok_store(setup: Setup) -> Store { Store.new(setup, "grok-build", "grok-build", GROK_LABEL) }
+
+fn grok_dir(setup: Setup) -> str {
+    config.join(grok_store(setup).root, "versions/${agent_releases.GROK_BUILD_VERSION}/${setup.target.dir_name()}")
+}
+
+/// The folder with `packages` from `registry` and the bridge. Nothing is downloaded if it's there.
+fn install_grok(setup: Setup, registry: str, packages: Vec<agent_releases.NpmPackage>) -> str
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
+    let s = grok_store(setup)
+    let dir = grok_dir(setup)
+    if !is_file(config.join(dir, GROK_DONE)) {
+        let lock = s.wait_for_turn()?
+        defer config.FileLock.release(move lock)
+        if !is_file(config.join(dir, GROK_DONE)) {
+            s.remove_abandoned()
+            let staging = s.create_staging()?
+            defer {
+                let _ = removed_tree(staging)
+            }
+            let whole = config.join(staging, "whole")
+            create_home(whole)?
+            for i in 0..packages.len() {
+                let p = packages[i].clone()
+                let file = config.join(staging, "${i}.tgz")
+                download(Download {
+                    label: p.name.clone(), url: p.url(registry), rule: .Anywhere { or_here: true }, checksum: .Sha512 { hex: p.sha512.clone() },
+                    user_agent: "agent-coworker-grok-build",
+                }, file, setup)?
+                unpack_package(file, config.join(whole, "node_modules/${p.name}")) catch {
+                    agent_releases.Refused { message } => fail failed("${p.name}: ${message}")
+                    std.sys.IoError { kind, path } => fail file_failure("Failed to extract ${p.name}", std.sys.io(kind, path))
+                    other => fail failed("Failed to extract ${p.name}: ${std.text.show(other)}")
+                }
+            }
+            try {
+                std.sys.Fs.write(config.join(whole, GROK_DONE), std.bytes.of_str(agent_releases.GROK_BUILD_VERSION))?
+                let _ = removed_tree(dir)
+                std.sys.Fs.make_dir_all(config.join(s.root, "versions/${agent_releases.GROK_BUILD_VERSION}"))?
+                std.sys.Fs.rename(whole, dir)?
+            } catch { e => fail file_failure("Failed to write ${dir}", e) }
+            s.prune(agent_releases.GROK_BUILD_VERSION)
+        }
+    }
+    // A newer Cowork may have a newer bridge for the same SDK.
+    let bridge = config.join(dir, grok_build.BRIDGE_FILE)
+    let now: Option<str> = try config.read_text_bounded(bridge, 1_000_000)
+    if now != .Some(grok_build.BRIDGE) {
+        config.write_text_atomic(bridge, grok_build.BRIDGE, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail file_failure("Failed to write ${bridge}", e) }
+    }
+    dir
+}
+
+/// Writes the files of an npm package below `dir`. Links aren't taken.
+fn unpack_package(file: str, dir: str) needs { std.sys.Fs } fails { agent_releases.Refused, tar.Error, std.sys.IoError } {
+    let packed = std.sys.Fs.read(file)?
+    let plain = std.compress.gzip.decompress(packed, MOST_PACKAGE) catch { e => fail agent_releases.Refused { message: "it can't be unpacked: ${std.text.show(e)}" } }
+    std.sys.Fs.make_dir_all(dir)?
+    let tape = tar.Reader.with_options(tar.Options.extract())
+    tape.push(plain)
+    let path = ""
+    let is_regular = false
+    let runs = false
+    let bytes: Vec<u8> = []
+    loop {
+        match tape.next()? {
+            .Entry { header } => {
+                let below = agent_releases.npm_entry(header.path)?
+                path = if below == "" { dir.clone() } else { config.join(dir, below) }
+                runs = header.mode & 0o111 != 0
+                bytes = []
+                match header.kind {
+                    .Regular => {
+                        if below == "" { fail agent_releases.Refused { message: "it has a file outside of its folder" } }
+                        is_regular = true
+                        std.sys.Fs.make_dir_all(config.join(dir, std.path.parent_in(.Posix, below) ?? ""))?
+                    }
+                    .Directory => {
+                        is_regular = false
+                        std.sys.Fs.make_dir_all(path)?
+                    }
+                    _ => fail agent_releases.Refused { message: "it has a link" }
+                }
+            }
+            .Data { at, len } => bytes.push_bytes(tape.buffer()[at..at + len])
+            .EntryEnd => if is_regular {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, if runs { 0o755 } else { 0o644 })?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes)?
+            }
+            .NeedMore | .End => {
+                tape.expect_end()?
+                return
+            }
+        }
+    }
+}

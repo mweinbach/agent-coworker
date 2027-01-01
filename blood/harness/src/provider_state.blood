@@ -44,6 +44,21 @@ fn goes_on_after(e: inference.CallError) -> bool {
     e.status is .Some(s) && (s == 401 || s == 403 || s == 408 || s == 429 || s >= 500)
 }
 
+/// What a turn that never reached Grok Build leaves of the conversation. Its message is saved, and the next turn sends it.
+fn unsent_state(j: Job) -> Option<ProviderState> {
+    if j.record.data.provider != .GrokBuild { return .None }
+    let state = turn_history(j.record.data)?.runtime?
+    state.continuation = .Some(unsent_continuation(state.continuation,j.record.data.messages.len())?)
+    .Some(state)
+}
+
+/// `stored` after a turn whose message, at `at`, never reached Grok Build.
+fn unsent_continuation(stored: Option<inference.Continuation>, at: u64) -> Option<inference.Continuation> {
+    let .Some(.GrokBuild { model, agent_id, updated_at, request_fingerprint, told: .Some(told), unsent_from }) = stored.clone() else { return .None }
+    told.broke_off = true
+    .Some(.GrokBuild { model, agent_id, updated_at, request_fingerprint, told: .Some(told), unsent_from: .Some(unsent_from ?? at) })
+}
+
 /// One resume path for the UI, child sessions and the turn runner. Never reset a corrupt or
 /// unrelated budget to unlimited. Keep within the bounds the tracker itself writes.
 pub fn usage(row: storage.SessionRecord) -> inference.CostTracker needs { std.sys.Clock } fails { protocol.Fault } {

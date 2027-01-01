@@ -116,10 +116,11 @@ fn remove_session(home: Home, p: protocol.SessionDeleteParams) -> protocol.Reply
         if child.data.working_directory != home.cwd { fail invalid("This tree includes another workspace.") }
         settled_session(child.data)?
     }
-    let _ = db.delete_tree(row.session_id,p.if_archived_at) catch {
+    let gone = db.delete_tree(row.session_id,p.if_archived_at) catch {
         storage.Error.Conflict { .. } => fail invalid("The session is no longer archived at ifArchivedAt.")
         _ => fail busy()
     }
+    for id in gone { providers.forget_grok_chat(home.root,id) }
     .SessionDelete(protocol.SessionDeleteResult { event: protocol.SessionDeletedEvent {
         session_id: .Some(workspace_session_id(home)), target_session_id: .Some(row.session_id.clone()),
     } })

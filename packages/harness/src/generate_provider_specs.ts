@@ -19,6 +19,8 @@ const REPO_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 export const PROVIDER_SPECS_SOURCE_REL = "config/providers.json";
 export const GENERATED_PROVIDER_SPECS_REL = "src/generated/providerSpecs.ts";
 const WS_SCHEMA_REL = "crates/cowork-protocol/src/ws_jsonrpc_schema.json";
+// Providers that only the Blood server offers. The protocol lists them after the spec ids.
+const BLOOD_ONLY_PROVIDER_IDS = ["grok-build"];
 const MODELS_DIR_REL = "config/models";
 const GENERATE_COMMAND = "bun run providers:generate";
 
@@ -329,7 +331,7 @@ export async function checkProviderSpecs(): Promise<string[]> {
   if (schemaRaw !== null) {
     const enums: string[][] = [];
     collectProviderEnums(JSON.parse(schemaRaw), providerIds, enums);
-    const canonical = specs.map((spec) => spec.id).join(",");
+    const canonical = [...specs.map((spec) => spec.id), ...BLOOD_ONLY_PROVIDER_IDS].join(",");
     const drifted = enums.filter((values) => values.join(",") !== canonical);
     if (drifted.length > 0) {
       failures.push(

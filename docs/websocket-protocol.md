@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.54`
+- Current protocol version: `7.55`
 - WebSocket protocol mode: `jsonrpc`
 
 Every client sends the access token of the server on `/ws`, `/rpc`, and `/cowork/*`, also on loopback
@@ -1175,6 +1175,11 @@ The remainder of this document describes the JSON-RPC method and notification pa
 
 ## Protocol v7 Notes
 
+Changes in `7.55`:
+
+- The provider `grok-build` is added, with `providerOptions["grok-build"].reasoningEffort`. Only the Blood server offers it. `cowork/provider/auth/authorize` with `methodId: "oauth_cli"` returns the page to sign in on. `cowork/provider/auth/callback` waits a few seconds and, while the user has not finished, answers `ok: false` with `mode: "oauth_pending"`; the client may ask again. The server also finishes the sign-in by itself and then broadcasts `provider_catalog`. A callback with `methodId: "oauth_glance"` answers at once, and one with `methodId: "oauth_cancel"` gives up a sign-in that still waits for the user. `cowork/provider/auth/logout` forgets the saved key on this computer.
+- Mobile clients that identify as `cowork-mobile` version `0.1.0` get provider lists and `providerOptions` without `grok-build`, which their strict schemas refuse.
+
 Changes in `7.54`:
 
 - The server asks a desktop client with `cowork/view/show` to open a file beside the chat, at a page, cells, a slide, lines, or a passage. The client replies `shown`, `opened`, `offered`, `later`, or `failed`. The request is not a question and is never replayed.
@@ -1336,7 +1341,7 @@ Changes in `7.32`:
 - Added JSON-RPC controls for the runtime-managed Codex app-server payload:
   - `cowork/provider/codexAppServer/status` returns `{ status }` describing the explicit override (`COWORK_CODEX_APP_SERVER_BIN`) or discovered system `codex` CLI (launched as `codex app-server --listen stdio://`), with `source` (`"override" | "system" | "missing"`), resolved `command`, `args`, detected `version`, and `message`.
   - `cowork/provider/codexAppServer/update` closes pooled Codex app-server processes and clears cached version probes. When an explicit override is set it returns `{ status }`; otherwise it returns `INVALID_REQUEST` because Cowork uses the system `codex` CLI and does not download a managed Codex app-server.
-  - `cowork/provider/runtime/status` (`{ cwd?, provider, checkLatest? }`) and `cowork/provider/runtime/update` (`{ cwd?, provider, force? }`) report runtime status across `codex-cli`, `claude-sdk`, and `antigravity-acp`, returning `{ provider, status }`. Managed downloads apply to `claude-sdk` and `antigravity-acp` (verified against repo-pinned SHA-256/SHA-512 checksums); `codex-cli` always uses the system `codex` CLI (or an explicit override) without downloading.
+  - `cowork/provider/runtime/status` (`{ cwd?, provider, checkLatest? }`) and `cowork/provider/runtime/update` (`{ cwd?, provider, force? }`) report runtime status across `codex-cli`, `claude-sdk`, and `antigravity-acp`, returning `{ provider, status }`. Managed downloads apply to `claude-sdk`, `antigravity-acp` and `grok-build` (verified against repo-pinned SHA-256/SHA-512 checksums); `codex-cli` always uses the system `codex` CLI (or an explicit override) without downloading.
 
 Changes in `7.31`:
 
@@ -1601,7 +1606,7 @@ applies to every thread id the device can name.
 ### ProviderName
 
 ```
-"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "minimax" | "opencode-go" | "opencode-zen" | "codex-cli" | "claude-sdk" | "antigravity-acp"
+"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "minimax" | "opencode-go" | "opencode-zen" | "codex-cli" | "claude-sdk" | "antigravity-acp" | "grok-build"
 ```
 
 ### PublicConfig
@@ -4223,7 +4228,7 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.lmstudio.reasoningEffort`                                                                                                                   | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current LM Studio reasoning effort                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `config.providerOptions.anthropic.effort` / `.reasoningEffort`                                                                                                      | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current Anthropic effort                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `config.providerOptions.anthropic.thinking`                                                                                                                         | `{ type?: "adaptive" \| "enabled" \| "disabled", budgetTokens?: number }`                       | Current Anthropic thinking mode and budget                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current reasoning effort for that provider                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp \| grok-build>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current reasoning effort for that provider                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ---
 

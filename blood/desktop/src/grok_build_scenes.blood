@@ -1,0 +1,67 @@
+/// Scenes of connecting Grok Build, in the guide for new users and in Settings.
+namespace desktop
+
+const GROK_SCENES: str = """
+setup-grok-list
+setup-grok-permission
+setup-grok-expanded
+setup-grok-waiting
+settings-grok-list
+settings-grok-form
+settings-grok-waiting
+settings-grok-connected
+"""
+
+priv const GROK_CATALOG: str = r#"{"all":[
+{"id":"openai","name":"OpenAI","defaultModel":"gpt-5.4","models":[{"id":"gpt-5.4","displayName":"GPT-5.4"},{"id":"gpt-5.4-mini","displayName":"GPT-5.4 mini"}]},
+{"id":"anthropic","name":"Anthropic","defaultModel":"claude-sonnet-4","models":[{"id":"claude-sonnet-4","displayName":"Claude Sonnet"}]},
+{"id":"grok-build","name":"Grok Build","defaultModel":"auto","models":[{"id":"auto","displayName":"Auto"}]}],
+"connected":["openai"]}"#
+
+priv const GROK_METHODS: str = r#"{"methods":{"grok-build":[
+{"id":"oauth_cli","type":"oauth","label":"Sign in with Grok Build (browser)","oauthMode":"auto"},
+{"id":"api_key","type":"api","label":"Grok Build API key"}]}}"#
+
+priv const GROK_CHALLENGE: str = r#"{"type":"provider_auth_challenge","provider":"grok-build","methodId":"oauth_cli","challenge":{"method":"auto","url":"https://cursor.com/loginDeepControl","instructions":"Sign in to Grok Build in your browser. It creates an API key named \"Cowork\" that Cowork keeps on this computer."}}"#
+
+priv fn grok_value(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+
+fn State.grok_scene(mut s: State, name: str) -> bool {
+    if !GROK_SCENES.lines().contains(name) { return false }
+    if name.starts_with("setup-") {
+        s.screen = .Onboarding
+        s.setup.step = 2
+        s.setup.reached = 2
+        s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
+        s.setup_models.root = s.root.clone()
+        s.models(grok_value(GROK_CATALOG))
+        s.signin_methods(grok_value(GROK_METHODS))
+        if name == "setup-grok-permission" {
+            s.setup_models.grants = client.Startup {}
+            s.act(.SetupModel(.Expand("grok-build")))
+        } else if name != "setup-grok-list" {
+            s.setup_models.grants.providers.push(.GrokBuild)
+            s.act(.SetupModel(.Expand("grok-build")))
+        }
+        if name == "setup-grok-waiting" { s.auth_result(grok_value(GROK_CHALLENGE),"grok-build") }
+        return true
+    }
+    let _ = s.server_page_scene("settings-models")
+    let on = name == "settings-grok-connected"
+    let offers: Vec<Offer> = [Offer { id: "auto", name: "Auto" }]
+    if on { offers.push(Offer { id: "grok-4.7", name: "Grok 4.7" }); offers.push(Offer { id: "composer-2.5", name: "Composer 2.5" }) }
+    s.providers.push(Provider { id: "grok-build", name: "Grok Build", model: "auto", status: "", ready: on, configured: on, offers })
+    s.list_choices()
+    s.signin_methods(grok_value(GROK_METHODS))
+    if on {
+        s.statuses(grok_value(r#"{"providers":[{"provider":"grok-build","authorized":true,"mode":"oauth","methodId":"oauth_cli","message":"Signed in to Grok Build as ann@example.com."}]}"#))
+    }
+    if name is "settings-grok-form" | "settings-grok-waiting" | "settings-grok-connected" {
+        s.setup_models.grants.providers.push(.GrokBuild)
+        s.act(.Set(.Models(.Show("grok-build"))))
+    }
+    if name == "settings-grok-waiting" { s.auth_result(grok_value(GROK_CHALLENGE),"grok-build") }
+    s.pending.clear()
+    s.effects.clear()
+    true
+}

@@ -14,11 +14,12 @@ Package {
         Dep { name: "agent_releases" }
         Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "config_core" }
+        Dep { name: "grok_build", caps: [.Clock, .Random] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "protocol" }
+        Dep { name: "tar" }
     ]
-    test_deps: [Dep { name: "tar" }]
     ffi: Ffi {}
 }

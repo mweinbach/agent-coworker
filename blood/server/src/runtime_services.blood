@@ -20,6 +20,8 @@ pub shareable service RuntimeSettings {
     /// Someone refreshed the model list, so facts that take longer to get are wanted.
     fn want_facts();
     fn take_wanted() -> bool;
+    /// The Node.js of the managed runtime, for [[finder]].
+    fn keep_node(node: str);
 }
 
 /// Capture just the startup switches. Neither provider logins, proxy credentials, a project's
@@ -64,12 +66,14 @@ pub layer RuntimeResources(base: runtimes.Setup): RuntimeSettings {
     fn keep_startup(_now: protocol.RuntimeStartup) {}
     fn want_facts() {}
     fn take_wanted() -> bool { false }
+    fn keep_node(_node: str) {}
 }
 
 priv fn replace_programs(mut all: providers.Programs, more: providers.Programs) {
     if more.claude.is_some() { all.claude = more.claude.clone() }
     if more.codex.is_some() { all.codex = more.codex.clone() }
     if more.antigravity.is_some() { all.antigravity = more.antigravity.clone() }
+    if more.grok.is_some() { all.grok = more.grok.clone() }
 }
 
 fn settled(error: Option<str>) -> protocol.RuntimeStartup {
@@ -87,7 +91,13 @@ pub layer ManagedResources(base: runtimes.Setup, env: std.sys.EnvMap, search: Op
     let start: std.sync.Mutex<protocol.RuntimeStartup> = at_start(search)
     let wanted: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     fn setup() -> runtimes.Setup { base.clone() }
-    fn finder() -> Option<AgentFinder> { search.clone() }
+    let node: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
+    fn finder() -> Option<AgentFinder> {
+        let out = search.clone()?
+        if node.with({ mut n => n.clone() }) is .Some(path) { out.setup.node = .Some(path) }
+        .Some(out)
+    }
+    fn keep_node(path: str) { node.with { mut n => n = .Some(path.clone()) } }
     fn switches() -> std.sys.EnvMap { env.clone() }
     fn programs() -> providers.Programs { found.with { mut p => p.clone() } }
     fn add_found(more: providers.Programs) { found.with { mut p => replace_programs(mut p,more) } }

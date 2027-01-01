@@ -56,7 +56,7 @@ fn config_change(provider: str, command: str, raw: str) -> std.json.Value fails 
             match provider {
                 "google" => single("thinkingConfig", if arg == "dynamic" || arg == "none" { loose.object([]) } else { single("thinkingLevel",loose.text(arg)) })
                 "anthropic" => single("effort",loose.text(arg))
-                "openai" | "codex-cli" | "bedrock" | "lmstudio" | "together" | "fireworks" | "firepass" | "opencode-go" | "opencode-zen" | "claude-sdk" | "antigravity-acp" => single("reasoningEffort",loose.text(arg))
+                "openai" | "codex-cli" | "bedrock" | "lmstudio" | "together" | "fireworks" | "firepass" | "opencode-go" | "opencode-zen" | "claude-sdk" | "antigravity-acp" | "grok-build" => single("reasoningEffort",loose.text(arg))
                 _ => fail error("reasoning effort is not supported for provider '$provider'")
             }
         }

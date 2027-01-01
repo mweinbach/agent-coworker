@@ -1,0 +1,134 @@
+/// What an agent is told, and how a later turn goes on with it.
+///
+/// The SDK lets only some accounts set a system prompt, so our instructions go in front of the first message. What
+/// changes in them later goes in front of the next one.
+namespace grok_build
+
+pub struct Resume {
+    pub agent: str,
+    /// How many of the request's messages the agent has.
+    pub known: u64,
+    /// What has changed in the instructions since then.
+    pub news: Option<str> = .None,
+    pub broke_off: bool = false,
+}
+
+/// The instructions for `request`.
+pub fn instructions(request: inference.StepRequest) -> str {
+    let out = request.system_prompt.trim().clone()
+    if !offered_tools(request).is_empty() {
+        if out != "" { out.push("\n\n") }
+        out.push("# Cowork tools\nThe tools named in these instructions are available on the MCP server `custom-user-tools`. Use them for all actions.")
+    }
+    out
+}
+
+/// The agent that `request` can go on with.
+pub fn resume_from(request: inference.StepRequest, prompt: str) -> Option<Resume> {
+    let .Some(stored) = request.continuation else { return .None }
+    let .GrokBuild { agent_id, told: .Some(told), unsent_from, .. } = stored else { return .None }
+    if !is_local(agent_id) { return .None }
+    let places: Vec<u64> = if unsent_from is .Some(at) { [at] } else if told.broke_off { inference.after_what_user_said(request.messages) } else {
+        inference.unknown_from(request.messages)
+    }
+    for from in places {
+        if from >= request.messages.len() { continue }
+        if stored.fingerprint() != .Some(fingerprint(request, request.messages[0..from])) { continue }
+        return .Some(Resume { agent: agent_id.clone(), known: from, news: told.news(prompt), broke_off: told.broke_off })
+    }
+    .None
+}
+
+/// What to store with the thread, for the next turn. Without an answer the turn broke off.
+pub fn continuation_after(
+    request: inference.StepRequest, prompt: str, answer: Option<inference.Message>, agent: str, now: str,
+) -> inference.Continuation {
+    let known = request.messages.clone()
+    if answer is .Some(m) { known.push(m.for_replay() ?? m.clone()) }
+    let told = inference.Told.of(prompt)
+    told.broke_off = answer.is_none()
+    .GrokBuild {
+        model: request.model.clone(), agent_id: agent.clone(), updated_at: now.clone(), request_fingerprint: .Some(fingerprint(request, known)),
+        told: .Some(told),
+    }
+}
+
+/// What to store if a turn that was to go on with `resume` failed before it began. The agent has what it had, so the
+/// next turn sends this one's message too.
+pub fn continuation_unsent(request: inference.StepRequest, resume: Resume) -> Option<inference.Continuation> {
+    let stored = request.continuation?
+    let .GrokBuild { updated_at, request_fingerprint, told: .Some(told), .. } = stored else { return .None }
+    let kept = told.clone()
+    kept.broke_off = true
+    .Some(.GrokBuild {
+        model: request.model.clone(), agent_id: resume.agent.clone(), updated_at: updated_at.clone(),
+        request_fingerprint: request_fingerprint.clone(), told: .Some(kept), unsent_from: .Some(resume.known),
+    })
+}
+
+priv fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
+    inference.messages_fingerprint("grok-build", [m.clone() for m in known], request.tools_are_off())
+}
+
+/// How many pictures of earlier messages a new agent gets.
+const MOST_EARLIER_IMAGES: u64 = 8
+
+priv struct Prompt { parts: Vec<str> = [], images: Vec<std.json.Value> = [] }
+
+/// The message for `run/start`. A new agent gets the instructions and the conversation so far.
+pub fn message(request: inference.StepRequest, prompt: str, resume: Option<Resume>) -> std.json.Value {
+    let p = Prompt {}
+    let all = request.messages.view_of()
+    if resume is .Some(r) {
+        if r.news is .Some(news) { p.parts.push(news.clone()) }
+        for m in all[r.known..] { p.add(m) }
+    } else {
+        if prompt != "" { p.parts.push("<instructions>\n${prompt}\n</instructions>") }
+        if !all.is_empty() {
+            let last = all.len() - 1
+            let before: Vec<str> = []
+            for m in all[0..last] {
+                let h = Prompt {}
+                h.add(m)
+                p.images.append_cloned(h.images)
+                if h.parts.is_empty() && h.images.is_empty() { continue }
+                before.push("${speaker(m.role)}: ${std.text.join(h.parts, "\n")}")
+            }
+            if !before.is_empty() { p.parts.push("<prior_conversation>\n${std.text.join(before, "\n\n")}\n</prior_conversation>") }
+            if p.images.len() > MOST_EARLIER_IMAGES {
+                p.images = [p.images[i].clone() for i in (p.images.len() - MOST_EARLIER_IMAGES)..p.images.len()]
+            }
+            p.add(all[last])
+        }
+    }
+    let text = std.text.join(p.parts, "\n\n")
+    if text.trim() == "" { text = "Continue." }
+    if p.images.is_empty() { return loose.object([("text", loose.text(text))]) }
+    loose.object([("text", loose.text(text)), ("images", loose.list(p.images))])
+}
+
+priv fn speaker(role: inference.Role) -> str {
+    match role { .User => "User", .Assistant => "Assistant", .Tool => "Tool", .System | .Developer => "System" }
+}
+
+/// Only pictures that are in the message itself go along. A link or a path would make the SDK fetch something.
+priv fn Prompt.add(mut p: Prompt, m: inference.Message) {
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { p.parts.push(text.clone()) }
+            .Media { kind, source, .. } => {
+                if source is .Base64 { mime_type, data } && source.is_picture(kind) {
+                    p.images.push(loose.object([("data", loose.text(data)), ("mimeType", loose.text(mime_type))]))
+                } else {
+                    p.parts.push(source.note(kind))
+                }
+            }
+            .ToolCall { name, arguments, .. } => p.parts.push("[Called ${name} with ${config_core.object_value(arguments).encode()}]")
+            .ToolResult { tool_name, content, is_error, .. } => {
+                let what = if is_error { "Error of" } else { "Result of" }
+                p.parts.push("[${what} ${tool_name ?? "a tool"}]: ${shown_result(content).as_str() ?? ""}")
+            }
+            _ => {}
+        }
+    }
+}

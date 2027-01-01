@@ -31,7 +31,7 @@ pub fn Remembered.read(body: str) -> Remembered {
     }
     for id in out.providers.clone() {
         let path = loose.text_at(loose.member(v,"programs") ?? .Null,id.text()) ?? ""
-        if id is .ClaudeSdk | .CodexCli | .AntigravityAcp && is_program_path(path) { out.programs.push((id,path)) }
+        if id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .GrokBuild && is_program_path(path) { out.programs.push((id,path)) }
     }
     out
 }
@@ -46,7 +46,10 @@ pub fn saved_connections(body: str) -> Vec<protocol.ProviderId> {
     let v = std.json.Value.parse(body) ?? return out
     let .Some(.Object { keys, values }) = v.get_view("services") else { return out }
     for i in 0..std.num.min(64,std.num.min(keys.len(),values.len())) {
-        if (loose.text_at(values[i],"mode") ?? "") is "api_key" | "credentials" && provider(keys[i]) is .Some(id) { out.push(id) }
+        let mode = loose.text_at(values[i],"mode") ?? ""
+        // Signing in to Grok Build in the browser saves a key too.
+        let kept = mode is "api_key" | "credentials" || (mode == "oauth" && keys[i] == "grok-build")
+        if kept && provider(keys[i]) is .Some(id) { out.push(id) }
     }
     out
 }

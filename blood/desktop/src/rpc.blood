@@ -342,6 +342,8 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
 priv fn file_reason(message: str) -> str { if message.contains("base64") { "Check the files and try again." } else { shorten(message,300) } }
 
 fn State.failed(mut s: State, p: Pending, message: str) {
+    if p.method == "cowork/provider/auth/callback" && p.value == GROK_CANCELLED { return }
+    if p.method == "cowork/provider/auth/callback" && p.value == GROK_GLANCED { s.pending_auth = false; return }
     if p.method == COMMANDS { return }
     if p.method == PATCH_METHOD { s.sheet_unanswered(p.value,message); return }
     if is_slides_rpc(p) { s.slides_failed(p,message); return }
@@ -426,6 +428,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     }
     if p.method.starts_with("cowork/provider/auth/") {
         s.pending_auth = false
+        if p.value == "grok-build" && p.method.ends_with("/callback") { s.challenge = .None }
         let task = if p.method.ends_with("/logout") { "disconnect ${s.provider_title(p.value)}" } else { "connect ${s.provider_title(p.value)}" }
         s.error = "Couldn’t $task. ${shorten(message,300)}"
         return
@@ -569,14 +572,28 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         "cowork/provider/auth/logout" | "cowork/provider/auth/callback" | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig"
         | "cowork/provider/auth/copyApiKey" => {
             let event = get(v,"event")
+            if p.value == GROK_CANCELLED { return }
+            if p.value == GROK_GLANCED { s.glanced_at_grok(event); return }
             if get(event,"ok").as_bool() == .Some(true) {
                 let is_in = !p.method.ends_with("logout")
                 s.provider_signed(p.value,is_in)
                 s.default_may_change(p.value,is_in)
             }
             s.auth_result(event,p.value)
+            // The server says where the key of Grok Build can be revoked.
+            if p.value == "grok-build" && p.method.ends_with("/logout") && get(event,"ok").as_bool() == .Some(true) && s.info == "Account settings updated." {
+                let said = shorten(string(event,"message"),300)
+                if said != "" { s.info = said }
+            }
         }
-        "cowork/provider/auth/authorize" => s.auth_result(get(v,"event"),p.value)
+        "cowork/provider/auth/authorize" => {
+            let event = get(v,"event")
+            if p.value == "grok-build" && get(event,"ok").as_bool() == .Some(true) {
+                s.provider_signed(p.value,true)
+                s.default_may_change(p.value,true)
+            }
+            s.auth_result(event,p.value)
+        }
         "cowork/provider/status/refresh" => { s.statuses(get(v,"event")); s.settle_default() }
         "cowork/session/model/set" => {
             let cfg = get(get(v,"event"),"config")
@@ -644,7 +661,11 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if method == "cowork/session/configUpdated" { let c = get(p,"config"); s.model_changed(string(p,"sessionId"),string(c,"provider"),string(c,"model")); return }
-    if method == "cowork/control/event" { let _ = s.adopt_events(loose.object([("event",p.clone())])); return }
+    if method == "cowork/control/event" {
+        let _ = s.adopt_events(loose.object([("event",p.clone())]))
+        if string(p,"type") == "provider_catalog" { s.glance_at_grok() }
+        return
+    }
     if method == "cowork/session/info" { s.chat_named(string(p,"sessionId"),shown_title(shorten(string(p,"title"),320))); return }
     if method is "cowork/session/usage" | "cowork/session/turnUsage" | "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" {
         s.usage_event(method,p)

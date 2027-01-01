@@ -1,0 +1,214 @@
+/// What we ask the Grok Build SDK for, through [[BRIDGE]].
+///
+/// Grok Build runs the whole turn and is meant to act only through Cowork's own tools, so that Cowork's approvals and
+/// sandbox apply. We ask its servers to turn its built-in tools off. In case they don't, the bridge gives those tools an
+/// empty file tree and no shell. It reads no settings, hooks or MCP servers from disk.
+namespace grok_build
+
+pub const PROGRAM: str = "Grok Build"
+
+/// The name under which the user's account lists the key that signing in makes.
+pub const KEY_NAME: str = "Cowork"
+
+pub fn login_params() -> std.json.Value { loose.object([("apiKeyName", loose.text(KEY_NAME))]) }
+
+pub fn models_params(key: str) -> std.json.Value { loose.object([("apiKey", loose.text(key))]) }
+
+/// The page where the user signs in, from the notice `auth/url`. Only a page of Grok Build itself counts.
+pub fn login_url(params: std.json.Value) -> Option<str> {
+    let url = loose.text_at(params, "url") ?? ""
+    for host in LOGIN_HOSTS { if url.starts_with("https://${host}/") { return .Some(url) } }
+    .None
+}
+
+priv const LOGIN_HOSTS: [str; 4] = ["cursor.com", "www.cursor.com", "grok.com", "accounts.x.ai"]
+
+/// What signing in gave. The key is the only secret in it.
+pub struct Login {
+    pub key: str,
+    pub email: Option<str> = .None,
+    pub expires_ms: Option<u64> = .None,
+}
+
+pub fn login_of(answer: std.json.Value) -> Login fails { inference.CallError } {
+    let key = (loose.text_at(answer, "apiKey") ?? "").trim().clone()
+    if key == "" { fail inference.CallError { message: "${PROGRAM} finished signing in without a key." } }
+    Login { key, email: loose.text_at(answer, "email"), expires_ms: loose.count_at(answer, "apiKeyExpiresAtMs") }
+}
+
+/// The tools of `request` that Grok Build may call.
+pub fn offered_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> {
+    if request.tools_are_off() { return [] }
+    let .Some(allowed) = request.allowed_tools else { return request.tools.clone() }
+    [t.clone() for t in request.tools if allowed.contains(t.name)]
+}
+
+/// Where an agent works and keeps what it remembers.
+pub struct Place { pub cwd: str, pub state: str }
+
+/// The parameters of `agent/open`. Without `agent` it begins a new conversation.
+pub fn open_params(key: str, agent: Option<str>, model: std.json.Value, tools: Vec<inference.ToolDefinition>, place: Place) -> std.json.Value {
+    let o = std.json.object()
+    o.push("apiKey", loose.text(key))
+    if agent is .Some(id) { o.push("agentId", loose.text(id)) }
+    o.push("model", model)
+    o.push("name", loose.text(KEY_NAME))
+    // Our tools reach the model as those of an MCP server.
+    let kinds: Vec<std.json.Value> = []
+    if !tools.is_empty() { kinds.push(loose.text("mcp")) }
+    o.push("tools", loose.list(kinds))
+    o.push("cwd", loose.text(place.cwd))
+    o.push("stateRoot", loose.text(place.state))
+    o.push("settingSources", loose.list([]))
+    o.push("customTools", loose.list([tool_of(t) for t in tools]))
+    // Our tools ask the user themselves. Anything else that asks is refused.
+    o.push("approval", loose.object([("kind", loose.text("rejected")), ("reason", loose.text("Use the tools that Cowork offers."))]))
+    o.finish()
+}
+
+priv fn tool_of(t: inference.ToolDefinition) -> std.json.Value {
+    let schema = if config_core.object_of(t.parameters).is_some() { t.parameters.clone() } else { loose.object([("type", loose.text("object"))]) }
+    loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", schema)])
+}
+
+/// The id of the agent that `agent/open` gave.
+pub fn agent_of(answer: std.json.Value) -> str fails { inference.CallError } {
+    let id = loose.text_at(answer, "agentId") ?? ""
+    if !is_local(id) { fail inference.CallError { message: "${PROGRAM} gave no usable agent id." } }
+    id
+}
+
+/// The SDK takes ids that begin with `bc-` for agents in its cloud. We only run local ones.
+fn is_local(id: str) -> bool { id != "" && id.len() <= 200 && !id.starts_with("bc-") }
+
+/// The parameters of `run/start`. A run that broke off may still count as running, so the next one ends it.
+pub fn start_params(message: std.json.Value, model: std.json.Value, resume: Option<Resume>) -> std.json.Value {
+    let force = resume is .Some(r) && r.broke_off
+    loose.object([("message", message.clone()), ("model", model.clone()), ("force", loose.flag(force))])
+}
+
+/// One of our tools that the model calls.
+pub struct ToolCall { pub name: str, pub args: std.json.Value }
+
+/// None if `method` asks for something else, or for a tool that this turn doesn't offer.
+pub fn tool_call(tools: Vec<inference.ToolDefinition>, method: str, params: std.json.Value) -> Option<ToolCall> {
+    if method != "tool/call" { return .None }
+    let name = loose.text_at(params, "name") ?? ""
+    if !tools.any({ t => t.name == name }) { return .None }
+    let args = loose.value_at(params, "args") ?? loose.object([])
+    if config_core.object_of(args).is_none() { return .None }
+    .Some(ToolCall { name, args })
+}
+
+pub fn text_item(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
+
+pub fn image_item(mime: str, data: str) -> std.json.Value {
+    loose.object([("type", loose.text("image")), ("data", loose.text(data)), ("mimeType", loose.text(mime))])
+}
+
+pub fn tool_answer(items: Vec<std.json.Value>) -> std.json.Value { loose.object([("content", loose.list(items))]) }
+
+pub fn tool_failure(items: Vec<std.json.Value>) -> std.json.Value {
+    loose.object([("content", loose.list(items)), ("isError", loose.flag(true))])
+}
+
+/// What the user sees of a tool's result.
+pub fn shown_result(parts: Vec<inference.ToolResultPart>) -> std.json.Value {
+    let words: Vec<str> = []
+    for p in inference.result_words(parts) { if p is .Text { text } { words.push(text.clone()) } }
+    loose.text(std.text.join(words, "\n"))
+}
+
+/// Whether the SDK no longer has the agent that we wanted to go on with.
+pub fn is_forgotten(e: inference.CallError) -> bool {
+    if e.code is .Some("AgentNotFoundError") | .Some("agent_not_found") { return true }
+    if !(e.kind is .Refused) || trouble_of(e.code ?? "") != .Other { return false }
+    let text = std.text.ascii_lower_str(e.message)
+    text.contains("agent") && text.contains("not found")
+}
+
+/// Whether Grok Build refused the key.
+pub fn refused_key(e: inference.CallError) -> bool { trouble_of(e.code ?? "") == .Key }
+
+/// Whether trying again later may help.
+pub fn may_pass(e: inference.CallError) -> bool {
+    !(e.kind is .Refused) || trouble_of(e.code ?? "") is .Limit | .Network | .Server | .Late
+}
+
+@derive(Copy, Eq)
+priv enum Trouble { Key, Denied, Limit, Network, Server, Late, Other }
+
+/// The SDK names a failed call by its class, and a failed run by the code of gRPC or of its own servers.
+priv fn trouble_of(code: str) -> Trouble {
+    match std.text.ascii_lower_str(code.trim()).replace("_", "").replace("-", "") {
+        "authenticationerror" | "unauthenticated" | "unauthorized" | "notloggedin" | "invalidauthid" | "agentrequireslogin" |
+        "authtokennotfound" | "authtokenexpired" | "badapikey" | "baduserapikey" => .Key
+        "permissiondenied" | "forbidden" | "nothighenoughpermissions" | "prouseronly" | "modelblocked" | "maxmoderequired" |
+        "unsupportedregion" | "accountclosed" | "tenantrestrictionviolation" | "freetierupgraderequired" | "suspicioususageblocked" => .Denied
+        "ratelimiterror" | "ratelimited" | "ratelimitedchangeable" | "ratelimitexceeded" | "resourceexhausted" | "freeuserratelimitexceeded" |
+        "prouserratelimitexceeded" | "freeuserusagelimit" | "prouserusagelimit" | "openairatelimitexceeded" | "genericratelimitexceeded" |
+        "gpt4visionpreviewratelimit" | "apikeyratelimit" | "usagepricingrequired" | "usagepricingrequiredchangeable" | "pricingwarning" |
+        "slowpool" | "toomanyrequests" => .Limit
+        "networkerror" | "connectionstalled" | "unavailable" | "econnreset" | "econnrefused" | "enotfound" | "eaiagain" => .Network
+        "internal" | "internalerror" | "providererror" | "aborted" | "aborterr" | "canceled" | "cancelled" | "expired" | "agentbusy" |
+        "agentbusyerror" | "activerunbusyerror" | "debounced" => .Server
+        "deadlineexceeded" | "timeout" | "etimedout" | "extensionhosttimeout" => .Late
+        _ => .Other
+    }
+}
+
+/// An error of the SDK in words for the user. `key` never shows up in them. An error that says nothing against the
+/// conversation gets a status or kind after which the next turn goes on with it.
+pub fn explained(e: inference.CallError, key: str) -> inference.CallError {
+    if e.kind is .Aborted { return e.clone() }
+    let said = without_key(plain(e.message), key)
+    let out = e.clone()
+    out.message = said.clone()
+    match trouble_of(e.code ?? "") {
+        .Key => {
+            out.status = .Some(401)
+            out.message = "${PROGRAM} did not accept this sign-in or API key. Sign in again in Settings. (${said})"
+        }
+        .Denied => {
+            out.status = .Some(403)
+            out.message = "${PROGRAM} doesn't allow this for this account. Check your plan, or choose another model. (${said})"
+        }
+        .Limit => {
+            out.status = .Some(429)
+            out.message = "${PROGRAM} has reached a limit for this account. Try again later. (${said})"
+        }
+        .Network => {
+            out.kind = .Passing
+            out.message = "Could not reach ${PROGRAM}. Check your connection. (${said})"
+        }
+        .Server => {
+            out.kind = .Passing
+            out.message = "${PROGRAM} had trouble with this turn. Try again. (${said})"
+        }
+        .Late => {
+            out.kind = .TimedOut
+            out.message = "${PROGRAM} took too long to answer. Try again. (${said})"
+        }
+        .Other => if std.text.ascii_upper_str(e.code ?? "") == "CONVERSATION_TOO_LONG" { out.code = .Some("context_length_exceeded") }
+    }
+    out
+}
+
+/// What the SDK said about a sign-in that failed, for the user. None if it said nothing itself, as when the bridge
+/// couldn't start or ended: those errors can name folders.
+pub fn login_problem(e: inference.CallError) -> Option<str> {
+    let at: Option<u64> = try e.message.find(" (code=-32000")
+    if at.is_none() { return .None }
+    let said = plain(e.message).trim().replace("\n", " ")
+    if said == "" { return .None }
+    if said.len() > 300 { return .Some("${said[0..said.floor_char_boundary(300)]}…") }
+    .Some(said)
+}
+
+/// The message without what JSON-RPC adds to it.
+priv fn plain(message: str) -> str {
+    let at: Option<u64> = try message.find(" (code=-32000")
+    if at is .Some(i) { message[0..i].clone() } else { message.clone() }
+}
+
+fn without_key(text: str, key: str) -> str { if key == "" { text.clone() } else { text.replace(key, "[REDACTED]") } }

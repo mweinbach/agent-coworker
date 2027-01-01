@@ -6,6 +6,7 @@ pub struct Programs {
     pub antigravity: Option<Antigravity> = .None,
     pub claude: Option<ClaudeCode> = .None,
     pub codex: Option<Codex> = .None,
+    pub grok: Option<GrokBuild> = .None,
     /// Why one of them isn't the version we would rather have used.
     pub warning: Option<str> = .None,
 }
@@ -33,6 +34,10 @@ pub fn Programs.ready(
         let agent_runtimes.Ready { command, args, warning, .. } = agent_runtimes.ready_claude(setup, env, roots, mut known)?
         let claude = ClaudeCode { command, args, env: env.clone(), home: setup.home.clone(), version: version.clone(), cwd: cwd.clone() }
         return Programs { claude: .Some(claude), warning }
+    }
+    if id == .GrokBuild {
+        let agent_runtimes.Ready { command, args, .. } = agent_runtimes.ready_grok_build(setup, env, roots, mut known)?
+        return Programs { grok: .Some(GrokBuild { command, args, env: env.clone(), home: setup.home.clone(), cwd: cwd.clone() }) }
     }
     if id != .AntigravityAcp { return Programs {} }
     let agent_runtimes.Ready { command, args, warning, .. } = agent_runtimes.ready_antigravity(setup, env, roots, mut known)?

@@ -142,7 +142,7 @@ pub fn ModelsDevModel.reasoning_efforts(m: ModelsDevModel, spec: ProviderSpec) -
     if !m.can_reason() { return .None }
     let listed = m.listed_efforts()
     let claude = match spec.transport {
-        .OpenaiResponses | .CodexAppServer | .AntigravityAcp => {
+        .OpenaiResponses | .CodexAppServer | .AntigravityAcp | .GrokBuild => {
             return if listed.is_empty() { .None } else { .Some(listed) }
         }
         .AnthropicMessages | .ClaudeSdk => true,

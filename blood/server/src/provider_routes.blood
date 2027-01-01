@@ -53,7 +53,7 @@ fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str
         }
         .ProviderRuntimeStatus(p) => {
             harness.check_scope(home, p.cwd)?
-            if !(p.provider is .CodexCli | .ClaudeSdk | .AntigravityAcp) {
+            if !(p.provider is .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild) {
                 fail harness.invalid("This provider does not use a managed runtime.")
             }
             .Some(.ProviderRuntimeStatus(protocol.ProviderStatusResult { provider: p.provider, status: offline_runtime() }))

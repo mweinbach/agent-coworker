@@ -35,7 +35,7 @@ priv fn reasoning_keys(provider: protocol.ProviderId) -> Vec<str> {
         .Google => ["thinkingConfig"],
         .Anthropic => ["thinking", "effort"],
         .Bedrock => ["reasoningEffort", "effort", "reasoning"],
-        .Fireworks | .Firepass | .Together | .Lmstudio | .OpencodeGo | .OpencodeZen | .ClaudeSdk | .AntigravityAcp => {
+        .Fireworks | .Firepass | .Together | .Lmstudio | .OpencodeGo | .OpencodeZen | .ClaudeSdk | .AntigravityAcp | .GrokBuild => {
             ["reasoningEffort"]
         }
         .Baseten | .Nvidia | .Minimax | .CodexCli => [],
@@ -85,6 +85,10 @@ pub fn CachedModel.option_defaults(
     provider_defaults: Map<str, std.json.Value>,
 ) -> Map<str, std.json.Value> {
     let out = borrowed_option_defaults(provider, m.id, provider_defaults, .Some(m.can_reason()))
+    // Grok Build's default model has no effort to borrow, so each model brings its own.
+    if provider is .GrokBuild && m.reasoning is .Some(own) && own.default_effort is .Some(effort) && is_reasoning_effort(effort) {
+        out.insert("reasoningEffort", text_value(effort))
+    }
     if !out.contains("reasoningEffort") { return out }
     let .Some(r) = m.reasoning else { return out }
     let listed = r.available_efforts.clone() ?? []

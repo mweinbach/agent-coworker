@@ -4,6 +4,7 @@
 ///   [[ready_claude]].
 /// - Antigravity: one that the user installed, or else the latest from Google. See [[ready_antigravity]].
 /// - Codex: only one that the user installed. See [[ready_codex]].
+/// - Grok Build: one pinned release of its SDK from npm, run with Node.js. See [[ready_grok_build]].
 ///
 /// `ready_*` gives what `agent_program.Launch` needs to start the program, and `*_env` gives the environment that
 /// keeps it away from the user's own login. Claude Code uses that login if there is no API key, and so does a Codex that
@@ -50,6 +51,8 @@ pub struct Setup {
     pub target: agent_releases.Target,
     pub proxies: model_http.ProxySettings,
     pub limits: model_http.DownloadLimits = model_http.DownloadLimits {},
+    /// The Node.js of Cowork's runtime, if there is one.
+    pub node: Option<str> = .None,
 }
 
 /// For this computer. The proxy comes from `env`.

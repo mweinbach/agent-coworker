@@ -19,7 +19,7 @@ test "with_tasks deduplicates a task method already defined in the table" {
 }
 
 test "ALL_PROVIDERS covers every ProviderId once in index order" {
-    let seen: [bool; 16] = [false; 16]
+    let seen: [bool; 17] = [false; 17]
     for i in 0..ALL_PROVIDERS.len() {
         let p = ALL_PROVIDERS[i]
         assert p.index() == i

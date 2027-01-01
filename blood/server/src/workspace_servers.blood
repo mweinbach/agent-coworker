@@ -114,10 +114,12 @@ fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std
         let manager = fork { supervise(state, peers, roots, queue) }
         let serving = fork { serve_project(l,state,peers,queue) }
         let care = fork { look_after(state.home, peers) }
+        let logins = fork { watch_grok_logins(state.home, peers) }
         wait_to_end(managed,held,state,queue)
         std.tasks.scope_token().cancel()
         serving.join_ok()
         care.cancel()
+        logins.cancel()
         queue.close()
         manager.join_ok()
     }

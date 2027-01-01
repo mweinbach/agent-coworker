@@ -609,7 +609,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Grant(provider,method) => s.connect_provider(provider,method)
         .SignOut(provider) => s.disconnect_provider(provider)
         .ContinueAuth => s.continue_challenge()
-        .CancelAuth => { if !s.pending_auth { s.challenge = .None; s.disconnect_for = "" } }
+        .CancelAuth => { if !s.pending_auth { s.drop_challenge(); s.disconnect_for = "" } }
         .RefreshModels => s.study_models()
         .Theme(dark) => s.setting_action(.Theme(if dark { .Dark } else { .Light }))
         .Accent(accent) => { s.accent = accent; s.lend_look(); s.effects.push(.Remember) }

@@ -81,7 +81,8 @@ priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
     if s.awaits_access(x) || s.left_out(x) { return ("Not allowed yet",.Plain) }
     if x.refused() { return ("Check key",.Warning) }
     if x.unreachable { return ("Unreachable",.Warning) }
-    if x.client_login() { return ("Signed in",.Good) }
+    if x.client_login() || x.browser_login() { return ("Signed in",.Good) }
+    if x.id == "grok-build" && x.account.failed { return ("Sign in again",.Warning) }
     if x.ready { return ("Connected",.Good) }
     if !x.configured { return ("Not connected",.Plain) }
     if x.status != "" { ("Needs attention",.Warning) } else { ("Configured",.Plain) }
@@ -168,6 +169,13 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     }
     if x.account.limits != "" { notice(mut v,p,"limits",.Plain,x.account.limits) { mut v => nothing(mut v) } }
     if x.id == "lmstudio" { studio_body(s,mut v,p,x) }
+    else if x.id == "grok-build" && s.methods.get_view(x.id) is .Some(all) {
+        if !x.browser_login() {
+            oauth_body(s,mut v,p,x,all,can)
+            if !(s.challenge is .Some(c) && c.provider == x.id) { key_body(s,mut v,p,x,all,can) }
+        }
+        page_note(mut v,"about",if s.connected(x) { "Grok Build runs your chats and acts only through Cowork’s tools." } else { "Grok Build runs your chats and acts only through Cowork’s tools. Cowork downloads its SDK when you first use it." },p.dim)
+    }
     else if !managed && s.methods.get_view(x.id) is .Some(all) {
         key_body(s,mut v,p,x,all,can)
         config_body(s,mut v,p,x,all,can)
@@ -179,7 +187,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     if s.connected(x) && x.id != "lmstudio" && (!managed || s.server == "") {
         hairline(mut v,"leave-line",p)
         v.row("leave",ui.Box { justify: .End }) { mut v =>
-            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?",if managed { "Cowork stops using $app. You stay signed in to $app itself. New chats switch to another connected provider." } else { "Removes the saved credentials and model choices for ${x.title()}. New chats switch to another connected provider. Existing chats keep their history." },"Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))),.Small)
+            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?",if managed { "Cowork stops using $app. You stay signed in to $app itself. New chats switch to another connected provider." } else if x.id == "grok-build" { "Removes the saved Grok Build key, its chat state and model choices from this computer. The key stays valid in your Grok Build account until you revoke it there." } else { "Removes the saved credentials and model choices for ${x.title()}. New chats switch to another connected provider. Existing chats keep their history." },"Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))),.Small)
         }
     }
 }
@@ -267,23 +275,27 @@ fn config_form(provider: str, method: str, f: FormItem) -> str { "${if f.secret 
 priv fn oauth_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<SignIn>, can: bool) {
     if !all.any({ m => !m.api }) { return }
     v.col("oauth",ui.Box { gap: 8.0 }) { mut v =>
-        caption(mut v,"words","OAuth sign-in",p.dim,13.0,0,true)
+        let grok = x.id == "grok-build"
+        caption(mut v,"words",if grok { "Grok Build account" } else { "OAuth sign-in" },p.dim,13.0,0,true)
         for i in 0..all.len() {
             let m = all[i]
             if m.api { continue }
             let mine = s.challenge is .Some(c) && c.provider == x.id && c.method == m.method
-            v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                press(mut v,p,"start","external-link",m.label,.Soft,can && s.challenge.is_none(),.Grant(x.id.clone(),m.method.clone()))
-                if mine && m.code {
-                    form_field(s,mut v,p,"secret code ${x.id}","Code or callback URL...",field_width(v,240.0,260.0))
-                    press(mut v,p,"send","","Submit code",.Primary,can && s.pages.text("secret code ${x.id}").trim() != "",.Set(.Models(.SendCode)))
+            if !(grok && mine) {
+                v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if !grok { press(mut v,p,"start","external-link",m.label,.Soft,can && s.challenge.is_none(),.Grant(x.id.clone(),m.method.clone())) }
+                    else { press(mut v,p,"start","external-link",if s.asking("cowork/provider/auth/authorize") { "Preparing Grok Build…" } else { "Sign in with Grok Build" },.Primary,can && s.challenge.is_none(),.Grant(x.id.clone(),m.method.clone())) }
+                    if mine && m.code {
+                        form_field(s,mut v,p,"secret code ${x.id}","Code or callback URL...",field_width(v,240.0,260.0))
+                        press(mut v,p,"send","","Submit code",.Primary,can && s.pages.text("secret code ${x.id}").trim() != "",.Set(.Models(.SendCode)))
+                    }
                 }
             }
             if mine && s.challenge is .Some(c) {
                 if c.instructions != "" { page_text(mut v,"instructions",c.instructions,p.text) }
                 v.row("after",ui.Box { gap: 8.0 }) { mut v =>
-                    if c.url != "" { press(mut v,p,"open","external-link","Open verification link",.Primary,true,.OpenUrl(c.url.clone()),.Small) }
-                    if !m.code { press(mut v,p,"done","","I’ve signed in",.Soft,can,.Set(.Models(.SendCode))) }
+                    if c.url != "" { press(mut v,p,"open","external-link",if grok { "Open sign-in page" } else { "Open verification link" },.Primary,true,.OpenUrl(c.url.clone()),.Small) }
+                    if !m.code { press(mut v,p,"done","",if grok && s.pending_auth { "Checking…" } else { "I’ve signed in" },.Soft,can,.Set(.Models(.SendCode))) }
                     press(mut v,p,"stop","","Cancel",.Quiet,can,.CancelAuth)
                 }
             }
@@ -497,7 +509,7 @@ fn model_list_dialog(s: State, mut v: ui.View<Msg>, p: Paint, id: str) {
     let .Some(x) = s.provider_named(id) else { return }
     let can = s.link == .Open
     let google = id == "google"
-    let own = !(client_app(id) != "" || id == "lmstudio")
+    let own = !(client_app(id) != "" || id is "lmstudio" | "grok-build")
     dialog(mut v,p,"model-list","Manage ${x.title()} models",640.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         page_text(mut v,"about","${x.offers.count({ m => m.on })} of ${x.offers.len()} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.${if google { " Right-click a model to set context compaction." } else { "" }}",p.dim)
         let q = s.pages.text("model search")

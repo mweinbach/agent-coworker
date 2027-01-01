@@ -1,0 +1,15 @@
+/// `grok_build`: what we and the Grok Build SDK say to each other.
+///
+/// Pure code. `providers` starts the bridge and carries the messages. The `caps` are only there because `inference`
+/// declares them. No function here needs any.
+Package {
+    name: "grok_build"
+    src: "src"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+    ]
+}

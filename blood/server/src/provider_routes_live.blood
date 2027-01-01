@@ -39,7 +39,8 @@ fn provider_settings(
     if edits && !wait_to_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
     defer { if edits { ProviderLogins.end_edit() } }
     // Codex reads its login and its connectors only when it starts.
-    let changes_codex = edits || request is .ProviderAuthCallback(_) | .ConnectorsOpenaiNativeSetEnabled(_)
+    let grok_check = request is .ProviderAuthCallback(p) && p.provider == .GrokBuild
+    let changes_codex = edits || (!grok_check && request is .ProviderAuthCallback(_) | .ConnectorsOpenaiNativeSetEnabled(_))
     defer { if changes_codex { providers.CodexPool.end_all() } }
     if profile.saved.is_some() { fail provider_disabled() }
     provider_store(home, paths, cwd)?
@@ -67,6 +68,7 @@ fn provider_settings(
             let _ = known_method(specs, p.provider, p.method_id)?
             if p.provider == .ClaudeSdk { fail harness.invalid("Sign in through the installed Claude Code.") }
             if p.api_key.len() > MAX_KEY_BYTES { fail harness.invalid("API key too long.") }
+            if p.provider == .GrokBuild { drop_grok_login() }
             let event = providers.save_api_key(paths, specs, p, id) catch { _ => fail provider_failed() }
             .Some(.ProviderAuthSetApiKey(protocol.ProviderAuthResult { event }))
         }
@@ -107,7 +109,7 @@ fn provider_settings(
 }
 
 /// Two windows or the phone can change settings at the same time. The second one waits a little.
-priv fn wait_to_edit() -> bool needs { ProviderLogins, std.tasks.Tasks } {
+fn wait_to_edit() -> bool needs { ProviderLogins, std.tasks.Tasks } {
     for _ in 0..200 {
         if ProviderLogins.begin_edit() { return true }
         std.tasks.sleep(std.time.millis(25)) catch { std.tasks.Cancelled { .. } => return false }

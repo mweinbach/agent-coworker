@@ -44,7 +44,7 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         health.diagnostics.startup = RuntimeSettings.startup()
         return .Some([protocol.answer(id,.RuntimeDiagnosticsRead(health))])
     }
-    if provider_route(with_found_programs(home),typed,harness.workspace_session_id(home))? is .Some(value) {
+    if provider_route(with_grok_for(home,typed)?,typed,harness.workspace_session_id(home))? is .Some(value) {
         if typed is .ProviderCatalogRead(p) && p.refresh == .Some(true) { RuntimeSettings.want_facts() }
         return .Some([protocol.answer(id,value)])
     }

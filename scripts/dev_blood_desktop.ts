@@ -386,6 +386,9 @@ export function classifyBloodChanges(
     if (rel.startsWith("blood/")) {
       const inner = rel.slice("blood/".length);
       if (inner.endsWith(".md")) continue;
+      // Dedicated test suites aren't entry-point dependencies. Don't relink or
+      // restart either live process while iterating on tests in a shared package.
+      if (/^[^/]+\/src\/(?:.*\/)?(?:tests|[^/]+_tests?)\.blood$/.test(inner)) continue;
       if (inner === "workspace.blood" || inner === "package.lock") {
         applyPkg("server", rel, true);
         applyPkg("desktop", rel, false);

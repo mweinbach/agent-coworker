@@ -196,6 +196,22 @@ describe("scripts/dev_blood_desktop helpers", () => {
     expect([...desktopPkgs].sort()).toEqual(["desktop", "z"]);
   });
 
+  test("dedicated test edits don't restart the app or hide simultaneous source changes", () => {
+    const diff = {
+      added: ["blood/desktop/src/feed_tests.blood"],
+      removed: ["blood/server/src/tests.blood"],
+      modified: ["blood/protocol/src/frames_test.blood"],
+    };
+    const plan = () => classifyBloodChanges(diff, SAMPLE_GRAPH, { watchServer: true });
+    expect(plan()).toEqual({ rebuildDesktop: false, rebuildServer: false, reasons: [], embedScripts: [] });
+    diff.modified.push("blood/desktop/src/feed.blood");
+    expect(plan()).toMatchObject({
+      rebuildDesktop: true,
+      rebuildServer: false,
+      reasons: ["blood/desktop/src/feed.blood"],
+    });
+  });
+
   test("classifyBloodChanges separates desktop-only, server-only, shared, and asset edits", () => {
     const none = { added: [], removed: [], modified: [] };
 

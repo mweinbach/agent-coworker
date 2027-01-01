@@ -1,0 +1,20 @@
+namespace desktop
+
+test "snapshot thoughts wait for expansion while replies and timestamps are ready immediately" {
+    let thread = std.json.Value.parse(r#"{"turns":[{"id":"t","status":"completed","items":[
+        {"id":"r","type":"reasoning","text":"**Plan**"},
+        {"id":"a","type":"agentMessage","text":"**Done**"}]}]}"#)?
+    let snapshot = std.json.Value.parse(r#"{"feed":[
+        {"id":"a","ts":"2026-03-18T15:00:00Z"},
+        {"id":"u","kind":"message","role":"user","text":"Question"}]}"#)?
+    let s = State {}
+    let _ = s.feed.load(thread,snapshot)
+    assert s.feed.rows.len() == 3 && s.feed.rows[0].text == "Question"
+    assert s.feed.rows[1].text == "**Plan**" && s.feed.rows[1].blocks.is_empty()
+    assert !s.feed.rows[2].blocks.is_empty() && s.feed.rows[2].at == seconds_of("2026-03-18T15:00:00Z")
+    s.fold(1,true)
+    assert s.feed.rows[1].blocks.len() == 1 && s.feed.rows[1].blocks[0].spans[0].text == "Plan"
+    let traced = Feed { trace: true }
+    let _ = traced.load(thread)
+    assert traced.rows[0].blocks.len() == 1
+}

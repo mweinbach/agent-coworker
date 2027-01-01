@@ -43,6 +43,31 @@ test "a later reasoning_details chunk still merges signature onto the same entry
     assert loose.text_at(items[0], "signature") == .Some("s")
 }
 
+test "a reasoning_details entry without a string keeps its shape" {
+    let r = reader()
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0}]}}]}")?
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":null}]}}]}")?
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":1,\"index\":2}]}}]}")?
+    let end = done(mut r)?
+    let .Some(raw) = end.message.provider_meta.extra.get_view(REASONING_DETAILS_KEY) else { assert false; return }
+    let items = loose.items_of(raw)
+    assert items.len() == 3
+    assert items[0].get_view("text").is_none()
+    assert items[1].get_view("summary") is .Some(std.json.Value.Null)
+    assert items[2].get("text")?.as_f64() == .Some(1.0)
+}
+
+test "text that arrives after an omitted field is still kept" {
+    let r = reader()
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0}]}}]}")?
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"hi\",\"index\":0}]}}]}")?
+    let end = done(mut r)?
+    let .Some(raw) = end.message.provider_meta.extra.get_view(REASONING_DETAILS_KEY) else { assert false; return }
+    let items = loose.items_of(raw)
+    assert items.len() == 1
+    assert loose.text_at(items[0], "text") == .Some("hi")
+}
+
 test "long tool arguments aren't cloned every piece" {
     let r = reader()
     feed(mut r, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"k\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"text\\\":\\\"\"}}]}}]}")?

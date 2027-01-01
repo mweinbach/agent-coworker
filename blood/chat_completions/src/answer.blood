@@ -34,6 +34,8 @@ pub struct AnswerReader {
     /// Growing `text`/`summary` for each `details` entry, written back in [[flush_details]].
     priv detail_fields: Vec<str> = [],
     priv detail_bodies: Vec<str> = [],
+    /// False until a string arrives for that field, so omitted/null/non-string shapes stay as they were.
+    priv detail_has_text: Vec<bool> = [],
     priv texts: Vec<str> = [],
     priv text_is_open: bool = false,
     priv calls: Vec<ToolCall> = [],
@@ -250,7 +252,7 @@ priv fn detail_field(d: std.json.Value) -> Option<str> {
 priv fn AnswerReader.keep_detail(mut r: AnswerReader, d: std.json.Value) {
     let .Some(field) = detail_field(d) else {
         let again = loose.value_at(d, "id").is_some() && r.last_like(d, .Some("data")).is_some()
-        if !again { r.push_detail(d.clone(), "", "") }
+        if !again { r.push_detail(d.clone(), "", "", false) }
         return
     }
     let at = r.last_like(d, .None)
@@ -264,24 +266,29 @@ priv fn AnswerReader.keep_detail(mut r: AnswerReader, d: std.json.Value) {
         let body = std.mem.replace(mut r.detail_bodies[i], "")
         body.push(more)
         r.detail_bodies[i] = body
+        r.detail_has_text[i] = true
     }
     r.merge_detail_keys(i, d)
 }
 
-priv fn AnswerReader.push_detail(mut r: AnswerReader, move d: std.json.Value, move field: str, move body: str) {
+priv fn AnswerReader.push_detail(mut r: AnswerReader, move d: std.json.Value, move field: str, move body: str, has_text: bool) {
     r.details.push(d)
     r.detail_fields.push(field)
     r.detail_bodies.push(body)
+    r.detail_has_text.push(has_text)
 }
 
 priv fn AnswerReader.start_detail(mut r: AnswerReader, d: std.json.Value, field: str) {
     let .Some(m) = config_core.object_of(d) else {
-        r.push_detail(d.clone(), field.clone(), "")
+        r.push_detail(d.clone(), field.clone(), "", false)
         return
     }
-    let body = (config_core.text_at(m, field) ?? "").clone()
-    m.insert(field.clone(), std.json.Value.Str { value: "" })
-    r.push_detail(config_core.object_value(m), field.clone(), body)
+    if config_core.text_at(m, field) is .Some(body) {
+        m.insert(field.clone(), std.json.Value.Str { value: "" })
+        r.push_detail(config_core.object_value(m), field.clone(), body, true)
+    } else {
+        r.push_detail(config_core.object_value(m), field.clone(), "", false)
+    }
 }
 
 /// Later chunks may add `signature` and the like. Type, index, and the growing text field are already stored.
@@ -304,7 +311,7 @@ priv fn AnswerReader.merge_detail_keys(mut r: AnswerReader, i: u64, d: std.json.
 priv fn AnswerReader.flush_details(mut r: AnswerReader) {
     for i in 0..r.details.len() {
         let field = r.detail_fields[i]
-        if field.is_empty() { continue }
+        if field.is_empty() || !r.detail_has_text[i] { continue }
         if !r.details[i].is_object() { continue }
         let stored = std.mem.replace(mut r.details[i], std.json.Value.Null)
         let m = config_core.object_from(stored) ?? Map.new()

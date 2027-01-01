@@ -1,0 +1,320 @@
+/// A web page as a tree. It isn't the tree of a browser: it knows which tags end others, and nothing about styles or scripts.
+/// The page is not trusted, so the number of elements and their depth are bounded, and one pass over the source makes the tree.
+namespace web_tools
+
+/// Of 5 MiB of HTML, a page for people has some 100,000.
+const MAX_NODES: u64 = 400_000
+/// What is deeper than this is read as if it stood here. The writer calls itself for each level.
+const MAX_DEPTH: u64 = 100
+
+/// An element, or text when it has no tag. Node 0 is the page itself, so 0 as a relative means that there is none.
+struct Node {
+    /// In lower case.
+    tag: str = "",
+    /// The part of the source with the text, or with the attributes.
+    from: u64 = 0,
+    to: u64 = 0,
+    parent: u64 = 0,
+    first: u64 = 0,
+    last: u64 = 0,
+    next: u64 = 0,
+}
+
+struct Page {
+    html: str,
+    /// A parent is always before its children.
+    nodes: Vec<Node> = [],
+    title: str = "",
+    /// What `<base>` says.
+    base: Option<str> = .None,
+    is_cut: bool = false,
+}
+
+fn Page.text(page: Page, node: u64) -> str {
+    html.decode_entities(page.html[page.nodes[node].from..page.nodes[node].to].clone())
+}
+
+/// How much of the attributes of a tag is read. Some are asked for again by everything inside of the element.
+priv const MAX_ATTRIBUTES: u64 = 16 * 1024
+
+/// The value of an attribute, which is empty for one without a value.
+fn Page.attr(page: Page, node: u64, name: str) -> Option<str> {
+    let n = page.nodes[node]
+    if n.tag.is_empty() || n.from == n.to { return .None }
+    let tag = page.html[n.from..page.html.floor_char_boundary(std.num.min(n.to, n.from + MAX_ATTRIBUTES))]
+    let .Some((from, to)) = attribute(tag, name) else { return .None }
+    .Some(html.decode_entities_in(tag[from..to].clone(), .Attribute))
+}
+
+/// The words of the class and the id.
+fn Page.classes(page: Page, node: u64) -> Vec<str> {
+    let names = page.attr(node, "class") ?? ""
+    if page.attr(node, "id") is .Some(id) { names.push(" $id") }
+    std.text.split_whitespace(std.text.ascii_lower_str(names))
+}
+
+/// The first element with a tag inside a node, or 0.
+fn Page.find(page: Page, node: u64, tag: str) -> u64 {
+    let at = page.nodes[node].first
+    let depth: u64 = 0
+    while at != 0 {
+        if page.nodes[at].tag == tag { return at }
+        if page.nodes[at].first != 0 {
+            at = page.nodes[at].first
+            depth += 1
+            continue
+        }
+        while page.nodes[at].next == 0 {
+            if depth == 0 { return 0 }
+            at = page.nodes[at].parent
+            depth -= 1
+        }
+        at = page.nodes[at].next
+    }
+    0
+}
+
+/// Tags that never have an end tag.
+priv fn is_void(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" | "img" | "input" | "link" | "meta"
+        | "param" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+/// Tags that stand in lines of their own.
+fn is_block(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "body" | "caption" | "center" | "dd" | "details" | "dialog" | "dir" | "div"
+        | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header"
+        | "hgroup" | "hr" | "legend" | "li" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "search" | "section" | "summary"
+        | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "ul" => true
+        _ => false
+    }
+}
+
+/// From 1 to 6, or 0 for other tags.
+fn heading_level(tag: str) -> u64 {
+    match tag { "h1" => 1, "h2" => 2, "h3" => 3, "h4" => 4, "h5" => 5, "h6" => 6, _ => 0 }
+}
+
+/// Where a tag ends, from the end of its name on. A ">" in quotes is part of a value, but only after "=".
+priv fn tag_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '>' { return at + 1 }
+        at += 1
+        if b != '=' { continue }
+        while at < s.len() && std.text.is_ascii_space(s.byte(at)) { at += 1 }
+        if at < s.len() && s.byte(at) is '\'' | '"' {
+            at = std.num.min(std.text.find_byte_in(s, at + 1, s.len(), s.byte(at)) + 1, s.len())
+        } else { while at < s.len() && !std.text.is_ascii_space(s.byte(at)) && s.byte(at) != '>' { at += 1 } }
+    }
+    s.len()
+}
+
+/// Where the value of an attribute is in what follows the name of a tag, without its quotes.
+priv fn attribute(tag: str, name: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while at < tag.len() {
+        while at < tag.len() && (std.text.is_ascii_space(tag.byte(at)) || tag.byte(at) is '/' | '=' | '>') { at += 1 }
+        let start = at
+        while at < tag.len() && !std.text.is_ascii_space(tag.byte(at)) && !(tag.byte(at) is '/' | '=' | '>') { at += 1 }
+        let end = at
+        while at < tag.len() && std.text.is_ascii_space(tag.byte(at)) { at += 1 }
+        let (from, to) = (end, end)
+        if at < tag.len() && tag.byte(at) == '=' {
+            at += 1
+            while at < tag.len() && std.text.is_ascii_space(tag.byte(at)) { at += 1 }
+            from = at
+            if at < tag.len() && tag.byte(at) is '\'' | '"' {
+                from += 1
+                to = std.text.find_byte_in(tag, from, tag.len(), tag.byte(at))
+                at = std.num.min(to + 1, tag.len())
+            } else {
+                while at < tag.len() && !std.text.is_ascii_space(tag.byte(at)) && tag.byte(at) != '>' { at += 1 }
+                to = at
+            }
+        }
+        if end > start && std.text.eq_ignore_ascii_case(tag[start..end], name) { return .Some((from, to)) }
+    }
+    .None
+}
+
+/// Where the end tag of an element starts that holds no other tags. `lower` is the source in lower case.
+priv fn raw_end(lower: str, from: u64, name: str) -> u64 {
+    let at = from
+    loop {
+        let .Ok(found) = try lower.find_from("</$name", at) else { return lower.len() }
+        at = found + 2 + name.len()
+        if at >= lower.len() || std.text.is_ascii_space(lower.byte(at)) || lower.byte(at) is '/' | '>' { return found }
+    }
+}
+
+/// The elements that are open, from the outside in.
+priv struct Open {
+    stack: Vec<u64> = [0],
+    /// How many elements are open that are too deep to be there.
+    over: u64 = 0,
+}
+
+/// Ends the innermost element with one of these names, and all in it, unless one of `bounds` is around the place first.
+priv fn Open.end(mut open: Open, page: Page, names: [str], bounds: [str]) {
+    let i = open.stack.len()
+    while i > 1 {
+        i -= 1
+        let tag = page.nodes[open.stack[i]].tag
+        if config_core.one_of(tag, names) {
+            while open.stack.len() > i { let _ = open.stack.pop() ?? 0 }
+            return
+        }
+        if config_core.one_of(tag, bounds) { return }
+    }
+}
+
+/// What the start of a tag ends. Most pages leave out some end tags.
+priv fn Open.make_room(mut open: Open, page: Page, tag: str) {
+    if open.stack.len() > 1 && page.nodes[open.stack[open.stack.len() - 1]].tag == "head" &&
+        !(tag is "meta" | "link" | "base" | "script" | "style" | "title" | "noscript" | "template") {
+        open.end(page, ["head"], [])
+    }
+    if is_block(tag) { open.end(page, ["p"], ["table", "td", "th", "button", "caption", "object"]) }
+    match tag {
+        "li" => open.end(page, ["li"], ["ul", "ol", "menu", "dir", "table", "td", "th"])
+        "dt" | "dd" => open.end(page, ["dt", "dd"], ["dl", "table", "td", "th"])
+        "tr" => open.end(page, ["tr"], ["table"])
+        "td" | "th" => open.end(page, ["td", "th"], ["tr", "table"])
+        "thead" | "tbody" | "tfoot" => open.end(page, ["thead", "tbody", "tfoot", "caption"], ["table"])
+        "a" => open.end(page, ["a"], ["table", "td", "th", "caption"])
+        "button" => open.end(page, ["button"], ["table", "td", "th"])
+        "option" => open.end(page, ["option"], ["select"])
+        _ => {}
+    }
+}
+
+/// Whether a cell would be in a table, but in no row of it. Browsers put it in one.
+priv fn Open.needs_row(open: Open, page: Page) -> bool {
+    let i = open.stack.len()
+    while i > 1 {
+        i -= 1
+        match page.nodes[open.stack[i]].tag {
+            "tr" | "td" | "th" => return false
+            "table" | "thead" | "tbody" | "tfoot" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn Open.end_tag(mut open: Open, page: Page, tag: str) {
+    if open.over > 0 {
+        open.over -= 1
+        return
+    }
+    if tag is "html" | "body" { return }
+    if heading_level(tag) > 0 { return open.end(page, ["h1", "h2", "h3", "h4", "h5", "h6"], ["table", "td", "th"]) }
+    if tag is "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" { return open.end(page, [tag.clone()], ["table"]) }
+    // The last cell can still be open here.
+    if tag == "table" { return open.end(page, ["table"], []) }
+    open.end(page, [tag.clone()], ["table", "td", "th", "caption"])
+}
+
+priv fn Page.add(mut page: Page, parent: u64, move node: Node) -> u64 {
+    let at = page.nodes.len()
+    node.parent = parent
+    page.nodes.push(node)
+    let last = page.nodes[parent].last
+    if last == 0 { page.nodes[parent].first = at } else { page.nodes[last].next = at }
+    page.nodes[parent].last = at
+    at
+}
+
+fn read_page(source: str) -> Page {
+    let page = Page { html: source.clone() }
+    page.nodes.push(Node { tag: "html" })
+    let lower = std.text.ascii_lower_str(source)
+    let open = Open {}
+    let at: u64 = 0
+    // Inside a drawing or a template nothing is kept. This is its tag, and how many of them are open.
+    let omit = ""
+    let depth: u64 = 0
+    while at < source.len() {
+        if page.nodes.len() + 2 > MAX_NODES {
+            page.is_cut = true
+            break
+        }
+        // What starts no tag is text, "<" included.
+        let start = at
+        loop {
+            at = std.text.find_byte_in(source, at, source.len(), '<')
+            if at + 1 >= source.len() {
+                at = source.len()
+                break
+            }
+            if std.text.is_ascii_alpha(source.byte(at + 1)) || source.byte(at + 1) is '/' | '!' | '?' { break }
+            at += 1
+        }
+        if at > start && omit.is_empty() {
+            let _ = page.add(open.stack[open.stack.len() - 1], Node { from: start, to: at })
+        }
+        if at == source.len() { break }
+        if source.byte(at + 1) is '!' | '?' {
+            at = if source[at..].starts_with("<!--") {
+                if (try source.find_from("-->", at + 4)) is .Ok(end) { end + 3 } else { source.len() }
+            } else { std.num.min(std.text.find_byte_in(source, at, source.len(), '>') + 1, source.len()) }
+            continue
+        }
+        let is_end = source.byte(at + 1) == '/'
+        let from = at + (if is_end { 2 } else { 1 })
+        let end = from
+        while end < source.len() && !std.text.is_ascii_space(source.byte(end)) && !(source.byte(end) is '/' | '>') { end += 1 }
+        let tag = lower[from..end]
+        at = tag_end(source, end)
+        if !omit.is_empty() {
+            if tag == omit {
+                if is_end { depth -= 1 } else if !source[end..at].ends_with("/>") { depth += 1 }
+                if depth == 0 { omit = "" }
+            }
+            continue
+        }
+        if is_end {
+            open.end_tag(page, tag)
+            continue
+        }
+        match tag {
+            "script" | "style" | "noscript" | "iframe" | "textarea" | "title" | "xmp" | "noembed" | "noframes" => {
+                let to = raw_end(lower, at, tag)
+                if tag == "title" && page.title.is_empty() && to < source.len() && to - at <= 2000 {
+                    page.title = std.text.join(std.text.split_whitespace(html.decode_entities(source[at..to].clone())), " ")
+                }
+                at = tag_end(source, std.num.min(to + 2 + tag.len(), source.len()))
+                continue
+            }
+            "svg" | "canvas" | "template" => {
+                if !source[end..at].ends_with("/>") {
+                    omit = tag.clone()
+                    depth = 1
+                }
+                continue
+            }
+            "html" => continue
+            "base" => {
+                if page.base.is_none() && attribute(source[end..at], "href") is .Some((a, b)) {
+                    page.base = .Some(html.decode_entities_in(source[end+a..end+b].clone(), .Attribute))
+                }
+                continue
+            }
+            _ => {}
+        }
+        open.make_room(page, tag)
+        if tag is "td" | "th" && open.needs_row(page) && open.stack.len() < MAX_DEPTH {
+            open.stack.push(page.add(open.stack[open.stack.len() - 1], Node { tag: "tr", from: end, to: end }))
+        }
+        let node = page.add(open.stack[open.stack.len() - 1], Node { tag: tag.clone(), from: end, to: at })
+        if is_void(tag) { continue }
+        if open.stack.len() < MAX_DEPTH { open.stack.push(node) } else { open.over += 1 }
+    }
+    page
+}

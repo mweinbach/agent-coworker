@@ -65,6 +65,122 @@ test "links lead to whole addresses, also in tables, so that a page can be follo
 }
 
 test "the title of a page is kept as its name" {
-    assert title_of("<html><head><TITLE lang=en>\n Tom &amp; Jerry\n  2026 </TITLE></head>") == "Tom & Jerry 2026"
-    assert title_of("<p>no title</p>") == "" && title_of("<title>open") == ""
+    assert read_page("<html><head><TITLE lang=en>\n Tom &amp; Jerry\n  2026 </TITLE></head>").title == "Tom & Jerry 2026"
+    assert read_page("<p>no title</p>").title == "" && read_page("<title>open").title == ""
+}
+
+priv fn shown(body: str) -> str { page_text("<main>$body</main>", try std.url.parse("https://site.example/docs/page?x=1"), 5000) }
+
+test "a table that only places things keeps its links and lines" {
+    // As Hacker News does it.
+    let page = """
+        <table id=hnmain><tr><td><table><tr><td><a href="/news">News</a></td><td><a href="/ask">Ask</a></td></tr></table></td></tr>
+        <tr><td><table><tr class=athing><td>1.</td><td><a href="https://a.example/x">First story</a></td></tr>
+        <tr><td></td><td>796 points <a href="/item?id=1">305 comments</a></td></tr><tr class=spacer></tr>
+        <tr class=athing><td>2.</td><td><a href="https://b.example/">Second</a></td></tr></table></td></tr></table>
+        """
+    assert shown(page) == """
+        [News](https://site.example/news) [Ask](https://site.example/ask)
+
+        1. [First story](https://a.example/x)
+        796 points [305 comments](https://site.example/item?id=1)
+
+        2. [Second](https://b.example/)
+        """.trim()
+}
+
+test "a table of data has all of its columns in each row" {
+    assert shown("<table><tr><th>A<th colspan=2>B<tr><td rowspan=2>x|y<td>1<td>2<tr><td>3<td><ul><li>p<li>q</ul></table><p>after") == """
+        | A | B | |
+        | --- | --- | --- |
+        | x\\|y | 1 | 2 |
+        | x\\|y | 3 | p; q |
+
+        after
+        """.trim()
+    assert shown("<table><tr><th>A<tr><td>1<td>2<td>3</table>") == "| A |\n| --- |\n| 1 | 2 | 3 |"
+}
+
+test "lists keep their numbers and what is in their items" {
+    assert shown("<ol start=3><li>three<li value=7><p>seven</p><pre><code class=language-sh>ls\n  -l\n</code></pre><li>eight<ul><li>in<li></ul></ol>") == """
+        3. three
+        7. seven
+
+           ```sh
+           ls
+             -l
+           ```
+
+        8. eight
+           - in
+        """.trim()
+}
+
+test "listings have their language and nothing but the code" {
+    assert shown("<div class='highlight-python3 notranslate'><pre><span class=linenos>1</span>a = 1\n<span class=linenos>2</span>b</pre></div>") == "```python3\na = 1\nb\n```"
+    assert shown("<pre><code class=language-md>```\nx\n```</code><button>copy</button><div>md</div></pre>") == "````md\n```\nx\n```\n````"
+    assert shown("<pre class=code><code class=language-mjs>import a</code><code class=language-cjs>require(a)</code></pre>") == "```mjs\nimport a\n```\n\n```cjs\nrequire(a)\n```"
+    assert shown("<pre><div class=line>one</div><div class=line>two</div></pre>") == "```\none\ntwo\n```"
+    assert shown("<p>Use <code>a`b</code> and <code>c</code><code>d</code>") == "Use `` a`b `` and `c` `d`"
+}
+
+test "links to the page itself are only their text" {
+    assert shown("<h2 id=a><a href='#a'>Setup</a><a href='#a'>¶</a></h2><p><a href='/docs/page?x=1#b'>below</a> <a href='/docs/other#b'>other</a>") == "## Setup\n\nbelow [other](https://site.example/docs/other#b)"
+}
+
+test "a link around a card is on its heading" {
+    assert shown("<a href=/n/1><div><h3>Title</h3><p>What it is about.</p></div></a>") == "### [Title](https://site.example/n/1)\n\nWhat it is about."
+}
+
+test "pictures have their description and address" {
+    assert shown("<p><img src=/a.png alt='A [b]'><img src=b.png alt=''><img src='data:image/gif;base64,x' data-src=/c.png alt=C></p>") == "![A \\[b\\]](https://site.example/a.png)![C](https://site.example/c.png)"
+    assert shown("<a href=/x><img src=/a.png alt=Logo></a> <a href=/y><svg></svg></a> <a href=/z aria-label=Next><svg></svg></a>") == "[Logo](https://site.example/x) [Next](https://site.example/z)"
+}
+
+test "powers, footnotes and formulas" {
+    assert shown("<p>10<sup>6</sup> x<sup>-12</sup> 1<sup>st</sup> said.<sup><a href='#n'>[4]</a></sup></p>") == "10^6 x^(-12) 1st said.[4]"
+    assert shown("<p><math><mfrac><mrow><mo>-</mo><mi>b</mi></mrow><mn>2</mn></mfrac><msqrt><msup><mi>x</mi><mn>12</mn></msup></msqrt></math></p>") == "$$\\frac{-b}{2}\\sqrt{x^{12}}$$"
+    assert shown("<math alttext='a^2'><mi>wrong</mi></math>") == "$$a^2$$"
+}
+
+test "menus and notices are left out, but not what only looks like one" {
+    let rest = std.text.repeat("<p>Much text of the page.</p>", 20)
+    let out = shown("""
+        <nav>N1</nav><div class="page-toc"><a href=/1>N2</a></div><div class="cookie-banner">N3</div><form role=search>N4</form>
+        <ul><li><a hreflang=de href=/d>N5</a><li><a hreflang=fr href=/f>N6</a><li><a hreflang=es href=/e>N7</a><li><a hreflang=it href=/i>N8</a></ul>
+        <aside class=note>Y1</aside><div class="sidebar-layout">Y2 is long and has no links.</div><pre><span class=menu>Y3</span></pre>
+        <h3><button aria-expanded=false>Y4</button></h3><button>N9</button><div role=tablist><button role=tab>Y5</button></div>$rest
+        """)
+    for n in 1..10 { assert !out.contains("N$n") }
+    for n in 1..6 { assert out.contains("Y$n") }
+    // The page is all there is, whatever it is called.
+    assert shown("<div class=sidebar><a href=https://a.example/>Only this</a></div>") == "[Only this](https://a.example/)"
+}
+
+test "a page that leaves out end tags is read to its end" {
+    assert shown("<table><tr><th>a<td>b</table><p>one<p>two<dl><dt>t<dd>d<dd>e</dl><h2>H</h3>text") == "| a | b |\n| --- | --- |\n\none\n\ntwo\n\nt\n\nd\n\ne\n\n## H\n\ntext"
+    // More tables than elements can be in each other.
+    assert shown("${std.text.repeat("<table><tr><th>a<td>b</table>", 200)}<p>end").ends_with("\n\nend")
+}
+
+test "tables keep what is not where it should be" {
+    assert shown("<table><th>a<th>b<tr><td>1<td>2</table>") == "| a | b |\n| --- | --- |\n| 1 | 2 |"
+    assert shown("<table><tbody><td>only<td>cells</table>") == "only cells"
+    assert shown("<table><form><tr><th>a<td>b<tr><form><th>c<td>d</form></form></table>") == "| a | b |\n| --- | --- |\n| c | d |"
+    assert shown("<table><form><caption>C</caption><tr><th>a<td>b</form></table>") == "**C**\n\n| a | b |\n| --- | --- |"
+    assert shown("<table>before<tr><div>also</div><th>a<td>b</table>") == "before\n\nalso\n\n| a | b |\n| --- | --- |"
+}
+
+test "numbers in a listing are only left out beside the lines that they count" {
+    assert shown("<pre>1\n2\n3</pre>") == "```\n1\n2\n3\n```"
+    assert shown("<table><tr><td><pre>9\n10</pre><td><pre>a\nb</pre></table>") == "```\na\nb\n```"
+    assert shown("<table><tr><td><pre>1\n1\n2</pre><td><pre>a</pre></table>") == "```\n1\n1\n2\n```\n\n```\na\n```"
+    // Only the next cell counts, and no cell around the table.
+    assert shown("<table><tr><td><pre>1\n2</pre><td>text<td><pre>a</pre></table>").contains("```\n1\n2\n```")
+    assert shown("<table><tr><td><table><tr><th><pre>1\n2</pre></table><td><pre>a</pre></table>").contains("```\n1\n2\n```")
+    assert shown("<table><tr><td><pre>18446744073709551615\n1</pre><td><pre>a</pre></table>").contains("18446744073709551615\n1")
+}
+
+test "a list that starts an item is nested in it" {
+    assert shown("<ul><li><ul><li>a<li>b</ul><li>c</ul>") == "- - a\n  - b\n- c"
 }

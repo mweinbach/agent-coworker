@@ -22,7 +22,8 @@ struct Post {
 
 enum Content {
     Redirect { location: str },
-    Text { html: bool },
+    /// `mime` is the whole header, which can name an encoding.
+    Text { html: bool, mime: str },
     Download { kind: str, name: str, mime: str },
     Json,
 }

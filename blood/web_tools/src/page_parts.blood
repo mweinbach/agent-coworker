@@ -1,0 +1,215 @@
+/// Which parts of a page are its content. Menus and what can't be seen are left out, the second also because hidden text is
+/// where somebody would put words that only a model reads.
+namespace web_tools
+
+/// How much is left out. A page that loses nearly everything is read again with less care.
+@derive(Copy, Eq, Show)
+enum Care {
+    /// Also what only its class or id calls a menu, a notice and the like.
+    Names
+    /// What the tags, roles and styles of the page itself say.
+    Tags
+    /// What is hidden too, for pages that a script shows when it is ready.
+    Hidden
+}
+
+/// What is known about the elements of a page. Each list has a place for every node.
+struct Parts {
+    dropped: Vec<bool>,
+    /// Bytes of text that aren't white space, in what isn't dropped.
+    text: Vec<u64>,
+    /// What stands somewhere inside of the element: `HAS_BLOCK` and the others.
+    holds: Vec<u8>,
+}
+
+const HAS_BLOCK: u8 = 1
+const HAS_HEADING: u8 = 2
+const HAS_TABLE: u8 = 4
+const HAS_PRE: u8 = 8
+const HAS_PICTURE: u8 = 16
+const HAS_TITLE: u8 = 32
+/// Rows or cells.
+const HAS_CELL: u8 = 64
+
+fn Parts.has(parts: Parts, node: u64, what: u8) -> bool { parts.holds[node] & what != 0 }
+
+priv fn solid_bytes(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if !std.text.is_ascii_space(text.byte(i)) { n += 1 } }
+    n
+}
+
+/// Adds up what is inside of each element. Children come after their parents, so this goes from the end to the start.
+priv fn Parts.count(mut parts: Parts, page: Page, own: [u64]) {
+    for i in 0..page.nodes.len() {
+        parts.text[i] = if parts.dropped[i] { 0 } else { own[i] }
+        parts.holds[i] = 0
+    }
+    let i = page.nodes.len()
+    while i > 1 {
+        i -= 1
+        if parts.dropped[i] { continue }
+        let parent = page.nodes[i].parent
+        let (text, holds) = (parts.text[i], parts.holds[i])
+        parts.text[parent] += text
+        parts.holds[parent] |= holds | match page.nodes[i].tag {
+            "h1" => HAS_BLOCK | HAS_HEADING | HAS_TITLE
+            "h2" | "h3" | "h4" | "h5" | "h6" => HAS_BLOCK | HAS_HEADING
+            "table" => HAS_BLOCK | HAS_TABLE
+            "pre" => HAS_BLOCK | HAS_PRE
+            "img" => HAS_PICTURE
+            "tr" | "td" | "th" => HAS_BLOCK | HAS_CELL
+            other => if is_block(other) { HAS_BLOCK } else { 0 }
+        }
+    }
+}
+
+fn parts_of(page: Page, care: Care) -> Parts {
+    let count = page.nodes.len()
+    let parts = Parts { dropped: Vec.filled(count, false), text: Vec.filled(count, 0), holds: Vec.filled(count, 0) }
+    let own: Vec<u64> = Vec.filled(count, 0)
+    // The same for text in links, for all of the page.
+    let linked: Vec<u64> = Vec.filled(count, 0)
+    for i in 1..count {
+        let n = page.nodes[i]
+        if n.tag.is_empty() { own[i] = solid_bytes(page.html[n.from..n.to]) }
+    }
+    parts.count(page, own)
+    let i = count
+    while i > 1 {
+        i -= 1
+        let share = if page.nodes[i].tag == "a" { parts.text[i] } else { linked[i] }
+        linked[i] = share
+        linked[page.nodes[i].parent] += share
+    }
+    for i in 1..count {
+        let parent = page.nodes[i].parent
+        parts.dropped[i] = parts.dropped[parent] || (!page.nodes[i].tag.is_empty() && (
+            is_furniture(page, parts, i) || (care != .Hidden && is_hidden(page, i)) ||
+            (care == .Names && is_noise(page, parts, linked[i], i))
+        ))
+    }
+    parts.count(page, own)
+    parts
+}
+
+/// What no page means as its content, by the tag or the role.
+priv fn is_furniture(page: Page, parts: Parts, i: u64) -> bool {
+    match page.nodes[i].tag {
+        "head" | "nav" | "footer" | "object" | "embed" | "link" | "meta" | "input" | "select" | "datalist" | "dialog" | "audio"
+        | "video" | "map" | "progress" | "meter" => return true
+        // A question that opens its answer is often a button in a heading.
+        "button" => return (page.attr(i, "role") ?? "") != "tab" && !(page.attr(i, "aria-expanded").is_some() && in_heading(page, i))
+        _ => {}
+    }
+    match page.attr(i, "role") ?? "" {
+        "navigation" | "search" | "contentinfo" | "dialog" | "alertdialog" | "menu" | "menubar" | "toolbar" | "tooltip" =>
+            !parts.has(i, HAS_TITLE)
+        _ => false
+    }
+}
+
+priv fn in_heading(page: Page, i: u64) -> bool {
+    let at = page.nodes[i].parent
+    while at != 0 {
+        let tag = page.nodes[at].tag
+        if heading_level(tag) > 0 || tag is "summary" | "dt" { return true }
+        at = page.nodes[at].parent
+    }
+    false
+}
+
+priv fn is_hidden(page: Page, i: u64) -> bool {
+    // The panels behind the other tabs, such as the same example in another language, are for the reader too.
+    if (page.attr(i, "role") ?? "") == "tabpanel" { return false }
+    if page.attr(i, "hidden") is .Some(value) && !std.text.eq_ignore_ascii_case(value, "until-found") { return true }
+    if (page.attr(i, "aria-hidden") ?? "") == "true" { return true }
+    if page.attr(i, "style") is .Some(style) {
+        let plain = std.text.ascii_lower_str(std.text.join(std.text.split_whitespace(style), ""))
+        for word in ["display:none", "visibility:hidden", "font-size:0;", "font-size:0px"] { if plain.contains(word) { return true } }
+        if plain.ends_with("font-size:0") { return true }
+    }
+    false
+}
+
+/// Only elements that hold other things can be a menu. A word in a colored line of code is not one, whatever its class is.
+priv fn is_noise(page: Page, parts: Parts, linked: u64, i: u64) -> bool {
+    let tag = page.nodes[i].tag
+    let text = parts.text[i]
+    let words = page.classes(i)
+    // Words for programs that read the page aloud, such as "opens in a new tab". Headings can be hidden like this too.
+    if heading_level(tag) == 0 && !parts.has(i, HAS_HEADING) {
+        for word in words { if word is "sr-only" | "visually-hidden" | "screen-reader-text" | "screen-reader-only" { return true } }
+    }
+    if tag is "span" {
+        for word in words { if word is "mw-editsection" | "noprint" { return true } }
+        return false
+    }
+    if !(tag is "div" | "section" | "aside" | "ul" | "ol" | "header" | "form" | "table" | "details" | "p") { return false }
+    if parts.has(i, HAS_TITLE) || 2 * text > parts.text[0] { return false }
+    if tag is "ul" | "ol" && is_language_list(page, i) { return true }
+    let is_menu = false
+    let is_notice = false
+    for word in words {
+        // A page itself says that these are of no use on paper.
+        if word is "noprint" | "no-print" | "d-print-none" | "print:hidden" | "navbox" | "catlinks" { return true }
+        for part in word.replace("_", "-").replace(":", "-").split("-") {
+            match part {
+                "nav" | "navbar" | "navigation" | "sidebar" | "sidenav" | "menu" | "dropdown" | "breadcrumb" | "breadcrumbs" | "pagination"
+                | "pager" | "toc" | "tableofcontents" | "share" | "sharing" | "social" | "footer" | "related" => is_menu = true
+                "cookie" | "cookies" | "consent" | "gdpr" | "newsletter" | "subscribe" | "advert" | "advertisement" | "ads" | "promo"
+                | "popup" | "modal" | "skip" => is_notice = true
+                _ => {}
+            }
+        }
+    }
+    // An article about cookies can have such a class too, but it is longer than a notice.
+    (is_menu && 2 * linked >= text) || (is_notice && text < 1000)
+}
+
+/// The same page in many languages.
+priv fn is_language_list(page: Page, list: u64) -> bool {
+    let all: u64 = 0
+    let marked: u64 = 0
+    let at = page.nodes[list].first
+    while at != 0 {
+        if page.nodes[at].tag == "li" {
+            all += 1
+            let link = page.find(at, "a")
+            if link != 0 && page.attr(link, "hreflang").is_some() { marked += 1 }
+        }
+        at = page.nodes[at].next
+    }
+    all >= 4 && 4 * marked >= 3 * all
+}
+
+/// The elements to read, best first: the first `<main>`, an `<article>`, `<body>` and the page. A list of many articles is no
+/// article, so one of them only counts when most of the text is in it.
+fn roots(page: Page, parts: Parts) -> Vec<u64> {
+    let (main, article, body) = (0u64, 0u64, 0u64)
+    let all: u64 = 0
+    for i in 1..page.nodes.len() {
+        if parts.dropped[i] || parts.text[i] == 0 { continue }
+        let tag = page.nodes[i].tag
+        if tag == "body" && body == 0 { body = i }
+        if main == 0 && (tag == "main" || (page.attr(i, "role") ?? "") == "main") { main = i }
+        if tag == "article" && !in_article(page, i) {
+            if article == 0 || parts.text[i] > parts.text[article] { article = i }
+            all += parts.text[i]
+        }
+    }
+    if article != 0 && 2 * parts.text[article] < all { article = 0 }
+    let out: Vec<u64> = []
+    for i in [main, article, body] { if i != 0 { out.push(i) } }
+    out.push(0)
+    out
+}
+
+priv fn in_article(page: Page, i: u64) -> bool {
+    let at = page.nodes[i].parent
+    while at != 0 {
+        if page.nodes[at].tag == "article" { return true }
+        at = page.nodes[at].parent
+    }
+    false
+}

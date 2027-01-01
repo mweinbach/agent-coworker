@@ -26,6 +26,8 @@ fn fixture(mut peer: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.s
             let text = std.text.repeat("INTRO-NOISE ", 500)
             peer.answer(200, [("Content-Type", "text/html; charset=utf-8")], "<body><div>$text</div><main><h2>Welcome</h2><p>Requested content</p></main></body>")
         }
+        "/latin" => peer.answer(200, [("Content-Type", "text/html; charset=iso-8859-1")], b"<title>Caf\xe9</title><p>Cr\xe8me</p>")
+        "/app" => peer.answer(200, [("Content-Type", "text/html")], "<title>App</title><div id=root></div><script>start()</script>")
         "/partial" => {
             if peer.begin(200, []) {
                 let _ = peer.send("first")
@@ -76,7 +78,7 @@ test "real HTML and inline streams, per-hop redirects, Location required and blo
             let received = provide { std.sys.Dns.Memory, ToFixture } {
                 std.sys.DnsTable.set("docs.example.test", ["8.8.8.8"])
                 std.sys.DnsTable.set("later.example.test", ["8.8.8.8"])
-                apply(ctx, origin, ["/old/start", "/relative", "/loop", "/private", "/local", "/bad", "/missing", "/404", "/long"])
+                apply(ctx, origin, ["/old/start", "/relative", "/loop", "/private", "/local", "/bad", "/missing", "/404", "/long", "/latin", "/app"])
             }
             server.cancel()
             received
@@ -90,6 +92,8 @@ test "real HTML and inline streams, per-hop redirects, Location required and blo
             assert err.message.contains(part)
         }
         assert all[8].clone()?.contains(std.text.repeat("🙂", 500)) && all[8].clone()?.contains("[Truncated at 500 chars]")
+        assert all[9].clone()?.contains("Page title: Café\n\nCrème\n")
+        assert all[10].clone()?.contains("Page title: App\n\n[No readable text. The page may need JavaScript")
     }
 }
 

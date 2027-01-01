@@ -3,7 +3,7 @@
 namespace desktop
 
 @derive(Copy, Eq)
-priv enum DialogKind { Zenity, Kdialog }
+priv enum DialogKind { Zenity, Kdialog, Yad }
 
 priv enum Chooser {
     Missing
@@ -43,16 +43,16 @@ priv fn linux_open(opts: ui_desktop.OpenFileOptions) -> Option<Vec<str>> needs {
     ui_desktop.validate_open_options(opts)?
     if take_open("zenity",.Zenity,opts)? is .Some(paths) { return paths }
     if take_open("kdialog",.Kdialog,opts)? is .Some(paths) { return paths }
-    if take_open("yad",.Zenity,opts)? is .Some(paths) { return paths }
-    fail .Failed { message: "Install zenity or kdialog to choose files." }
+    if take_open("yad",.Yad,opts)? is .Some(paths) { return paths }
+    fail .Failed { message: "Install zenity, kdialog or yad to choose files." }
 }
 
 priv fn linux_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { std.sys.Process } fails { ui_desktop.Error } {
     ui_desktop.validate_save_options(opts)?
     if take_save("zenity",.Zenity,opts)? is .Some(path) { return path }
     if take_save("kdialog",.Kdialog,opts)? is .Some(path) { return path }
-    if take_save("yad",.Zenity,opts)? is .Some(path) { return path }
-    fail .Failed { message: "Install zenity or kdialog to choose a file." }
+    if take_save("yad",.Yad,opts)? is .Some(path) { return path }
+    fail .Failed { message: "Install zenity, kdialog or yad to choose a file." }
 }
 
 /// `.None` means the program was not there. `.Some(.None)` is a cancel. `.Some(.Some(paths))` is a choice.
@@ -85,6 +85,7 @@ fn dialog_open_args(kind: DialogKind, opts: ui_desktop.OpenFileOptions) -> Vec<s
     match kind {
         .Zenity => zenity_open_args(opts)
         .Kdialog => kdialog_open_args(opts)
+        .Yad => yad_open_args(opts)
     }
 }
 
@@ -92,6 +93,7 @@ fn dialog_save_args(kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Vec<s
     match kind {
         .Zenity => zenity_save_args(opts)
         .Kdialog => kdialog_save_args(opts)
+        .Yad => yad_save_args(opts)
     }
 }
 
@@ -113,6 +115,28 @@ priv fn zenity_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
     let args: Vec<str> = ["--file-selection","--save","--confirm-overwrite"]
     if opts.title is .Some(t) { args.push("--title=$t") }
     if opts.prompt is .Some(p) { args.push("--ok-label=$p") }
+    if save_start(opts) is .Some(start) { args.push("--filename=$start") }
+    for ext in opts.allowed_extensions { args.push("--file-filter=$ext | *.$ext") }
+    args
+}
+
+/// Yad dropped the `--file-selection` alias. `--file` is the current dialog flag.
+priv fn yad_open_args(opts: ui_desktop.OpenFileOptions) -> Vec<str> {
+    let args: Vec<str> = ["--file"]
+    if opts.title is .Some(t) { args.push("--title=$t") }
+    if opts.can_choose_directories && !opts.can_choose_files { args.push("--directory") }
+    if opts.allows_multiple {
+        args.push("--multiple")
+        args.push("--separator=|")
+    }
+    if opts.directory is .Some(dir) { args.push("--filename=${folder_start(dir)}") }
+    for ext in opts.allowed_extensions { args.push("--file-filter=$ext | *.$ext") }
+    args
+}
+
+priv fn yad_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+    let args: Vec<str> = ["--file","--save","--confirm-overwrite"]
+    if opts.title is .Some(t) { args.push("--title=$t") }
     if save_start(opts) is .Some(start) { args.push("--filename=$start") }
     for ext in opts.allowed_extensions { args.push("--file-filter=$ext | *.$ext") }
     args

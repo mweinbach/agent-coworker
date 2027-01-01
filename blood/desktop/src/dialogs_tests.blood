@@ -1,6 +1,6 @@
 namespace desktop
 
-test "zenity and kdialog are asked for a folder, files, or a place to save" {
+test "zenity, kdialog and yad are asked for a folder, files, or a place to save" {
     let folder = ui_desktop.OpenFileOptions {
         title: .Some("Choose a project"), prompt: .Some("Open"), directory: .Some("/work/app"),
         can_choose_directories: true, can_choose_files: false, allows_multiple: false,
@@ -9,6 +9,9 @@ test "zenity and kdialog are asked for a folder, files, or a place to save" {
         "--file-selection","--title=Choose a project","--ok-label=Open","--directory","--filename=/work/app/",
     ]
     assert dialog_open_args(.Kdialog,folder) == ["--title","Choose a project","--getexistingdirectory","/work/app"]
+    assert dialog_open_args(.Yad,folder) == [
+        "--file","--title=Choose a project","--directory","--filename=/work/app/",
+    ]
 
     let files = ui_desktop.OpenFileOptions {
         title: .Some("Attach files"), directory: .Some("/work"),
@@ -21,6 +24,10 @@ test "zenity and kdialog are asked for a folder, files, or a place to save" {
     assert dialog_open_args(.Kdialog,files) == [
         "--title","Attach files","--multiple","--separate-output","--getopenfilename","/work","*.png *.jpg",
     ]
+    assert dialog_open_args(.Yad,files) == [
+        "--file","--title=Attach files","--multiple","--separator=|","--filename=/work/",
+        "--file-filter=png | *.png","--file-filter=jpg | *.jpg",
+    ]
 
     let save = ui_desktop.SaveFileOptions {
         title: .Some("Save a copy"), directory: .Some("/work"), default_name: .Some("notes.json"),
@@ -31,7 +38,11 @@ test "zenity and kdialog are asked for a folder, files, or a place to save" {
         "--file-selection","--save","--confirm-overwrite","--title=Save a copy","--filename=$dest",
         "--file-filter=json | *.json",
     ]
-    assert dialog_save_args(.Kdialog,save) == ["--title","Save a copy","--getsavefilename",dest,"*.json"]
+    assert dialog_save_args(.Kdialog,save) == ["--title","Save a copy","--getsavefilename",dest.clone(),"*.json"]
+    assert dialog_save_args(.Yad,save) == [
+        "--file","--save","--confirm-overwrite","--title=Save a copy","--filename=$dest",
+        "--file-filter=json | *.json",
+    ]
 }
 
 test "paths from a chooser stay absolute, and a cancel prints nothing" {

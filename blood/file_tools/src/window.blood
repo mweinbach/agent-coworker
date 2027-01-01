@@ -3,14 +3,16 @@
 namespace file_tools
 
 priv const COLUMNS: u64 = 2000
+/// How much is counted at once while passing over lines before the window.
+priv const SKIP_BLOCK: u64 = 64 * 1024
 
 struct Window {
     first: u64,
     column: u64,
     last: u64,
     number: u64 = 1,
+    /// Scalars seen on this line. Before the first line shown it only says whether there were any.
     length: u64 = 0,
-    text: str = "",
     out: str = "",
     after_cr: bool = false,
     more: bool = false,
@@ -27,50 +29,147 @@ fn Window.of(args: std.json.Value) -> Window {
     Window.new(loose.count_at(args, "offset") ?? 1, loose.count_at(args, "columnOffset") ?? 1, loose.count_at(args, "limit") ?? 2000)
 }
 
+priv fn Window.start(w: Window) -> u64 { if w.number == w.first { w.column - 1 } else { 0 } }
+
+priv fn Window.open(mut w: Window) {
+    if !w.out.is_empty() { w.out.push("\n") }
+    std.text.push_u64(mut w.out, w.number)
+    w.out.push("\t")
+}
+
+/// Lines with text were opened when it came.
 priv fn Window.emit(mut w: Window) {
     if w.number < w.first { return }
-    if !w.out.is_empty() { w.out.push("\n") }
-    w.out.push("${w.number}\t")
-    w.out.push(w.text)
-    let start = if w.number == w.first { w.column - 1 } else { 0u64 }
+    if w.length == 0 { w.open() }
+    let start = w.start()
     if w.length > start.saturating_add(COLUMNS) {
         w.out.push("... [line ${w.number} continues; read offset=${w.number} columnOffset=${start + COLUMNS + 1} limit=1]")
     }
+}
+
+priv fn Window.end_line(mut w: Window, terminator: u8) {
+    w.after_cr = terminator == '\r'
+    w.number += 1
+    w.length = 0
+}
+
+/// Pass over the lines before the first one shown and return where the rest begins. Only CR and
+/// LF count here. Lossy decoding keeps both, so this takes undecoded UTF-8 as well as text.
+fn Window.skip(mut w: Window, data: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < data.len && w.number < w.first {
+        if w.after_cr {
+            w.after_cr = false
+            if data[at] == '\n' { at += 1; continue }
+        }
+        let end = at + std.num.min(data.len - at, SKIP_BLOCK)
+        let feeds = std.bytes.count_byte(data[at..end], '\n')
+        if feeds < w.first - w.number && std.bytes.find_byte(data, at, end, '\r') == end {
+            w.number += feeds
+            w.length = if data[end - 1] == '\n' { 0 } else { 1 }
+            at = end
+            continue
+        }
+        while at < end && w.number < w.first {
+            let stop = std.bytes.find_byte2(data, at, end, '\n', '\r')
+            if stop == end { w.length = 1; at = end; break }
+            w.end_line(data[stop])
+            at = stop + 1
+            if w.after_cr && at < end {
+                w.after_cr = false
+                if data[at] == '\n' { at += 1 }
+            }
+        }
+    }
+    at
+}
+
+/// The byte offset after at most `count` scalars from `from`, and how many scalars that passed.
+priv fn advance(text: str, from: u64, count: u64) -> (u64, u64) {
+    let at = from
+    let left = count
+    while left > 0 && at < text.len() {
+        // `left` bytes hold at most `left` scalars.
+        let to = text.floor_char_boundary(at + std.num.min(left, text.len() - at))
+        if to == at {
+            at += std.text.scalar_len(text.byte(at))
+            left -= 1
+        } else {
+            left -= std.text.char_count(text[at..to])
+            at = to
+        }
+    }
+    (at, count - left)
+}
+
+/// Add text without line breaks to the current line. True once the last line shown is too long.
+priv fn Window.take(mut w: Window, piece: str) -> bool {
+    if w.length == 0 { w.open() }
+    let start = w.start()
+    let stop = start.saturating_add(COLUMNS)
+    let at: u64 = 0
+    if w.length < start {
+        let (to, passed) = advance(piece, 0, start - w.length)
+        at = to
+        w.length += passed
+        if at == piece.len() { return false }
+    }
+    if w.length < stop {
+        let room = stop - w.length
+        if piece.len() - at <= room {
+            w.out.push(piece[at..])
+            w.length += std.text.char_count(piece[at..])
+            return false
+        }
+        let (to, passed) = advance(piece, at, room)
+        w.out.push(piece[at..to])
+        w.length += passed
+        at = to
+        if at == piece.len() { return false }
+    }
+    if w.number == w.last {
+        w.length += 1
+        w.emit()
+        w.done = true
+        return true
+    }
+    w.length += std.text.char_count(piece[at..])
+    false
 }
 
 /// Return true as soon as the answer is decided, including the continuation hint. A CR and an
 /// LF may be split across calls, and a final terminator alone doesn't mean there's another line.
 fn Window.consume(mut w: Window, chunk: str) -> bool {
     if w.done { return true }
-    for c in chunk.chars() {
+    let bytes: [u8] = chunk
+    let at = w.skip(bytes)
+    while at < bytes.len {
         if w.after_cr {
             w.after_cr = false
-            if c == '\n' { continue }
+            if bytes[at] == '\n' { at += 1; continue }
         }
         if w.number > w.last {
             w.more = true
             w.done = true
             return true
         }
-        if c == '\r' || c == '\n' {
-            w.emit()
-            w.after_cr = c == '\r'
-            w.number += 1
-            w.length = 0
-            w.text.clear()
-            continue
-        }
-        if w.number >= w.first {
-            let start = if w.number == w.first { w.column - 1 } else { 0u64 }
-            if w.length >= start && w.length - start < COLUMNS { w.text.push_char(c) }
-            if w.number == w.last && w.length == start.saturating_add(COLUMNS) {
-                w.length += 1
-                w.emit()
-                w.done = true
-                return true
+        // The last line is decided one scalar past its columns, however far away its end is.
+        let reach = bytes.len
+        if w.number == w.last {
+            let ahead = w.start().saturating_add(COLUMNS).saturating_sub(w.length)
+            if ahead < (bytes.len - at) / 4 {
+                reach = chunk.floor_char_boundary(at + 4 * (ahead + 1))
             }
         }
-        w.length += 1
+        let end = std.bytes.find_byte2(bytes, at, reach, '\n', '\r')
+        if end > at && w.take(chunk[at..end]) { return true }
+        if end == reach {
+            at = end
+            continue
+        }
+        w.emit()
+        w.end_line(bytes[end])
+        at = end + 1
     }
     false
 }

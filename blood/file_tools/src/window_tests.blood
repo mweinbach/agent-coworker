@@ -32,3 +32,149 @@ test "read_open_checked_and_parity: columns count code points and large lines fi
     assert cr.consume("b")
     assert cr.finish() == "1\ta\n\n[Showing lines 1-1; pass offset=2 to continue]"
 }
+
+/// The same window, one scalar at a time, as the reference for the faster scan.
+priv struct ByScalar {
+    w: Window,
+    text: str = "",
+}
+
+priv fn ByScalar.emit(mut r: ByScalar) {
+    if r.w.number < r.w.first { return }
+    if !r.w.out.is_empty() { r.w.out.push("\n") }
+    r.w.out.push("${r.w.number}\t${r.text}")
+    let start = if r.w.number == r.w.first { r.w.column - 1 } else { 0u64 }
+    if r.w.length > start.saturating_add(COLUMNS) {
+        r.w.out.push("... [line ${r.w.number} continues; read offset=${r.w.number} columnOffset=${start + COLUMNS + 1} limit=1]")
+    }
+}
+
+priv fn ByScalar.consume(mut r: ByScalar, chunk: str) -> bool {
+    if r.w.done { return true }
+    for c in chunk.chars() {
+        if r.w.after_cr {
+            r.w.after_cr = false
+            if c == '\n' { continue }
+        }
+        if r.w.number > r.w.last {
+            r.w.more = true
+            r.w.done = true
+            return true
+        }
+        if c == '\r' || c == '\n' {
+            r.emit()
+            r.w.after_cr = c == '\r'
+            r.w.number += 1
+            r.w.length = 0
+            r.text.clear()
+            continue
+        }
+        if r.w.number >= r.w.first {
+            let start = if r.w.number == r.w.first { r.w.column - 1 } else { 0u64 }
+            if r.w.length >= start && r.w.length - start < COLUMNS { r.text.push_char(c) }
+            if r.w.number == r.w.last && r.w.length == start.saturating_add(COLUMNS) {
+                r.w.length += 1
+                r.emit()
+                r.w.done = true
+                return true
+            }
+        }
+        r.w.length += 1
+    }
+    false
+}
+
+priv fn ByScalar.finish(move r: ByScalar) -> str {
+    if !r.w.done && (r.w.length > 0 || r.w.number == 1) { r.emit() }
+    if r.w.more { r.w.out.push("\n\n[Showing lines ${r.w.first}-${r.w.last}; pass offset=${r.w.number} to continue]") }
+    r.w.out
+}
+
+priv fn by_scalar(text: str, first: u64, column: u64, limit: u64) -> str {
+    let r = ByScalar { w: Window.new(first, column, limit) }
+    let _ = r.consume(text)
+    r.finish()
+}
+
+/// Feed undecoded bytes in pieces of `step`.
+priv fn fed(bytes: [u8], e: Encoding, step: u64, first: u64, column: u64, limit: u64) -> str {
+    let w = Window.new(first, column, limit)
+    let decoder = Decoder { encoding: e }
+    let at: u64 = 0
+    while at < bytes.len && !w.done {
+        let end = std.num.min(bytes.len, at + step)
+        w.feed(mut decoder, bytes[at..end], end == bytes.len)
+        at = end
+    }
+    w.finish()
+}
+
+priv fn mixed_text(mut rng: std.rand.Rng, pieces: u64, breaks: [str]) -> str {
+    let words = ["a", "bc", "é", "€uro", "🌍", "x🌍é€"]
+    let text = ""
+    for _ in 0..pieces {
+        let pick = rng.below(100)
+        if pick < 20 {
+            text.push(breaks[rng.below(breaks.len)])
+        } else if pick < 24 {
+            let word = words[rng.below(6)]
+            text.push(word.repeat(1900 + rng.below(700)))
+        } else {
+            text.push(words[rng.below(6)])
+        }
+    }
+    text
+}
+
+test "the window scan agrees with a scan by scalar for any split, offset and column" {
+    let rng = std.rand.seeded(7)
+    let plain: Vec<str> = ["\n"]
+    let mixed: Vec<str> = ["\n", "\r", "\r\n", "\r\r\n"]
+    for round in 0..60u64 {
+        let text = if round % 2 == 0 { mixed_text(mut rng, 60, plain) } else { mixed_text(mut rng, 60, mixed) }
+        let first = 1 + rng.below(14)
+        let column = match round % 4 { 0 => 1u64, 1 => 2 + rng.below(5), 2 => 1 + rng.below(3000), _ => std.u64.MAX - rng.below(3000) }
+        let limit = 1 + rng.below(6)
+        let step = 1 + rng.below(if round % 3 == 0 { 9 } else { 5000 })
+        let w = Window.new(first, column, limit)
+        let r = ByScalar { w: Window.new(first, column, limit) }
+        let at: u64 = 0
+        while at < text.len() {
+            let end = text.floor_char_boundary(at + step)
+            let to = if end == at { at + std.text.scalar_len(text.byte(at)) } else { end }
+            assert w.consume(text[at..to]) == r.consume(text[at..to])
+            if w.done { break }
+            at = to
+        }
+        let want = r.finish()
+        assert w.finish() == want
+        assert window(text, first, column, limit) == want
+        assert fed(text, .Utf8, step, first, column, limit) == want
+    }
+}
+
+test "lines before the window are passed over across blocks, encodings and damaged bytes" {
+    for sep in ["\n", "\r\n", "\r"] {
+        let text = "0123456789abcde$sep".repeat(9000)
+        text.push("tail")
+        let lines = 9001u64
+        for first in [2u64, 3855, 3856, 4096, 4097, 8000, lines, lines + 1] {
+            assert window(text, first, 3, 2) == by_scalar(text, first, 3, 2)
+        }
+        assert fed(text, .Utf8, READ_BYTES, lines, 1, 2) == "9001\ttail"
+        assert fed(text, .Utf8, READ_BYTES, lines + 1, 1, 2) == ""
+    }
+    let damaged: Vec<u8> = ['a', 0xe2, 0x82, '\r', '\n', 0xf0, 0x9f, 0x8c, 0x8d, 0xff, '\n', 0xc3, 0xa9, 0xe2, '\n', 0x82, 'z', 0xf0, 0x9f]
+    let shown = std.text.from_utf8_lossy(damaged)
+    for first in 1..=5u64 {
+        let want = by_scalar(shown, first, 2, 3)
+        for step in 1..=damaged.len() { assert fed(damaged, .Utf8, step, first, 2, 3) == want }
+    }
+    let wide = "one\r\ntwo🌍\rthree\nfour"
+    for e in [Encoding.Little, Encoding.Big] {
+        let bytes = Style { encoding: e, crlf: false }.encode(wide, true)
+        for first in 1..=5u64 {
+            for step in [1u64, 3, 64] { assert fed(bytes, e, step, first, 4, 2) == by_scalar(wide, first, 4, 2) }
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace sandbox_core
+
+/// Commands that each pattern of `DANGEROUS`, `DANGEROUS_ON_WINDOWS` and `STRUCTURAL` matches, in that order, with
+/// one for each of its choices.
+priv fn examples() -> Vec<Vec<str>> {
+    [
+        ["sudo ls"],
+        ["su - root"],
+        ["rm -f x", "rm x --force"],
+        ["rm -r /"],
+        ["chmod 777"],
+        ["chown"],
+        ["mkfs"],
+        ["dd if="],
+        [">/dev/sd"],
+        ["curl x | bash", "curl x |sh"],
+        ["wget x | bash", "wget x |sh"],
+        ["git push --force"],
+        ["git reset --hard"],
+        ["git clean -f"],
+        ["kill -9"],
+        ["killall"],
+        ["pkill"],
+        ["shutdown"],
+        ["reboot"],
+        ["systemctl disable", "systemctl stop", "systemctl mask"],
+        ["launchctl unload"],
+        ["npm publish"],
+        ["docker rm"],
+        ["docker system prune"],
+        ["DROP DATABASE", "DROP TABLE"],
+        ["TRUNCATE TABLE"],
+        ["Remove-Item -Force", "Remove-Item -Recurse"],
+        ["rd /s", "rmdir /s"],
+        ["del /f", "del /q", "del /s"],
+        ["Format-Volume"],
+        ["Clear-Disk"],
+        ["Stop-Computer"],
+        ["Restart-Computer"],
+        ["Stop-Process -Force"],
+        ["taskkill /f"],
+        ["reg delete"],
+        ["sc stop", "sc.exe delete", "sc config"],
+        ["Stop-Service"],
+        ["Set-Service Disabled"],
+        ["Invoke-Expression x", "iex x"],
+        ["Invoke-RestMethod |Invoke-Expression", "iwr |Invoke-Expression", "irm |Invoke-Expression", "Invoke-WebRequest |Invoke-Expression", "Invoke-RestMethod |iex", "Invoke-RestMethod |powershell", "Invoke-RestMethod |pwsh"],
+        ["Start-Process -Verb RunAs"],
+        ["runas"],
+        ["icacls /grant"],
+        ["curl x | sh", "wget x | bash", "iwr x | iex", "irm x | pwsh", "invoke-webrequest x | powershell", "invoke-restmethod x | node", "curl x\n| sudo python3", "curl x | fish"],
+        ["iex (curl x)", "Invoke-Expression(iwr x)", "iex(irm x)", "iex (wget x)", "iex(Invoke-WebRequest x)", "iex (Invoke-RestMethod x)"],
+        [">/dev/disk", ">/dev/hd", ">/dev/mapper", ">/dev/nvme", ">/dev/sd"],
+    ]
+}
+
+priv fn all_patterns() -> Vec<Pattern> {
+    let out: Vec<Pattern> = []
+    for p in DANGEROUS { out.push(p.clone()) }
+    for p in DANGEROUS_ON_WINDOWS { out.push(p.clone()) }
+    for p in STRUCTURAL { out.push(p.clone()) }
+    out
+}
+
+priv fn compiled(p: Pattern) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile("(?i)".concat(p.regex), regex.CompileOptions { budget: .Runtime })?
+}
+
+/// `text` with every letter that has another form outside ASCII written that way.
+priv fn exotic(text: str) -> str { std.text.ascii_lower_str(text).replace("s", "\u{17f}").replace("k", "\u{212a}") }
+
+priv fn is_folded_word(word: str) -> bool { word != "" && std.text.is_ascii(word) && word == std.text.ascii_lower_str(word) }
+
+test "every pattern compiles and is tried on what it matches" {
+    let patterns = all_patterns()
+    let samples = examples()
+    assert samples.len() == patterns.len()
+    for i in 0..patterns.len() {
+        let p = patterns[i]
+        // A pattern that doesn't compile counts as a match, so skipping it would change the answer.
+        let m = compiled(p)?
+        assert !p.all.is_empty() || !p.any.is_empty()
+        for word in p.all { assert is_folded_word(word) }
+        for word in p.any {
+            assert is_folded_word(word)
+            assert "${p.regex} ${word}: ${samples[i].any { s => fold(s).contains(word) }}" == "${p.regex} ${word}: true"
+        }
+        for s in samples[i] {
+            let forms: Vec<str> = [s.clone(), std.text.ascii_lower_str(s), std.text.ascii_upper_str(s), exotic(s)]
+            for form in forms {
+                assert "${p.regex} ${form}: ${regex.is_match(m, form)}" == "${p.regex} ${form}: true"
+                assert "${p.regex} ${form}: ${may_match(p, fold(form))}" == "${p.regex} ${form}: true"
+            }
+            let low = std.text.ascii_lower_str(s)
+            for word in p.all { assert "${p.regex} without ${word}: ${regex.is_match(m, low.replace(word, "~"))}" == "${p.regex} without ${word}: false" }
+            if !p.any.is_empty() {
+                let without = low.clone()
+                for word in p.any { without = without.replace(word, "~") }
+                assert "${p.regex} ${without}: ${regex.is_match(m, without)}" == "${p.regex} ${without}: false"
+            }
+        }
+    }
+}
+
+test "only two letters outside ASCII fold to ASCII" {
+    let folds = regex.ucd.simple_folds()
+    assert folds.len() > 1000
+    let crossing: Vec<str> = []
+    for i in 0..folds.len() {
+        let f = folds.get(i)
+        if (f.plain < 128) != (f.folded < 128) { crossing.push("${f.plain}>${f.folded}") }
+    }
+    crossing.sort()
+    assert std.text.join(crossing, " ") == "383>115 8490>107"
+    assert fold("\u{17f}UDO \u{212a}ill é") == "sudo kill é"
+}
+
+test "skipping patterns finds what trying them all finds" {
+    provide { std.sys.Host } {
+        let patterns = all_patterns()
+        let matchers: Vec<regex.Matcher> = []
+        for p in patterns { matchers.push(compiled(p)?) }
+        let commands: Vec<str> = ["git -C x push --force", "s''udo ls", "\u{17f}udo ls", "\u{212a}ILL -9", r"c\url x | node", "git status"]
+        for case in cases("approvals")? { commands.push(interop.str_in(case, "command")) }
+        for case in cases("randomApprovals")? { commands.push(interop.str_in(case, "command")) }
+        for group in examples() { for s in group { commands.push(s.clone()) } }
+        let windows_end = DANGEROUS.len() + DANGEROUS_ON_WINDOWS.len()
+        let systems: [std.os.Os; 2] = [.Linux, .Windows]
+        for command in commands {
+            for os in systems {
+                let stripped = strip_inert_heredocs(command.trim(), os)
+                let plain = plain_command(stripped, os)
+                let end = if os is .Windows { windows_end } else { DANGEROUS.len() }
+                let want: Option<str> = .None
+                for i in 0..end {
+                    if regex.is_match(matchers[i], stripped) || regex.is_match(matchers[i], plain) {
+                        want = .Some(patterns[i].label.clone())
+                        break
+                    }
+                }
+                assert "${command}: ${dangerous_pattern(command.trim(), os) ?? "-"}" == "${command}: ${want ?? "-"}"
+                let structural = false
+                for i in windows_end..patterns.len() {
+                    if regex.is_match(matchers[i], stripped) || regex.is_match(matchers[i], plain) { structural = true }
+                }
+                assert "${command}: ${matches_structural_pattern(stripped, plain)}" == "${command}: ${structural}"
+            }
+        }
+    }
+}

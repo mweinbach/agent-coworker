@@ -17,14 +17,6 @@ priv const PS_REVIEW: [str; 13] = [
 ]
 priv const PS_READERS: [str; 4] = ["get-content", "gc", "type", "cat"]
 
-priv fn matches(patterns: [str], text: str, plain: str) -> bool {
-    for p in patterns {
-        let m = regex.Matcher.compile("(?i)".concat(p), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return true }
-        if regex.is_match(m, text) || regex.is_match(m, plain) { return true }
-    }
-    false
-}
-
 priv fn in_list(needle: str, items: [str]) -> bool {
     for x in items { if x == needle { return true } }
     false
@@ -143,7 +135,7 @@ priv fn check_depth(command: str, os: std.os.Os, depth: u64) -> bool {
     if text == "" || depth >= 4 { return false }
     let stripped = sandbox_core.strip_inert_heredocs(text, os)
     let plain = sandbox_core.plain_command(stripped, os)
-    if matches(STRUCTURAL, stripped, plain) { return true }
+    if sandbox_core.matches_structural_pattern(stripped, plain) { return true }
     for seg in sandbox_core.plain_segments(stripped, os) {
         if segment_matches(seg, os, depth) { return true }
     }

@@ -7,7 +7,6 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
-        Dep { name: "regex" }
         Dep { name: "runtime_core" }
         Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

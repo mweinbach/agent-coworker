@@ -599,12 +599,12 @@ priv fn State.submit_pivot(mut s: State) needs { drawing_fonts.FontFiles } {
 }
 
 /// Reads the data of the pivot table again from another file, which the user chooses when no path is given.
-fn State.refresh_from_file(mut s: State, path: str, source: str) needs { ui_desktop.Host, std.sys.Fs, drawing_fonts.FontFiles } {
+fn State.refresh_from_file(mut s: State, path: str, source: str) needs { ui_desktop.Host, std.sys.Fs, drawing_fonts.FontFiles, std.sys.Process } {
     let .Some(i) = s.sheet.pivot() else { return }
     let chosen = path.clone()
     if chosen == "" {
         let opts = ui_desktop.OpenFileOptions { title: .Some("Choose the file with the data of ${s.sheet.page().pivots[i].name}"), can_choose_files: true, allows_multiple: false, directory: .Some(host_path.parent(s.sheet.path) ?? s.root.clone()) }
-        let .Ok(answer) = try ui_desktop.open_files(opts) else { s.sheet.notice = "Could not choose a file."; return }
+        let .Ok(answer) = try pick_files(opts) else { s.sheet.notice = "Could not choose a file."; return }
         let .Some(paths) = move answer else { return }
         if paths.is_empty() { return }
         chosen = paths[0].clone()

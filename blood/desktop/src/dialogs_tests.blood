@@ -1,0 +1,112 @@
+namespace desktop
+
+test "zenity, kdialog and yad are asked for a folder, files, or a place to save" {
+    provide { std.sys.Env.Test } {
+    let folder = ui_desktop.OpenFileOptions {
+        title: .Some("Choose a project"), directory: .Some("/work/app"),
+        can_choose_directories: true, can_choose_files: false, allows_multiple: false,
+    }
+    assert dialog_open_args(.Zenity,folder) == [
+        "--file-selection","--title=Choose a project","--directory","--filename=/work/app/",
+    ]
+    assert dialog_open_args(.Kdialog,folder) == ["--title","Choose a project","--getexistingdirectory","/work/app"]
+    assert dialog_open_args(.Yad,folder) == [
+        "--file","--title=Choose a project","--directory","--filename=/work/app/",
+    ]
+
+    let files = ui_desktop.OpenFileOptions {
+        title: .Some("Attach files"), directory: .Some("/work"),
+        can_choose_files: true, allows_multiple: true, allowed_extensions: ["png","jpg"],
+    }
+    assert dialog_open_args(.Zenity,files) == [
+        "--file-selection","--title=Attach files","--multiple","--separator=|","--filename=/work/",
+        "--file-filter=png jpg | *.png *.PNG *.jpg *.JPG",
+    ]
+    assert dialog_open_args(.Kdialog,files) == [
+        "--title","Attach files","--multiple","--separate-output","--getopenfilename","/work","*.png *.PNG *.jpg *.JPG",
+    ]
+    assert dialog_open_args(.Yad,files) == [
+        "--file","--title=Attach files","--multiple","--separator=|","--filename=/work/",
+        "--file-filter=png jpg | *.png *.PNG *.jpg *.JPG",
+    ]
+
+    let save = ui_desktop.SaveFileOptions {
+        title: .Some("Save a copy"), directory: .Some("/work"), default_name: .Some("notes.json"),
+        allowed_extensions: ["json"],
+    }
+    let dest = host_path.join("/work","notes.json")
+    assert dialog_save_args(.Zenity,save) == [
+        "--file-selection","--save","--confirm-overwrite","--title=Save a copy","--filename=$dest",
+        "--file-filter=json | *.json *.JSON",
+    ]
+    assert dialog_save_args(.Kdialog,save) == ["--title","Save a copy","--getsavefilename",dest.clone(),"*.json *.JSON"]
+    assert dialog_save_args(.Yad,save) == [
+        "--file","--save","--confirm-overwrite","--title=Save a copy","--filename=$dest",
+        "--file-filter=json | *.json *.JSON",
+    ]
+
+    std.sys.Env.Test.set("HOME","/home/me")
+    std.sys.Env.Test.unset("USERPROFILE")
+    std.sys.Env.Test.unset("TMPDIR")
+    std.sys.Env.Test.unset("TEMP")
+    let report = ui_desktop.SaveFileOptions {
+        title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"),
+        allowed_extensions: ["json"],
+    }
+    assert dialog_save_args(.Kdialog,report) == [
+        "--title","Save local diagnostics","--getsavefilename","/home/me/cowork-diagnostics.json","*.json *.JSON",
+    ]
+    }
+}
+
+test "paths from a chooser stay absolute, and a cancel prints nothing" {
+    assert dialog_path("/tmp/a.txt\n")? == "/tmp/a.txt"
+    assert dialog_paths("/tmp/a.txt|/tmp/b.txt\n","|")? == ["/tmp/a.txt","/tmp/b.txt"]
+    assert dialog_paths("/tmp/a.txt\n/tmp/b.txt\n","\n")? == ["/tmp/a.txt","/tmp/b.txt"]
+    assert (try dialog_path("relative.txt")) is .Err(.InvalidInput { .. })
+    assert (try dialog_path("")) is .Err(.InvalidInput { .. })
+    assert (try dialog_paths("||","|")) is .Err(.Failed { .. })
+    assert dialog_cancel(.Zenity,1) && dialog_cancel(.Kdialog,1) && dialog_cancel(.Yad,1)
+    assert dialog_cancel(.Yad,252) && !dialog_cancel(.Zenity,252) && !dialog_cancel(.Kdialog,255)
+}
+
+test "a scripted picker is used before a linux program" {
+    provide { std.sys.Host, ui_desktop.Host.Memory } {
+        ui_desktop.MemoryDesktopCtrl.reset()
+        ui_desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/a.txt"]))
+        ui_desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/out.json"))
+        assert pick_files(ui_desktop.OpenFileOptions { title: .Some("Attach files") })? == .Some(["/tmp/a.txt"])
+        assert pick_save(ui_desktop.SaveFileOptions { title: .Some("Save") })? == .Some("/tmp/out.json")
+        ui_desktop.MemoryDesktopCtrl.reset()
+    }
+}
+
+test "a linux chooser reads zenity's paths and treats a non-zero exit as a cancel" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pick-")?
+        defer tmp.close_quiet()
+        let ok = host_path.join(tmp.path(),"ok")
+        let no = host_path.join(tmp.path(),"no")
+        let broken = host_path.join(tmp.path(),"broken")
+        let yad_esc = host_path.join(tmp.path(),"yad-esc")
+        std.sys.write_text(ok,"#!/bin/sh\necho /chosen/a.txt\necho /chosen/b.txt\n")?
+        std.sys.write_text(no,"#!/bin/sh\nexit 1\n")?
+        std.sys.write_text(broken,"#!/bin/sh\nexit 255\n")?
+        std.sys.write_text(yad_esc,"#!/bin/sh\nexit 252\n")?
+        assert config.set_mode(ok,0o755)
+        assert config.set_mode(no,0o755)
+        assert config.set_mode(broken,0o755)
+        assert config.set_mode(yad_esc,0o755)
+        if run_dialog(ok,["--file-selection"],.Zenity) is .Done { text } {
+            assert dialog_paths(text,"\n")? == ["/chosen/a.txt","/chosen/b.txt"]
+        } else {
+            assert false
+        }
+        assert run_dialog(no,["--file-selection"],.Zenity) is .Cancel
+        assert run_dialog(broken,["--file-selection"],.Zenity) is .Missing
+        assert run_dialog(yad_esc,["--file"],.Yad) is .Cancel
+        assert run_dialog(yad_esc,["--file-selection"],.Zenity) is .Missing
+        assert run_dialog(host_path.join(tmp.path(),"missing"),["--file-selection"],.Zenity) is .Missing
+    }
+}

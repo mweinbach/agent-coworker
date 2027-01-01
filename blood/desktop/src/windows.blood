@@ -279,7 +279,7 @@ fn AllWindows.hear(mut d: AllWindows, worker: client.Worker, root: str, host: bo
 }
 
 /// Runs what the windows of the project in `root` asked for.
-fn AllWindows.run_effects(mut d: AllWindows, worker: client.Worker, root: str) -> bool needs { ui_desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn AllWindows.run_effects(mut d: AllWindows, worker: client.Worker, root: str) -> bool needs { ui_desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } {
     let dirty = false
     if d.main.root == root && d.main.run_effects(worker,true) { dirty = true }
     for s in mut d.small { if s.root == root && s.run_effects(worker,true) { dirty = true } }
@@ -288,7 +288,7 @@ fn AllWindows.run_effects(mut d: AllWindows, worker: client.Worker, root: str) -
 }
 
 /// What the main window and those without a project want although they have no connection. Only `host` can be asked for another project.
-fn AllWindows.run_local(mut d: AllWindows, host: client.Worker) -> bool needs { ui_desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn AllWindows.run_local(mut d: AllWindows, host: client.Worker) -> bool needs { ui_desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } {
     let dirty = false
     if d.main.come_back(std.sys.Clock.now()/1_000_000) { dirty = true }
     if d.main.pump_remote(host) { dirty = true }

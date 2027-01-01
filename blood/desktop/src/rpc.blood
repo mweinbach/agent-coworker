@@ -49,8 +49,7 @@ fn State.closed(mut s: State, reason: str) {
     s.live_pages.disconnect()
     for h in mut s.helper { h.live_pages.disconnect() }
     if reason != "" { s.chat.send_next = false }
-    s.steers_ended(STEER_CUT)
-    s.kept_steers_cut(.Some(s.root.clone()))
+    s.steers_cut()
     s.quick_send = .None
     if s.importer.stage == .Applying { s.info = "Import status unknown. Reconnect and check your chats before scanning again." }
     s.importer = ConversationImport {}
@@ -122,7 +121,7 @@ fn State.study_models(mut s: State) {
 fn State.load(mut s: State, id: str) {
     s.loading = true
     let params = loose.object([("threadId",loose.text(id)),("includeTurns",loose.flag(true))])
-    if !s.issue("thread/read",params,id,"${s.usage.revision}") { s.loading = false }
+    if !s.issue("thread/read",params,id,"${s.usage.revision}") { s.loading = false; s.steers_unread() }
 }
 
 /// Sends what was written while there was no connection.
@@ -383,6 +382,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == "thread/read" {
         if p.stamp != s.generation { return }
         s.loading = false
+        s.steers_unread()
         s.usage.unavailable()
     }
     if p.method == "thread/resume" { s.feed.follow() }
@@ -444,6 +444,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 }
 
 priv fn State.chat_unreadable(mut s: State) {
+    s.steers_unread()
     s.usage.unavailable()
     s.error = "The saved conversation is unavailable."
 }
@@ -700,16 +701,13 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "turn/completed" => {
             let result = get(p,"turn")
             let id = string(result,"id")
-            if id == "" || (s.running != "" && id != s.running) || (s.upload.request != "" && s.upload.steer == "") {
-                if id != "" && s.chat.steers.any({ m => m.turn == id }) { s.steers_ended(STEER_ENDED) }
-                return
-            }
+            s.steers_over(id)
+            if id == "" || (s.running != "" && id != s.running) || (s.upload.request != "" && s.upload.steer == "") { return }
             s.steer_cut_short()
             s.running = ""
             s.shots.age()
             if s.notify && (s.screen != .Chat || !s.is_seen()) { s.effects.push(.Notify(thread.clone())) }
             s.waiting = false
-            s.steers_ended(STEER_ENDED)
             s.end_turn_decisions()
             s.end_runs()
             s.feed.end_turn()

@@ -274,7 +274,8 @@ fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move ms
 priv fn composer_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     let wide = ui.Box { max_w: 768.0 }
     if s.usage.stopped() || chat_status(s.usage) != "" { v.col("banner-usage",wide) { mut v => usage_link(s,mut v,p) } }
-    if !s.chat.steers.is_empty() {
+    let cut = s.chat.steers.any({ m => m.cut })
+    if !s.chat.steers.is_empty() && !cut {
         let m = s.chat.steers[s.chat.steers.len()-1]
         let style = v.style(ui.Style { bg: .Some(p.soft), radius: 10.0 })
         v.row("banner-steer",ui.Box { max_w: 768.0, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0), style }) { mut v =>
@@ -286,11 +287,11 @@ priv fn composer_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         return
     }
-    let .Some(lost) = s.chat.unsent else { return }
+    let .Some(lost) = unsure_steers(s.chat.unsent,s.chat.steers) else { return }
     let inner = p.on(p.tint(hue(p,.Bad),0.10))
     v.col("banner-unsent",wide) { mut v =>
-        notice(mut v,p,"unsent",.Bad,"Message wasn’t sent. ${lost.reason}") { mut v =>
-            if s.running == "" && s.link is .Open { action_icon(mut v,inner,"again","rotate-ccw","Retry exact message",.Danger,.Chat(.Resend),.Small) }
+        notice(mut v,p,"unsent",.Bad,if cut { STEER_CHECKING } else { "Message wasn’t sent. ${lost.reason}" }) { mut v =>
+            if !cut && s.running == "" && s.link is .Open { action_icon(mut v,inner,"again","rotate-ccw","Retry exact message",.Danger,.Chat(.Resend),.Small) }
             glyph(mut v,inner,"dismiss","x","Dismiss send failure",false,.Chat(.DropUnsent))
         }
     }

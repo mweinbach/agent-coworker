@@ -358,6 +358,8 @@ test "files of a follow-up out of view stay, and a lost connection or refusal ke
     cut.act(.Select("beta"))
     cut.closed("Gone")
     cut.act(.Select("alpha"))
+    cut.ready()
+    cut.read_back_as("t","interrupted","")
     assert cut.chat.unsent is .Some(m) && m.files == [held.clone()] && m.reason == STEER_CUT
 }
 
@@ -497,5 +499,139 @@ test "lost follow-ups out of view are kept on disk, or asked about" {
         next.active = "alpha"
         next.restore_draft()
         assert next.draft_text() == "Keep me"
+    }
+}
+
+test "a turn that ends while its chat loads again waits for the transcript" {
+    let s = kept_fixture()
+    let taken = s.steer_says("Taken")
+    let _ = s.steer_says("Missed")
+    s.act(.Select("beta"))
+    s.act(.Select("alpha"))
+    let unread = s.clone()
+    s.receive(kept_end("alpha","older"))
+    s.receive(kept_end("alpha","t"))
+    assert s.chat.unsent.is_none() && s.chat.steers.len() == 2
+    s.read_back_as("t","completed",kept_item(taken))
+    assert s.chat.steers.is_empty() && s.lost_words() == "Missed"
+    unread.receive(kept_end("alpha","t"))
+    unread.receive(kept_refusal(unread.last_sent("thread/read")))
+    assert unread.chat.steers.is_empty() && unread.lost_words() == "Taken\n\nMissed"
+}
+
+test "the end of one turn leaves the follow-ups of another" {
+    let s = kept_fixture()
+    s.chat.steers = [Steer { tag: "x", turn: "old", text: "Old" },Steer { tag: "y", turn: "t", text: "New" }]
+    s.receive(kept_end("alpha","old"))
+    assert s.running == "t" && s.lost_words() == "Old" && s.chat.steers.len() == 1 && s.chat.steers[0].tag == "y"
+}
+
+test "follow-ups handed to a chat that is already loaded are compared with its transcript" {
+    for status in ["inProgress","completed"] {
+        let d = small_at_work()
+        let taken = d.small[0].steer_says("Taken")
+        let _ = d.small[0].steer_says("Left over")
+        d.main.act(.Select("b"))
+        d.main.read_back_as("t",status,kept_item(taken))
+        d.close(0)
+        let _ = d.settle()
+        assert d.small.is_empty()
+        if status == "inProgress" {
+            assert d.main.chat.steers.len() == 1 && d.main.chat.unsent.is_none()
+            d.receive(kept_end("b","t"))
+        }
+        assert d.main.chat.steers.is_empty() && d.main.lost_words() == "Left over"
+    }
+    // A chat too long to show whole is read again.
+    let d = small_at_work()
+    let taken = d.small[0].steer_says("Taken")
+    d.main.act(.Select("b"))
+    d.main.read_back_as("t","completed","")
+    d.main.feed.skipped = true
+    d.close(0)
+    let _ = d.settle()
+    assert d.main.loading && d.main.chat.unsent.is_none()
+    d.main.read_back_as("t","completed",kept_item(taken))
+    assert d.main.chat.steers.is_empty() && d.main.chat.unsent.is_none()
+}
+
+test "after a lost connection the transcript clears follow-ups that the model took" {
+    let s = kept_fixture()
+    let taken = s.steer_says("Taken")
+    let _ = s.steer_says("Missed")
+    s.closed("Gone")
+    assert s.chat.unsent.is_none() && s.chat.steers.len() == 2 && s.loses_drafts()
+    s.act(.Chat(.Resend))
+    assert !s.waiting
+    // A second loss changes nothing.
+    s.closed("Gone again")
+    s.ready()
+    assert s.loading && s.chat.steers.len() == 2
+    s.read_back_as("t","interrupted",kept_item(taken))
+    assert s.chat.steers.is_empty() && s.chat.unsent is .Some(m) && m.text == "Missed" && m.reason == STEER_CUT
+}
+
+test "a follow-up whose turn outlived the connection goes on waiting for it" {
+    let s = kept_fixture()
+    let sent = s.steer_says("Still coming")
+    s.closed("Gone")
+    s.ready()
+    s.read_back_as("t","inProgress","")
+    assert s.chat.steers.len() == 1 && !s.chat.steers[0].cut && s.chat.unsent.is_none()
+    s.receive(kept_arrival(sent))
+    assert s.chat.steers.is_empty()
+}
+
+test "follow-ups cut off out of view are checked when their chat opens" {
+    let s = kept_fixture()
+    let taken = s.steer_says("Taken")
+    let _ = s.steer_says("Missed")
+    s.act(.Select("beta"))
+    s.closed("Gone")
+    assert s.loses_drafts()
+    s.ready()
+    s.receive(kept_end("alpha","t"))
+    assert s.kept_steers[0].steers.len() == 2 && s.kept_steers[0].unsent.is_none()
+    s.act(.Select("alpha"))
+    s.read_back_as("t","completed",kept_item(taken))
+    assert s.chat.steers.is_empty() && s.lost_words() == "Missed"
+}
+
+test "a follow-up that can't be checked after a lost connection is offered with care, or dismissed" {
+    let s = kept_fixture()
+    let _ = s.steer_says("Unknown")
+    s.closed("Gone")
+    let dropped = s.clone()
+    dropped.act(.Chat(.DropUnsent))
+    assert dropped.chat.steers.is_empty() && !dropped.loses_drafts()
+    s.ready()
+    s.receive(kept_refusal(s.last_sent("thread/read")))
+    assert s.chat.steers.is_empty() && s.chat.unsent is .Some(m) && m.text == "Unknown" && m.reason == STEER_UNSURE
+}
+
+test "follow-ups of a small window that lost its connection are checked in the main one" {
+    let d = small_at_work()
+    let taken = d.small[0].steer_says("Taken")
+    d.close(0)
+    d.forget_neighbors()
+    d.main.closed("Gone")
+    d.small[0].closed("Gone")
+    let _ = d.settle()
+    assert d.small.is_empty() && d.main.kept_steers.len() == 1
+    d.main.ready()
+    d.main.act(.Select("b"))
+    d.main.read_back_as("t","interrupted",kept_item(taken))
+    assert d.main.chat.steers.is_empty() && d.main.chat.unsent.is_none()
+}
+
+test "the composer says that a cut off follow-up will be checked" {
+    provide { std.sys.Clock.Test } {
+        let s = fixture("composer-steer")
+        s.effects.clear()
+        s.closed("Gone")
+        let d = ChatWindow.new(mut s)
+        let tree = accessibility_tree(d.w)
+        assert tree.contains("Cowork checks whether this arrived") && !tree.contains("Retry exact message")
+        assert d.press(mut s,"Dismiss send failure") && s.chat.steers.is_empty()
     }
 }

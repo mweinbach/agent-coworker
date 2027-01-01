@@ -31,8 +31,8 @@ pub struct LexicalPath {
 pub fn LexicalPath.parse(raw: str, flavor: std.path.PathFlavor) -> LexicalPath {
     if flavor == .Windows { return parse_windows(raw) }
     let rooted = raw.starts_with("/")
-    let names = folded_names(raw, "/")
-    let far = rooted && names.len() >= 2 && one_of(std.text.ascii_lower_str(names[0]), ["net", "network"])
+    let names = folded_names(raw, '/')
+    let far = rooted && names.len() >= 2 && (std.text.eq_ignore_ascii_case(names[0], "net") || std.text.eq_ignore_ascii_case(names[0], "network"))
     LexicalPath {
         kind: if far { .Some(.Automount) } else { .None },
         root: if rooted { "/" } else { "" },
@@ -54,13 +54,13 @@ priv fn parse_windows(raw: str) -> LexicalPath {
     LexicalPath {
         kind: .None,
         root: if s.starts_with(r"\") { r"\" } else { "" },
-        names: folded_names(s, r"\"),
+        names: folded_names(s, '\\'),
     }
 }
 
 priv fn on_drive(s: str) -> LexicalPath {
     let root = if s.len() > 2 && s.byte(2) == '\\' { s[0..3] } else { s[0..2] }
-    LexicalPath { kind: .None, root: root.clone(), names: folded_names(s[root.len()..].clone(), r"\") }
+    LexicalPath { kind: .None, root: root.clone(), names: folded_names(s[root.len()..], '\\') }
 }
 
 priv fn on_named(kind: SpecialPath, prefix: str, after: str) -> LexicalPath {
@@ -68,7 +68,7 @@ priv fn on_named(kind: SpecialPath, prefix: str, after: str) -> LexicalPath {
     LexicalPath {
         kind: .Some(kind),
         root: prefix.concat(after[0..end]),
-        names: folded_names(after[end..].clone(), r"\"),
+        names: folded_names(after[end..], '\\'),
     }
 }
 
@@ -84,14 +84,19 @@ priv fn on_share(s: str) -> LexicalPath {
         root.push(s[at..end])
         at = end
     }
-    LexicalPath { kind: .Some(.Unc), root, names: folded_names(s[at..].clone(), r"\") }
+    LexicalPath { kind: .Some(.Unc), root, names: folded_names(s[at..], '\\') }
 }
 
-priv fn folded_names(s: str, sep: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for name in s.split(sep) {
+priv fn folded_names(s: str, sep: u8) -> Vec<str> {
+    let bytes: [u8] = s
+    let out = Vec.with_capacity<str>(std.bytes.count_byte(bytes, sep) + 1)
+    let from: u64 = 0
+    while from < bytes.len {
+        let end = std.bytes.find_byte(bytes, from, bytes.len, sep)
+        let name: view str = s[from..end]
+        from = end + 1
         if name.is_empty() || name == "." { continue }
-        if name != ".." { out.push(name.clone()) } else if !out.is_empty() { out.truncate(out.len() - 1) }
+        if name != ".." { out.push(name.to_owned()) } else if !out.is_empty() { out.truncate(out.len() - 1) }
     }
     out
 }
@@ -107,13 +112,11 @@ pub fn LexicalPath.is_inside(p: LexicalPath, root: LexicalPath) -> bool {
 
 /// `is_inside` ignoring case, for refusing paths: blocking too much is safe there.
 pub fn LexicalPath.is_inside_any_case(p: LexicalPath, root: LexicalPath) -> bool {
-    lower_path(p).is_inside(lower_path(root))
-}
-
-priv fn lower_path(p: LexicalPath) -> LexicalPath {
-    let names: Vec<str> = []
-    for n in p.names { names.push(std.text.ascii_lower_str(n)) }
-    LexicalPath { kind: p.kind, root: std.text.ascii_lower_str(p.root), names }
+    if root.names.len() > p.names.len() || !std.text.eq_ignore_ascii_case(p.root, root.root) { return false }
+    for i in 0..root.names.len() {
+        if !std.text.eq_ignore_ascii_case(p.names[i], root.names[i]) { return false }
+    }
+    true
 }
 
 /// The names of `p` below `root`, or none if it isn't there.
@@ -134,15 +137,27 @@ pub enum LexicalVerdict {
 /// as its real path (see `root_spellings`).
 pub fn lexical_verdict(target: str, roots: [str], flavor: std.path.PathFlavor) -> LexicalVerdict {
     let path = LexicalPath.parse(target, flavor)
-    let found = false
     for raw in roots {
-        let root = LexicalPath.parse(raw, flavor)
-        if root.root.is_empty() || !path.is_inside(root) { continue }
-        // `/` holds `/net/host` too, but doesn't vouch for it.
-        if path.kind is .Some(_) && root.kind is .None { continue }
-        found = true
+        if path.is_granted_by(LexicalPath.parse(raw, flavor)) { return .Inside }
     }
-    if found { return .Inside }
+    path.refusal()
+}
+
+/// [[lexical_verdict]] for a path and roots that are parsed already, to judge many paths by the same roots.
+pub fn LexicalPath.verdict(path: LexicalPath, roots: [LexicalPath]) -> LexicalVerdict {
+    for root in roots {
+        if path.is_granted_by(root) { return .Inside }
+    }
+    path.refusal()
+}
+
+priv fn LexicalPath.is_granted_by(path: LexicalPath, root: LexicalPath) -> bool {
+    if root.root.is_empty() || !path.is_inside(root) { return false }
+    // `/` holds `/net/host` too, but doesn't vouch for it.
+    !(path.kind is .Some(_) && root.kind is .None)
+}
+
+priv fn LexicalPath.refusal(path: LexicalPath) -> LexicalVerdict {
     if path.kind is .Some(kind) { .Special { kind } } else { .Outside }
 }
 
@@ -161,8 +176,8 @@ pub fn root_spellings(roots: [str]) -> Vec<str> needs { std.sys.Fs } {
 /// Joins an untrusted `raw` onto the absolute `base` by text alone. Anything with a root of its own
 /// comes back unchanged for `lexical_verdict` to judge.
 pub fn resolve_lexically(base: str, raw: str, flavor: std.path.PathFlavor) -> str {
+    if flavor == .Posix { return if raw.starts_with("/") { raw.clone() } else { "${base}/${raw}" } }
     let root = LexicalPath.parse(raw, flavor).root
-    if flavor == .Posix { return if root.is_empty() { "${base}/${raw}" } else { raw.clone() } }
     if root.is_empty() { return base.concat(r"\").concat(raw) }
     let of_base = LexicalPath.parse(base, .Windows).root
     // Only a base like `c:\` says which drive `\x` and `c:x` mean.

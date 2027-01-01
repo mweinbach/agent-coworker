@@ -6,7 +6,10 @@ const CHUNK: u64 = 64 * 1024
 priv const MAX_BATCH: u64 = 1024 * 1024
 
 pub fn info(ctx: tool_core.Context, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { tool_core.Error } {
-    let real = read_path(ctx, path)?
+    stat_real(read_path(ctx, path)?, path)?
+}
+
+fn stat_real(real: str, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { tool_core.Error } {
     let st = std.sys.Fs.lstat(real) catch { e => fail io("stat", real, e.kind) }
     if st.kind == .File { regular(st, real)? }
     if st.kind == .Symlink { fail link_error(path) }
@@ -56,11 +59,25 @@ pub fn open_checked(ctx: tool_core.Context, path: str) -> std.os.Fd from {} need
     std.sys.Fs, tool_core.Host, FileSys
 } fails { tool_core.Error } {
     tool_core.check_cancelled()?
-    let real = read_path(ctx, path)?
+    let requested = lexical_path(ctx, path)?
+    ReadRules.of(ctx).open_requested(ctx, requested, path)?
+}
+
+fn ReadRules.open(r: ReadRules, ctx: tool_core.Context, path: str) -> std.os.Fd from {} needs {
+    std.sys.Fs, tool_core.Host, FileSys
+} fails { tool_core.Error } {
+    r.open_requested(ctx, lexical_path(ctx, path)?, path)?
+}
+
+/// Both looks at the path judge it by the same roots, as one [[read_path]] does before and after resolving.
+priv fn ReadRules.open_requested(r: ReadRules, ctx: tool_core.Context, requested: str, path: str) -> std.os.Fd from {} needs {
+    std.sys.Fs, tool_core.Host, FileSys
+} fails { tool_core.Error } {
+    let real = r.admit(ctx, requested)?
     if real != path { fail link_error(path) }
     let fd = open_regular(real)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    if read_path(ctx, opened_file_real_path(fd, path)?)? != real { fail changed(path) }
+    if r.admit(ctx, lexical_path(ctx, opened_file_real_path(fd, path)?)?)? != real { fail changed(path) }
     tool_core.check_cancelled()?
     move fd
 }

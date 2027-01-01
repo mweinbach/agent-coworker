@@ -89,3 +89,20 @@ test "names_below and is_inside_any_case" {
     assert LexicalPath.parse("/a/b/c", .Posix).names_below(root) == .None
     assert LexicalPath.parse("/A/b/c", .Posix).is_inside_any_case(root)
 }
+
+test "parsed roots give the same verdict, and odd separators fold away" {
+    assert LexicalPath.parse("//a/./b//c/../d/", .Posix).names == ["a", "b", "d"]
+    assert LexicalPath.parse("../a/..", .Posix).names.is_empty()
+    assert LexicalPath.parse(r"C:\a\\b\..\c\", .Windows).names == ["a", "c"]
+    let root = LexicalPath.parse("/a/B", .Posix)
+    assert !LexicalPath.parse("/a", .Posix).is_inside_any_case(root)
+    assert !LexicalPath.parse("a/b", .Posix).is_inside_any_case(root)
+    assert !LexicalPath.parse("/a/c", .Posix).is_inside_any_case(root)
+    let roots = ["", "relative", "/", "/net/host/share"]
+    let keys = [LexicalPath.parse(r, .Posix) for r in roots]
+    for raw in ["/x", "relative/x", "/NET/host/share/x", "/net/other/x", "/Network/Servers"] {
+        assert LexicalPath.parse(raw, .Posix).verdict(keys) == lexical_verdict(raw, roots, .Posix)
+    }
+    assert LexicalPath.parse("/net/host/share/x", .Posix).verdict(keys) == .Inside
+    assert LexicalPath.parse("/net/other/x", .Posix).verdict(keys) == special(.Automount)
+}

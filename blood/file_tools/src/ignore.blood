@@ -43,6 +43,8 @@ priv fn Rule.applies(r: Rule, path: str, name: str, dir: bool) -> bool {
 }
 
 struct Ignores {
+    /// Judges every path of this walk.
+    gate: tool_files.ReadGate,
     rules: Vec<Rule> = [],
     over: Option<Rule> = .None,
     /// Account for all live ignore files on the chain to the current directory.
@@ -50,8 +52,8 @@ struct Ignores {
     compiled: u64 = 0,
 }
 
-fn Ignores.new(root: str, file_glob: str, windows: bool) -> Ignores fails { tool_core.Error } {
-    let filters = Ignores {}
+fn Ignores.new(move gate: tool_files.ReadGate, root: str, file_glob: str, windows: bool) -> Ignores fails { tool_core.Error } {
+    let filters = Ignores { gate }
     if file_glob == "" { return filters }
     let source = separators(file_glob, windows)
     filters.over = rule(source, directory_prefix(root), 6) catch {
@@ -98,9 +100,9 @@ fn Ignores.read(mut rules: Ignores, ctx: tool_core.Context, base: str, leaf: str
 needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
     timer.check()?
     let path = if rank == 1 { leaf.clone() } else { host_path.join(base, leaf) }
-    let .Ok(real) = try tool_files.read_path(ctx, path) else { return }
+    let .Ok(real) = try rules.gate.read_path(path) else { return }
     if real != path { return }
-    let .Ok(meta) = try tool_files.info(ctx, real) else { return }
+    let .Ok(meta) = try rules.gate.info(real) else { return }
     if meta.kind != .File { return }
     let room = MAX_RULE_BYTES - rules.budget
     if meta.len > room { fail tool_core.error("Ignore files exceed 1 MiB. Narrow the search path.") }
@@ -126,7 +128,7 @@ fn Ignores.add(mut rules: Ignores, ctx: tool_core.Context, dir: str, parent_repo
 needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
     let repo = parent_repo
     let git = host_path.join(dir, ".git")
-    if (try tool_files.info(ctx, git)) is .Ok(stat) && (stat.kind is .Dir | .File) {
+    if (try rules.gate.info(git)) is .Ok(stat) && (stat.kind is .Dir | .File) {
         repo = rules.rules.len()
         if stat.kind is .Dir { rules.read(ctx, dir, ".git/info/exclude", 2, timer)? }
     }
@@ -145,7 +147,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { 
     loop {
         timer.check()?
         let .Ok(base) = try host_path.parent(path) else { break }
-        if base == path || (try tool_files.read_path(ctx, base)) != .Ok(base.clone()) { break }
+        if base == path || (try rules.gate.read_path(base)) != .Ok(base.clone()) { break }
         ancestors.push(base.clone())
         path = base
     }

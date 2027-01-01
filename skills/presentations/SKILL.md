@@ -63,7 +63,11 @@ slides_edit {"file": "review.pptx", "output": "review-new.pptx", "operations": [
 
 - Animations, transitions, video, and sound have their own operations. Add them when the user asks, or when they help to tell the story in steps.
 
-See [references/operations.md](references/operations.md) for an example of every operation.
+Read the page you need before the first `slides_edit` call of that kind:
+
+- [references/operations.md](references/operations.md): slides, text, shapes, pictures, animations, video and sound, and tables.
+- [references/charts.md](references/charts.md): every chart type, and every part of a chart that can change, such as axes, labels, and single columns.
+- [references/more-operations.md](references/more-operations.md): equations, shapes of your own, layouts of the deck, sections, comments, SmartArt, recipes such as a process or cards, and what to do when something fails.
 
 ## Long decks and scripts
 
@@ -71,6 +75,7 @@ Your tools may have more fields than the examples on this page. Look at their in
 
 - `json_file` in `slides_edit` and `slides_create` is the path of a JSON file with the operations or slides. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.
 - `find` in `slides_read` lists where a text is, also in tables, charts, and speaker notes. `save_to` puts all slides into a new JSON file for a script.
+- An error about a field or value lists the right ones. Correct the call from it, and do not try another name.
 - `overview: true` in `slides_render` shows up to 96 slides small, 12 on a picture, which shows whether the deck looks like one.
 
 ## Quality

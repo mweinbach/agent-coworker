@@ -21,6 +21,7 @@
 /// on cells, rows and columns.
 ///
 /// Different from Rust on purpose:
+/// - `format` takes the name of a cell style, and adds those of Excel to a workbook that lacks them.
 /// - The report says when a pivot table still has the data that cells had before, as it stays in the file until a refresh. With
 ///   `forget`, a refresh also takes out names that the data no longer has, which Excel and Rust keep. See `left_data`.
 /// - Copied texts keep the looks of their parts and how they are read aloud, and a typed text doesn't take the latter from another cell

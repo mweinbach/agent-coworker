@@ -1,0 +1,84 @@
+/// The parts of charts on slides, the kinds bubble, radar and stock, shapes from points, and the texts in the file properties.
+namespace slide_edit
+
+const LOOK_PLACE: str = "'x': 40, 'y': 40, 'width': 500, 'height': 300"
+const TWO_SERIES: str = "'categories': ['a', 'b', 'c'], 'series': [{ 'name': 'One', 'values': [1, 2, 3] }, { 'name': 'Two', 'values': [30, 10, 20] }]"
+
+fn chart_text(mut ed: Editor) -> str fails { office_files.Error } {
+    for name in ed.deck.package.names() { if name.starts_with("ppt/charts/chart") && name.ends_with(".xml") { return ed.deck.package.text(name)? } }
+    ""
+}
+
+fn with_slide_chart(kind: str, data: str) -> (Editor, str) fails { office_files.Error } {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = told(edited(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': '$kind', $LOOK_PLACE, $data }]")?, "0.shape")
+    (ed, id)
+}
+
+fn format_chart(mut ed: Editor, id: str, fields: str) -> str fails { office_files.Error } {
+    let _ = edited(mut ed, "[{ 'op': 'format_chart', 'slide': 1, 'shape': '$id', $fields }]")?
+    chart_text(mut ed)?
+}
+
+test "the parts of a chart on a slide change" {
+    let (ed, id) = with_slide_chart("column", TWO_SERIES)?
+    for (fields, wanted) in [
+        ("'part': 'y_axis', 'min': 0, 'max': 40, 'major': 10", "<c:max val=\"40\"/>"),
+        ("'part': 'y_axis', 'number_format': '0.0'", "formatCode=\"0.0\""),
+        ("'part': 'series', 'series': 2, 'type': 'line', 'axis': 'second'", "<c:lineChart>"),
+        ("'part': 'series', 'series': 1, 'fill': 'accent3 lighter 40%'", "<a:schemeClr val=\"accent3\"><a:lumMod val=\"60000\"/><a:lumOff val=\"40000\"/></a:schemeClr>"),
+        ("'part': 'labels', 'series': 1, 'show': ['value'], 'position': 'outside_end'", "<c:dLblPos val=\"outEnd\"/>"),
+        ("'part': 'legend', 'place': 'bottom', 'font': { 'size': 14, 'color': 'text2' }", "sz=\"1400\""),
+        ("'part': 'y_gridlines', 'line': '#DDDDDD', 'dash': 'dot'", "<a:prstDash val=\"sysDot\"/>"),
+        ("'part': 'trendline', 'series': 1, 'add': true, 'type': 'linear', 'equation': true", "<c:trendline>"),
+        ("'part': 'error_bars', 'series': 1, 'by': 'fixed', 'amount': 2, 'type': 'plus'", "<c:errValType val=\"fixedVal\"/>"),
+        ("'part': 'group', 'gap': 60", "<c:gapWidth val=\"60\"/>"),
+    ] { if !format_chart(mut ed, id, fields)?.contains(wanted) { fail error("$fields didn't give $wanted") } }
+    assert !format_chart(mut ed, id, "'part': 'error_bars', 'series': 1, 'delete': true")?.contains("errBars")
+    assert drawn(mut ed, 1)?.notes.is_empty()
+    // The data and the workbook behind them only change together.
+    for (fields, wanted) in [
+        ("'part': 'series', 'series': 1, 'text': 'Other'", "set_chart_data"), ("'part': 'series', 'add': true, 'values': [1]", "set_chart_data"),
+        ("'part': 'roof'", "chart_area"), ("'part': 'y_axis', 'low': 3", "low"), ("'min': 3", "part"),
+        ("'part': 'series', 'series': 1, 'fill': 'accent9'", "accent9"),
+    ] {
+        let words = refused(mut ed, "[{ 'op': 'format_chart', 'slide': 1, 'shape': '$id', $fields }]")?
+        if !words.contains(wanted) { fail error("$fields: $words") }
+    }
+}
+
+test "bubble, radar and stock charts are made, drawn and get new data" {
+    let bubbles = "'series': [{ 'name': 'Cities', 'x': [1, 2, 3], 'values': [4, 6, 5], 'sizes': [10, 30, 20] }, { 'name': 'Towns', 'x': [1.5, 2.5, 3.5], 'values': [2, 3, 1], 'sizes': [3, 4, 5] }]"
+    let prices = "'categories': ['Mon', 'Tue'], 'series': [{ 'name': 'Open', 'values': [10, 12] }, { 'name': 'High', 'values': [14, 15] }, { 'name': 'Low', 'values': [9, 8] }, { 'name': 'Close', 'values': [12, 9] }]"
+    for (kind, data, wanted) in [("bubble", bubbles, "<c:bubbleSize>"), ("radar", TWO_SERIES, "<c:radarStyle val=\"marker\"/>"), ("stock", prices, "<c:upDownBars>")] {
+        let (ed, id) = with_slide_chart(kind, data)?
+        assert chart_text(mut ed)?.contains(wanted)
+        assert drawn(mut ed, 1)?.notes.is_empty()
+        let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', $data }]")?
+        assert chart_text(mut ed)?.contains(wanted)
+    }
+    let ed = build("[{ 'layout': 'blank' }]")?
+    for (kind, data, wanted) in [("bubble", "'series': [{ 'x': [1], 'values': [2] }]", "sizes"), ("stock", TWO_SERIES, "high, low, close"), ("radar", "'categories': ['a'], 'series': [{ 'values': [2], 'sizes': [1] }]", "bubble")] {
+        assert refused(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': '$kind', $LOOK_PLACE, $data }]")?.contains(wanted)
+    }
+}
+
+test "a shape can have an outline of its own" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = told(edited(mut ed, "[{ 'op': 'add_shape', 'slide': 1, 'points': [[100, 100], [300, 100], [200, 250]], 'fill': 'accent2', 'text': 'Cone' }]")?, "0.shape")
+    assert place(mut ed, 1, id)? == "100 100 200 150"
+    let _ = edited(mut ed, "[{ 'op': 'add_shape', 'slide': 1, 'points': [[[400, 100], [500, 100], [500, 200], [400, 200]], [[420, 120], [480, 120], [480, 180]]] }, { 'op': 'add_shape', 'slide': 1, 'closed': false, 'points': [[10, 10], [50, 90], [90, 10]], 'line': '#112233' }]")?
+    for (fields, wanted) in [("'points': [[1, 1]]", "two or more"), ("'points': [[1, 1], [2]]", "two or more"), ("'points': [[1, 1], [9, 9]], 'x': 3", "no 'x'"), ("'x': 1, 'y': 1, 'width': 5, 'height': 5, 'closed': true", "points")] {
+        assert refused(mut ed, "[{ 'op': 'add_shape', 'slide': 1, $fields }]")?.contains(wanted)
+    }
+}
+
+test "the file properties of a deck change" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'set_properties', 'title': 'Plan & more', 'author': 'Ada', 'keywords': 'one, two' }]")?
+    assert ed.deck.package.core_property("title") == "Plan & more"
+    assert ed.deck.package.core_property("creator") == "Ada"
+    let _ = edited(mut ed, "[{ 'op': 'set_properties', 'author': '' }]")?
+    assert ed.deck.package.core_property("creator") == "" && ed.deck.package.core_property("keywords") == "one, two"
+    assert refused(mut ed, "[{ 'op': 'set_properties' }]")?.contains("title")
+}

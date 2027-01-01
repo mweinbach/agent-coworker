@@ -318,19 +318,19 @@ fn Editor.notes_part(mut e: Editor, note: str) -> u64 fails { Error } {
 /// The next free id for a note in a tree.
 fn next_note(x: office_files.Xml, note: str) -> i64 { std.num.max(next_id(x, note), 1) }
 
-/// Adds a footnote whose mark goes to an offset.
-fn Editor.add_footnote(mut e: Editor, at: doc_files.At, offset: u64, text: str) fails { Error } {
-    if at.tree != e.docx.main { fail error("Footnotes go in the body of the document.") }
-    let tree = e.notes_part("footnote")?
-    let style = office_files.escape_attribute(e.style_id("footnote text", .Paragraph)?, .Word)
-    let mark = office_files.escape_attribute(e.style_id("footnote reference", .Character)?, .Word)
-    let id = next_note(e.xml(tree), "footnote")
-    let look = "<w:rPr><w:rStyle w:val=\"$mark\"/></w:rPr>"
-    let node = fragment(mut e.docx.package.trees[tree], "<w:footnote w:id=\"$id\"><w:p><w:pPr><w:pStyle w:val=\"$style\"/></w:pPr><w:r>$look<w:footnoteRef/></w:r><w:r>${run_content(" ${text.trim()}")}</w:r></w:p></w:footnote>")?
+/// Adds a footnote or an endnote whose mark goes to an offset. `kind` is `footnote` or `endnote`.
+fn Editor.add_note(mut e: Editor, at: doc_files.At, offset: u64, text: str, kind: str) fails { Error } {
+    if at.tree != e.docx.main { fail error("${if kind == "endnote" { "Endnotes" } else { "Footnotes" }} go in the body of the document.") }
+    let tree = e.notes_part(kind)?
+    let style = office_files.escape_attribute(e.note_style(kind, "text", .Paragraph)?, .Word)
+    let mark = office_files.escape_attribute(e.note_style(kind, "reference", .Character)?, .Word)
+    let id = next_note(e.xml(tree), kind)
+    let look = "<w:rPr><w:rStyle w:val=\"$mark\"/>${if kind == "endnote" { "<w:vertAlign w:val=\"superscript\"/>" } else { "" }}</w:rPr>"
+    let node = fragment(mut e.docx.package.trees[tree], "<w:$kind w:id=\"$id\"><w:p><w:pPr><w:pStyle w:val=\"$style\"/></w:pPr><w:r>$look<w:${kind}Ref/></w:r><w:r>${run_content(" ${text.trim()}")}</w:r></w:p></w:$kind>")?
     let root = e.xml(tree).root()
     e.docx.package.trees[tree].append(root, node)
     e.docx.name_new_paragraphs(tree)
-    let run = fragment(mut e.docx.package.trees[at.tree], "<w:r>$look<w:footnoteReference w:id=\"$id\"/></w:r>")?
+    let run = fragment(mut e.docx.package.trees[at.tree], "<w:r>$look<w:${kind}Reference w:id=\"$id\"/></w:r>")?
     if e.track {
         let tag = e.change_tag("ins")
         run = wrapped(mut e.docx.package.trees[at.tree], run, tag)?

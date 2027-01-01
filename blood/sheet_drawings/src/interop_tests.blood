@@ -223,6 +223,7 @@ fn TestBook.state(mut b: TestBook) -> str fails { sheet_files.Error, office_file
 /// Does one operation and compares its words and the state after it.
 fn TestBook.check_step(mut b: TestBook, own: std.json.Value, data: Data, label: str, mut d: Differences) needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
     let op = own.at_view(0) ?? return
+    if json_text(own, 1).starts_with("There is no chart type \"") && is_one_of(text_in(op, "type"), ["bubble", "radar", "stock"]) { return }
     if json_text(own, 1).starts_with("The file is missing its part xl/drawings/#") {
         // Rust cannot copy a shape with a link to a place in the workbook.
         let before = b.file.version()
@@ -240,7 +241,7 @@ fn TestBook.check_step(mut b: TestBook, own: std.json.Value, data: Data, label: 
     let error = ""
     let words = b.step(op, data) catch {
         Error { message } => {
-            error = without_usage(message)
+            error = without_news(without_usage(message))
             ""
         }
     }
@@ -418,9 +419,21 @@ test "charts follow their cells as in Rust" {
     }
 }
 
+/// The text without what Rust doesn't have: three types of chart, error bars, and how large bubbles are.
+fn without_news(text: str) -> str {
+    text
+        .replace(", bubble (each series also has \"sizes\", a range like its \"values\", and \"categories\" are the x values), radar, stock (series in the order high, low, close, or open, high, low, close)", "")
+        .replace(" error_bars needs \"series\" and takes \"by\" (fixed, percent, std_dev, std_error), \"amount\", \"type\" (both, plus, minus), \"caps\", and for scatter and bubble charts \"direction\" (y or x).", "")
+        .replace(" for all series of one type, \"bubble_scale\" in percent, and \"filled\" for a radar chart.", " for all series of one type.")
+        .replace("a series, its labels, a trendline, or error bars.", "a series, its labels, or a trendline.")
+        .replace("scatter, bubble, radar, stock.", "scatter.").replace("series, labels, error_bars,", "series, labels,")
+        .replace("`values`, `color`, `sizes`", "`values`, `color`")
+        .replace("`lines`, `direction`, `by`, `amount`, `caps`, `bubble_scale`, `filled`,", "`lines`,")
+}
+
 /// The error for a request, or nothing.
 fn error_of(op: std.json.Value) -> str {
-    let _ = read_request(op) catch { Error { message } => return message }
+    let _ = read_request(op) catch { Error { message } => return without_news(message) }
     ""
 }
 

@@ -97,7 +97,7 @@ test "charts change with their type, data, title and look" {
     assert less.title == "" && less.legend == .Some(.Right) && less.value_axis.max == .Some(500.0)
     assert numbers(less.plots[0].series[0].values) == "201|200"
     assert less.plots[0].series[0].color == .Some(drawing.Color.rgb(0xAB, 0xCD, 0xEF))
-    assert e.refusal(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"radar"}"#).contains("no chart type")
+    assert e.refusal(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"map"}"#).contains("no chart type")
     assert e.refusal(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1"}"#).contains("Say what to change")
     assert e.refusal(r#"{"op":"format_chart","sheet":"Budget","name":"Chart 1","part":"roof"}"#).contains("has no part \"roof\"")
 }

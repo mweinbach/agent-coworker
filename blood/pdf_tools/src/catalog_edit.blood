@@ -73,7 +73,7 @@ fn Book.report(d: Book, op: str, a: std.json.Value) -> std.json.Value fails { to
         let g = d.geometry(d.pages[p])?
         pages.push(loose.list([real(g.w), real(g.h)]))
     }
-    loose.object([("pages", jn(d.pages.len())), ("page_sizes", loose.list(pages)), ("metadata", d.metadata()?), ("encrypted", loose.flag(false)),
+    loose.object([("pages", jn(d.pages.len())), ("page_sizes", loose.list(pages)), ("metadata", d.metadata()?), ("encrypted", loose.flag(d.lock is .Some(_))),
         ("damage", loose.object([("page_tree", jt("checked")), ("references", jt("resolved"))]))])
 }
 

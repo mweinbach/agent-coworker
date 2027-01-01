@@ -12,6 +12,7 @@ Package {
         Dep { name: "drawing_pictures" }
         Dep { name: "drawing_raster" }
         Dep { name: "office_files" }
+        Dep { name: "sheet_drawings" }
         Dep { name: "slide_files" }
         Dep { name: "slide_motion" }
         Dep { name: "slide_layout" }

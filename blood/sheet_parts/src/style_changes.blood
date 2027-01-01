@@ -24,6 +24,8 @@ pub struct GradientFill { pub degrees: f64, pub colors: Vec<drawing.Color> }
 /// What to change about a style. What isn't set stays.
 @derive(Eq, Show)
 pub struct StylePatch {
+    /// A cell style such as Good or Heading 1, which the other changes come on top of.
+    pub cell_style: Option<str> = .None
     pub bold: Option<bool> = .None
     pub italic: Option<bool> = .None
     pub underline: Option<bool> = .None
@@ -292,6 +294,7 @@ pub fn StyleSheet.patched(mut s: StyleSheet, mut x: office_files.Xml, base: u64,
     let made = copied(x, own, "xf")?
     let root = made.root()
     if own.is_none() { for name in ["numFmtId", "fontId", "fillId", "borderId", "xfId"] { made.set_attr(root, name, "0") } }
+    if patch.cell_style is .Some(name) { s.follow(mut x, mut made, name)? }
     if patch.edits_font() {
         let font = copied(x, s.fonts.at(x, made.whole(root, "fontId") ?? 0), "font")?
         edit_font(mut font, font.root(), patch)

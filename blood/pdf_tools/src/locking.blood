@@ -1,0 +1,118 @@
+/// Locks PDFs with a password, and takes locks off.
+namespace pdf_tools
+
+/// What a lock can leave open to people who don't have the owner password.
+priv const RIGHTS: [(str, u64); 6] = [
+    ("print", 4 | 2048), ("change", ALLOWS_CHANGES), ("copy", ALLOWS_COPIES), ("annotate", ALLOWS_NOTES), ("fill_forms", ALLOWS_FILLING), ("pages", ALLOWS_PAGES),
+]
+
+/// The bits that stand for nothing, and the right of screen readers, which is always there.
+priv const FIXED_RIGHTS: u64 = 0xfffff0c0 | 512
+
+/// What a new lock needs from outside of the document.
+struct NewLock {
+    password: Vec<u8> = [],
+    owner: Vec<u8> = [],
+    /// 84 random bytes: the key, a name for the file, and the salts.
+    chance: Vec<u8> = [],
+}
+
+/// The bits of what stays allowed. Everything, when nothing is said.
+priv fn rights(a: std.json.Value) -> u64 fails { tool_core.Error } {
+    let bits = FIXED_RIGHTS
+    if !args_present(a, "allow") {
+        for (_, bit) in RIGHTS { bits = bits | bit }
+        return bits
+    }
+    if field(a, "allow") is .List { .. } && many(a, "allow").is_empty() { return bits }
+    for name in words(a, "allow")? {
+        bits = bits | for (known, bit) in RIGHTS { if known == name { break bit } } else {
+            fail tool_core.error("allow takes print, change, copy, annotate, fill_forms and pages, not '$name'.")
+        }
+    }
+    bits
+}
+
+/// Only somebody who may do everything can change a lock.
+priv fn Book.check_owner(d: Book) fails { tool_core.Error } {
+    let .Some(lock) = d.lock else { return }
+    for (_, bit) in RIGHTS {
+        if lock.allowed & bit != bit { fail tool_core.error("The author restricted this PDF, so its lock changes only with the owner password. Put it in a file and pass password_file.") }
+    }
+}
+
+/// Locks the file the way PDF 2.0 does, with AES and a key of 256 bits.
+fn Book.lock_up(mut d: Book, a: std.json.Value, new: NewLock) -> std.json.Value fails { tool_core.Error } {
+    d.check_owner()?
+    if new.password.is_empty() && new.owner.is_empty() { fail tool_core.error("lock needs new_password_file, a file with the password to open the PDF, or owner_password_file, or both.") }
+    if new.password.len() > 127 || new.owner.len() > 127 { fail tool_core.error("A PDF password has at most 127 bytes.") }
+    if new.chance.len() < 84 { fail tool_core.error("No randomness for a lock.") }
+    let bits = rights(a)?
+    if args_present(a, "allow") && new.owner.is_empty() { fail tool_core.error("allow needs owner_password_file: whoever has that password can do everything.") }
+    if new.owner == new.password && args_present(a, "allow") { fail tool_core.error("The owner password has to differ from the one that opens the PDF, or allow means nothing.") }
+    let key = new.chance[..32].to_vec()
+    let salts = new.chance[48..80]
+    let owner = if new.owner.is_empty() { new.password.clone() } else { new.owner.clone() }
+    let (user_sum, user_key) = long_entry(new.password, salts[..16], [], key)?
+    let (owner_sum, owner_key) = long_entry(owner, salts[16..32], user_sum, key)?
+    let record = d.dict()
+    d.put_name(record, "Filter", "Standard")
+    d.put_int(record, "V", 5)
+    d.put_int(record, "R", 6)
+    d.put_int(record, "Length", 256)
+    let signed = d.token("${bits.to_i64() - 0x100000000}")
+    d.set(record, "P", signed)
+    let perms = std.bytes.Bytes.new()
+    perms.push_u32_le(bits.to_u32())
+    perms.push_u32_le(0xffffffff)
+    perms.push_str("Tadb")
+    perms.push_bytes(new.chance[80..84])
+    for (name, bytes) in [("U", user_sum), ("UE", user_key), ("O", owner_sum), ("OE", owner_key), ("Perms", locked_block(key, perms.view_of())?)] {
+        let text = d.add(Object { kind: .String, bytes: bytes.clone() })
+        d.set(record, name, text)
+    }
+    let filter = d.dict()
+    d.put_name(filter, "CFM", "AESV3")
+    d.put_name(filter, "AuthEvent", "DocOpen")
+    d.put_int(filter, "Length", 32)
+    let filters = d.dict()
+    d.set(filters, "StdCF", filter)
+    d.set(record, "CF", filters)
+    d.put_name(record, "StmF", "StdCF")
+    d.put_name(record, "StrF", "StdCF")
+    let ids: u64 = if d.lock is .Some(old) { old.ids } else { 0 }
+    if ids == 0 {
+        let id = d.add(Object { kind: .String, bytes: new.chance[32..48].to_vec() })
+        ids = d.array([id, id])
+    }
+    d.lock = .Some(Lock { key, strings: .Aes, streams: .Aes, is_long: true, record, ids })
+    d.password = owner.clone()
+    let allowed: Vec<std.json.Value> = []
+    for (name, bit) in RIGHTS { if bits & bit == bit { allowed.push(jt(name)) } }
+    loose.object([("locked", loose.flag(true)), ("encryption", jt("AES-256")), ("needs_password_to_open", loose.flag(!new.password.is_empty())), ("allowed", loose.list(allowed))])
+}
+
+/// Takes the lock off.
+fn Book.unlock(mut d: Book) -> std.json.Value fails { tool_core.Error } {
+    if d.lock is .None { fail tool_core.error("This PDF has no lock.") }
+    d.check_owner()?
+    d.lock = .None
+    d.password = []
+    loose.object([("locked", loose.flag(false))])
+}
+
+/// What a file says about one password: how to check it, and the key that it opens.
+priv fn long_entry(password: [u8], salts: [u8], extra: [u8], key: [u8]) -> (Vec<u8>, Vec<u8>) fails { tool_core.Error } {
+    let sum = long_sum(6, password, salts[..8], extra)
+    sum.push_bytes(salts)
+    (sum, locked_block(long_sum(6, password, salts[8..16], extra), key)?)
+}
+
+/// Bytes that fill whole blocks, locked from a start of zeros.
+priv fn locked_block(key: [u8], bytes: [u8]) -> Vec<u8> fails { tool_core.Error } {
+    let .Some(aes) = office_locks.AesWriter.new(key) else { fail tool_core.error("This PDF can't be locked.") }
+    let zero: [u8; 16] = [0; 16]
+    let out = bytes.to_vec()
+    aes.lock_chain(zero[..], mut out)
+    out
+}

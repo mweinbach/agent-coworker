@@ -1,0 +1,41 @@
+/// The scripts in the workflow skill are what a model copies, so they have to run.
+namespace workflow_tools
+
+/// The blocks of code of a page that are marked with a language.
+fn code_blocks(text: str, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pieces = text.split("\n```")
+    for piece in pieces {
+        if !piece.starts_with("$language\n") { continue }
+        out.push("${piece[language.len() + 1..]}")
+    }
+    out
+}
+
+test "the examples in the workflow skill compile and run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, agent_tools.NoAgents, Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        ctx.read_only = true
+        let text = std.sys.Fs.read_text("../skills/workflow/SKILL.md")?
+        let whole: u64 = 0
+        let judged: u64 = 0
+        for code in code_blocks(text, "ts") {
+            let script = code.clone()
+            if code.contains("export const meta") { whole += 1 }
+            else if code.contains("await judge(") {
+                judged += 1
+                script = "export const meta = {name:\"judge-example\", description:\"d\", phases:[\"verify\"]};\nexport default async function ({ judge }) { const draft = \"Text\";\n$code\nreturn { verdict, count: votes.length }; }"
+            } else {
+                // The loop needs agents that stop finding things, so it only has to compile.
+                script = "export const meta = {name:\"loop-example\", description:\"d\", phases:[\"p\"]};\nexport default async function ({ agent, parallel, compact }) { const FINDERS = []; const key = (i) => i.id;\n$code\nreturn confirmed.length; }"
+            }
+            let args = loose.object([("files", loose.list([loose.text("a.ts"), loose.text("b.ts")]))])
+            let out = run(ctx, NAME, loose.object([("script", loose.text(script)), ("dryRun", loose.flag(true)), ("args", args)]))?.value()
+            if out.get("ok")?.as_bool() != .Some(true) { fail tool_core.error("$script\n${out.encode()}") }
+        }
+        assert whole == 1
+        assert judged == 1
+    }
+}

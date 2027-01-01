@@ -360,16 +360,23 @@ fn Editor.fill_new(mut ed: Editor, spot: Spot, value: Option<view std.json.Value
 
 fn Editor.add_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let slide = ed.slide(map, mut a)?
-    let kind = preset_name(a.text("geometry")? ?? "rect")?
-    let place = Placement.read(mut a)?
-    let height = place.height ?? fail missing_length("height")
+    let (rect, geometry) = if list_in(map, a.see("points"))? is .Some(points) {
+        for key in ["x", "y", "width", "height", "geometry"] { if a.has(key) { fail error("A shape from 'points' has no '$key'. Its points say where it is.") } }
+        let outline = Outline.read(points, a.flag("closed")? ?? true)?
+        (outline.frame(), outline.xml())
+    } else {
+        if a.has("closed") { fail error("'closed' belongs to 'points'.") }
+        let kind = preset_name(a.text("geometry")? ?? "rect")?
+        let place = Placement.read(mut a)?
+        let height = place.height ?? fail missing_length("height")
+        (drawing.Rect.new(place.x, place.y, place.width, height), "<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom>")
+    }
     let tree = ed.tree_at(slide.part)?
     let id = ed.free_number(tree)?
     // Text on a shape without a fill needs the text color of the page, not the one for dark fills.
     let is_bare = if given(map, "fill") is .Some(fill) { (fill.as_str() ?? "") == "none" } else { false }
     let text = if is_bare { "tx1" } else { "lt1" }
-    let rect = drawing.Rect.new(place.x, place.y, place.width, height)
-    let spot = ed.add_named(slide.part, "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${frame_xml(rect)}<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr><p:style><a:lnRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:lnRef><a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:fillRef><a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"$text\"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol=\"0\" anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody></p:sp>", mut a)?
+    let spot = ed.add_named(slide.part, "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${frame_xml(rect)}$geometry<a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr><p:style><a:lnRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:lnRef><a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:fillRef><a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"$text\"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol=\"0\" anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody></p:sp>", mut a)?
     let _ = ed.paint(spot, map, mut a, files)?
     ed.fill_new(spot, given(map, a.see("text")), mut a)?
     if !a.has("color") { ed.use_dark_text(spot)? }

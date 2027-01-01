@@ -1,0 +1,29 @@
+/// Cell styles by their names, which stay linked to the cells that have them.
+namespace sheet_edit
+
+fn style_at(book: sheet_model.Workbook, cell: str) -> sheet_model.Style {
+    let area = sheet_model.Area.parse(cell) ?? return sheet_model.Style {}
+    let own = book.sheets[0].cell(area.top, area.left) ?? return sheet_model.Style {}
+    book.style(own.style).to_owned()
+}
+
+test "cells get the styles that Excel has" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"format","range":"Budget!A1:D1","style":"heading 1"},{"op":"format","range":"Budget!B2","style":"Input","number_format":"0.0"},{"op":"format","range":"Budget!B3","style":"20% - Accent2"},{"op":"format","range":"Budget!D5","style":"Total","italic":true},{"op":"format","range":"Budget!B4","style":"Input"},{"op":"format","range":"Budget!C2:C4","style":"Currency"}"##)?
+    let xml = e.part("xl/styles.xml")?
+    for wanted in [
+        "<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>", "<cellStyle name=\"Heading 1\" xfId=\"1\" builtinId=\"16\"/>",
+        "<cellStyle name=\"Input\" xfId=\"2\" builtinId=\"20\"/>", "<cellStyle name=\"20% - Accent2\" xfId=\"3\" builtinId=\"34\"/>", "theme=\"5\" tint=\"0.79998168889431442\"",
+    ] { if !xml.contains(wanted) { fail error("$wanted is not in $xml") } }
+    assert xml.split("name=\"Input\"").len() == 2
+    let again = e.reopened([])?
+    assert (style_at(again.book, "B2").cell_style ?? "") == "Input" && style_at(again.book, "B2").number_format == "0.0"
+    assert (style_at(again.book, "D5").cell_style ?? "") == "Total" && style_at(again.book, "D5").font.italic && style_at(again.book, "D5").font.bold
+    // A style without a fill leaves the one that is there, and Normal takes everything away.
+    let _ = e.does(r##"{"op":"format","range":"Budget!A3","fill":"#00FF00"},{"op":"format","range":"Budget!A3","style":"Warning Text"},{"op":"format","range":"Budget!A1:D1","style":"Normal"}"##)?
+    let last = e.reopened([])?
+    assert style_at(last.book, "A3").fill.is_some() && (style_at(last.book, "A3").cell_style ?? "") == "Warning Text"
+    assert !style_at(last.book, "A1").font.bold && style_at(last.book, "A1").borders.bottom.is_none()
+    assert e.failure(r#"{"op":"format","range":"Budget!A1","style":"Goood"}"#).contains("Good, Bad")
+    assert e.failure(r#"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"cell","operator":">","value":1},"format":{"style":"Good"}}"#).contains("no cell style")
+}

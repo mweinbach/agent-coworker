@@ -1,0 +1,49 @@
+/// The title, the author, and the other texts that a deck has in its file properties.
+namespace slide_edit
+
+const MAX_PROPERTY: u64 = 32_767
+const CORE_LINK: str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+const CORE_TYPE: str = "application/vnd.openxmlformats-package.core-properties+xml"
+const CORE_SPACE: str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+const DC_SPACE: str = "http://purl.org/dc/elements/1.1/"
+/// What operations call each text, and its element.
+const PROPERTY_ELEMENTS: [(str, str); 6] = [
+    ("title", "dc:title"), ("subject", "dc:subject"), ("author", "dc:creator"), ("keywords", "cp:keywords"), ("comments", "dc:description"),
+    ("category", "cp:category"),
+]
+
+/// The place of the part with the properties, which is made when it is missing.
+fn Editor.properties_part(mut ed: Editor) -> u64 fails { office_files.Error } {
+    for link in ed.deck.package.relations("")? {
+        if link.is("core-properties") && !link.is_external && ed.deck.package.has(link.path) { return ed.tree_at(link.path)? }
+    }
+    let part = "docProps/core.xml"
+    if ed.deck.package.has(part) { part = ed.deck.package.free_name("docProps/core", "xml") }
+    let root = "<cp:coreProperties xmlns:cp=\"$CORE_SPACE\" xmlns:dc=\"$DC_SPACE\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+    ed.deck.package.add_part(part, CORE_TYPE, std.bytes.of_str("${office_files.XML_START}$root"))?
+    let _ = ed.deck.package.relate("", CORE_LINK, .Part(part.clone()))?
+    ed.tree_at(part)?
+}
+
+/// An empty text takes a property away, and what isn't named stays.
+fn Editor.set_properties(mut ed: Editor, mut a: Args) -> Answer fails { office_files.Error } {
+    let changes: Vec<(str, str)> = []
+    let out = Answer {}
+    for (name, element) in PROPERTY_ELEMENTS {
+        let .Some(text) = a.text(name)? else { continue }
+        if std.text.char_count(text) > MAX_PROPERTY { fail error("A property has at most $MAX_PROPERTY characters.") }
+        out.put(name, text_value(text))
+        changes.push((element.clone(), text))
+    }
+    if changes.is_empty() { fail error("Give 'title', 'subject', 'author', 'keywords', 'comments', or 'category'.") }
+    let tree = ed.properties_part()?
+    for (element, text) in changes {
+        let root = ed.deck.package.trees[tree].root()
+        for item in ed.deck.package.trees[tree].all(root, office_files.local_name(element)) { ed.deck.package.trees[tree].detach(item) }
+        if text.is_empty() { continue }
+        let (prefix, space) = if element.starts_with("dc:") { ("dc", DC_SPACE) } else { ("cp", CORE_SPACE) }
+        let item = ed.deck.package.trees[tree].fragment("<$element xmlns:$prefix=\"$space\">${office_files.escape(text, .Slide)}</$element>")?
+        ed.deck.package.trees[tree].append(root, item)
+    }
+    out
+}

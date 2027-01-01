@@ -82,6 +82,17 @@ pub struct ChartChange {
     pub vary_colors: Option<bool> = .None
     pub markers: Option<bool> = .None
     pub lines: Option<bool> = .None
+    /// For error bars: x or y.
+    pub direction: Option<str> = .None
+    /// Which values error bars take: fixed, percent, std_dev, or std_error.
+    pub by: Option<str> = .None
+    pub amount: Option<f64> = .None
+    /// Whether error bars have a line across their ends.
+    pub caps: Option<bool> = .None
+    /// How large bubbles are, in percent.
+    pub bubble_scale: Option<u64> = .None
+    /// Whether the areas of a radar chart are filled.
+    pub filled: Option<bool> = .None
     pub style: Option<u64> = .None
     pub blanks: Option<str> = .None
     pub hidden_cells: Option<bool> = .None
@@ -100,6 +111,11 @@ const CHART_DASHES: [Choice; 8] = [
 const TRENDS: [Choice; 6] = [
     .{ name: "linear", own: "linear" }, .{ name: "exponential", own: "exp" }, .{ name: "logarithmic", own: "log" },
     .{ name: "polynomial", own: "poly" }, .{ name: "power", own: "power" }, .{ name: "moving_average", own: "movingAvg" },
+]
+const ERROR_TYPES: [Choice; 3] = [.{ name: "both", own: "both" }, .{ name: "plus", own: "plus" }, .{ name: "minus", own: "minus" }]
+const ERROR_VALUES: [Choice; 4] = [
+    .{ name: "fixed", own: "fixedVal" }, .{ name: "percent", own: "percentage" }, .{ name: "std_dev", own: "stdDev" },
+    .{ name: "std_error", own: "stdErr" },
 ]
 const POSITIONS: [Choice; 9] = [
     .{ name: "center", own: "ctr" }, .{ name: "inside_end", own: "inEnd" }, .{ name: "inside_base", own: "inBase" },
@@ -121,7 +137,7 @@ const CROSSINGS: [Choice; 3] = [.{ name: "auto", own: "autoZero" }, .{ name: "mi
 /// Values that are written into a chart instead of coming from cells.
 const MAX_VALUES: u64 = 1_000
 const MAX_SERIES: u64 = 255
-const PARTS: str = "chart, chart_area, plot_area, title, legend, x_axis, y_axis, second_x_axis, second_y_axis, x_title, y_title, second_x_title, second_y_title, x_gridlines, y_gridlines, x_minor_gridlines, y_minor_gridlines, series, labels, trendline, or group"
+const PARTS: str = "chart, chart_area, plot_area, title, legend, x_axis, y_axis, second_x_axis, second_y_axis, x_title, y_title, second_x_title, second_y_title, x_gridlines, y_gridlines, x_minor_gridlines, y_minor_gridlines, series, labels, error_bars, trendline, or group"
 
 fn pick(list: [Choice], what: str, value: str) -> str fails { Error } {
     let names: Vec<str> = []
@@ -133,7 +149,7 @@ fn pick(list: [Choice], what: str, value: str) -> str fails { Error } {
 }
 
 /// A fill with one color, or none.
-fn paint(color: str) -> str fails { Error } { if color == "none" { "<a:noFill/>" } else { solid(needed_color(color)?) } }
+fn paint(color: str) -> str fails { Error } { if color == "none" { "<a:noFill/>" } else { color_fill(color)? } }
 
 fn number_or_none(value: Option<f64>) -> Option<str> { .Some(sheet_parts.format_number(value?)) }
 
@@ -366,6 +382,18 @@ fn axis_choice(part: str) -> Option<AxisChoice> {
     .Some(.{ is_values: own.starts_with("y_"), is_second })
 }
 
+/// Changes one part of a chart that isn't in a workbook, such as one on a slide. `request` has the fields of `format_chart` without
+/// `op`, `sheet`, `name` and `nth`, and `x` is the tree of the chart. Its data stand in a workbook that only the caller knows, so
+/// what changes them is refused.
+pub fn format_part(mut x: office_files.Xml, request: std.json.Value) fails { Error } {
+    check_outer(request, FORMAT_CHART, false)?
+    let c = change_from(request)
+    if c.part == "series" && (c.add || c.delete || c.text.is_some() || c.values.is_some() || c.categories.is_some()) {
+        fail error("The names and values of series change with new data for the whole chart.")
+    }
+    c.apply(mut x, Sources {})?
+}
+
 /// Changes one part of a chart. `x` is the tree of its part.
 fn ChartChange.apply(mut c: ChartChange, mut x: office_files.Xml, sources: Sources) fails { Error } {
     let root = x.root()
@@ -423,6 +451,7 @@ fn ChartChange.change_body(mut c: ChartChange, mut x: office_files.Xml, body: of
         "series" => c.change_series(mut x, area, sources)?
         "labels" => c.change_point_labels(mut x, area)?
         "trendline" => c.change_trendlines(mut x, area)?
+        "error_bars" => c.change_error_bars(mut x, area)?
         "group" => c.change_group(mut x, area)?
         _ => c.change_axis_part(mut x, area)?
     }
@@ -607,6 +636,45 @@ fn ChartChange.change_trendlines(mut c: ChartChange, mut x: office_files.Xml, ar
     c.change_trendline(mut x, line)?
 }
 
+/// Lines at the points of a series that say how far a value can be off. A series has one of them for each direction.
+fn ChartChange.change_error_bars(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
+    let nth = c.series ?? fail error("Say which \"series\", counted from 1.")
+    let plot = plot_name(x, area, nth)
+    let series = needed_series(x, area, c.series)?
+    if !is_one_of(plot, ["barChart", "lineChart", "areaChart", "scatterChart", "bubbleChart"]) { fail error("This type of chart cannot have error bars.") }
+    let has_both = plot == "scatterChart" || plot == "bubbleChart"
+    let direction = std.mem.take(mut c.direction) ?? "y"
+    if !is_one_of(direction, ["x", "y"]) { fail error("\"direction\" is x or y.") }
+    if direction == "x" && !has_both { fail error("Only scatter and bubble charts have error bars along x.") }
+    let known: Option<office_files.NodeId> = .None
+    for own in x.all(series, "errBars") { if (x.val(own, "errDir") ?? "y") == direction { known = .Some(own) } }
+    if c.delete {
+        if known is .Some(own) { x.detach(own) }
+        return
+    }
+    let bars = known ?? {
+        // Bars have no choice of direction, and Excel refuses one there.
+        let way = if plot == "barChart" { "" } else { val("errDir", direction) }
+        let line = "<c:spPr>${line_look(TEXT_COLOR)}</c:spPr>"
+        let text = "<c:errBars>$way${val("errBarType", "both")}${val("errValType", "percentage")}${val("noEndCap", "0")}${val("val", "5")}$line</c:errBars>"
+        insert_new(mut x, series, text, SERIES_ORDER)?
+    }
+    if std.mem.take(mut c.kind) is .Some(name) { set_val(mut x, bars, "errBarType", ERROR_ORDER, .Some(pick(ERROR_TYPES, "type", name)?)) }
+    if std.mem.take(mut c.by) is .Some(name) {
+        let by = pick(ERROR_VALUES, "by", name)?
+        x.remove_all(bars, ["plus", "minus"])
+        set_val(mut x, bars, "errValType", ERROR_ORDER, .Some(by.clone()))
+        if by == "stdErr" { x.remove_all(bars, ["val"]) } else if x.child(bars, "val").is_none() { set_val(mut x, bars, "val", ERROR_ORDER, .Some("1")) }
+    }
+    if std.mem.take(mut c.amount) is .Some(amount) {
+        if !(std.f64.is_finite(amount) && amount >= 0.0) { fail error("\"amount\" is zero or more.") }
+        if (x.val(bars, "errValType") ?? "") == "stdErr" { fail error("The standard error comes from the values, so it has no \"amount\".") }
+        set_val(mut x, bars, "val", ERROR_ORDER, number_or_none(.Some(amount)))
+    }
+    if std.mem.take(mut c.caps) is .Some(on) { set_val(mut x, bars, "noEndCap", ERROR_ORDER, flag(!on)) }
+    c.look(mut x, bars, ERROR_ORDER)?
+}
+
 /// Settings that the series of a plot have together, such as the gap between bars.
 fn ChartChange.change_group(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
     let plot = plot_with(x, area, c.series ?? 1) ?? fail error("The chart is empty.")
@@ -617,5 +685,7 @@ fn ChartChange.change_group(mut c: ChartChange, mut x: office_files.Xml, area: o
     if std.mem.take(mut c.overlap) is .Some(share) { set_plot(mut x, plot, "overlap", "${std.num.clamp(share, -100, 100)}")? }
     if std.mem.take(mut c.hole) is .Some(size) { set_plot(mut x, plot, "holeSize", "${std.num.clamp(size, 10, 90)}")? }
     if std.mem.take(mut c.angle) is .Some(angle) { set_plot(mut x, plot, "firstSliceAng", "${angle % 360}")? }
+    if std.mem.take(mut c.bubble_scale) is .Some(size) { set_plot(mut x, plot, "bubbleScale", "${std.num.min(size, 300)}")? }
+    if std.mem.take(mut c.filled) is .Some(on) { set_plot(mut x, plot, "radarStyle", if on { "filled" } else { "marker" })? }
     if std.mem.take(mut c.vary_colors) is .Some(on) { set_plot(mut x, plot, "varyColors", bit(on))? }
 }

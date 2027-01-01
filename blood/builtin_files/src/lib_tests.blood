@@ -20,3 +20,17 @@ test "the embedded files match skills/ and workflows/" {
 test "no skill names a tool for finding tools, because its name differs between models" {
     for name in NAMES { assert !(bundled(name) ?? "").contains("toolSearch") }
 }
+
+test "the links between the files of a skill lead somewhere" {
+    for name in NAMES {
+        if !name.ends_with(".md") { continue }
+        let parts = name.split("/")
+        let folder = "${name[..name.len() - parts[parts.len() - 1].len() - 1]}"
+        let pieces = (bundled(name) ?? "").split("](")
+        for i in 1..pieces.len() {
+            let target = pieces[i].split(")")[0].split("#")[0]
+            if target.is_empty() || target.contains("://") { continue }
+            assert bundled("$folder/$target").is_some()
+        }
+    }
+}

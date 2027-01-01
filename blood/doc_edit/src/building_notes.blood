@@ -146,7 +146,7 @@ priv fn Editor.put_note(mut e: Editor, tree: u64, mut lists: NewLists, specs: Ve
 }
 
 /// The style of the text or the marks of notes. A document that has none for endnotes can use that of footnotes.
-priv fn Editor.note_style(mut e: Editor, kind: str, what: str, of: doc_files.StyleKind) -> str fails { Error } {
+fn Editor.note_style(mut e: Editor, kind: str, what: str, of: doc_files.StyleKind) -> str fails { Error } {
     let own: Option<str> = try e.style_id("$kind $what", of)
     own ?? e.style_id("footnote $what", of)?
 }

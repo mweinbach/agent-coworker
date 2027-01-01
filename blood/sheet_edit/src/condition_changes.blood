@@ -65,6 +65,7 @@ fn Editor.look_number(mut e: Editor, look: Look) -> u64 fails { Error } {
 }
 
 fn look_patch(look: Look) -> sheet_parts.StylePatch fails { Error } {
+    if look.style.is_some() { fail error("A conditional format has no cell style. Say its \"fill\", \"color\", and so on.") }
     let patch = read_look(look)?
     // Each cell has its own lines on all sides.
     if look.borders is .Some(spec) {

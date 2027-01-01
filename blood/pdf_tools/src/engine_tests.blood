@@ -435,6 +435,8 @@ test "PDF model tools agree with all descriptions and input schemas from Rust" {
                 if interop.str_in(t,"name") != d.name { continue }
                 // They take several pages and say which are left, see lib.blood.
                 if d.name is "pdf_text" | "pdf_render" { break true }
+                // Rust can't lock and unlock, and it runs the scripts of forms.
+                if d.name is "pdf_document" | "pdf_forms" { break true }
                 assert interop.str_in(t, "description") == d.description
                 assert interop.difference(d.name, d.parameters, interop.get(t, "parameters")).is_none()
                 break true

@@ -143,6 +143,18 @@ priv fn put_page(mut x: office_files.Xml, node: office_files.NodeId, now: doc_fi
         }
         for i in 0..names.len() { if wanted[i] is .Some(value) { x.set_attr(margin, names[i], "${twentieths(std.num.max(value, 0.0))?}") } }
     }
+    for (name, wanted) in [("w:header", page.header_distance), ("w:footer", page.footer_distance)] {
+        let .Some(points) = wanted else { continue }
+        if !(points >= 0.0 && points < size.height / 2.0) { fail error("The distance of a header or footer is from the edge of the paper, in points.") }
+        if x.child(node, "pgMar") is .None {
+            let margin = ensure_prop(mut x, node, "pgMar", SECTION_ORDER)
+            for i in 0..names.len() { x.set_attr(margin, names[i], "${twentieths(old[i])?}") }
+            for other in ["w:header", "w:footer"] { x.set_attr(margin, other, "720") }
+            x.set_attr(margin, "w:gutter", "0")
+        }
+        let margin = ensure_prop(mut x, node, "pgMar", SECTION_ORDER)
+        x.set_attr(margin, name, "${twentieths(points)?}")
+    }
     if page.columns is .Some(_) || page.column_gap is .Some(_) {
         let count = page.columns ?? now.columns.len()
         if count < 1 || count > 12 { fail error("A section can have 1 to 12 columns.") }

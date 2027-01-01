@@ -564,7 +564,7 @@ fn Editor.format_cell(mut e: Editor, tree: u64, cell: office_files.NodeId, f: Ce
 }
 
 priv fn cell_look(mut x: office_files.Xml, cell: office_files.NodeId, f: CellFormat) fails { Error } {
-    if f.fill is .None && f.vertical_align is .None && f.border is .None { return }
+    if f.fill is .None && f.vertical_align is .None && f.border is .None && f.padding is .None { return }
     let props = x.ensure_first(cell, "tcPr")
     if f.fill is .Some(fill) { shade_props(mut x, props, fill, CELL_ORDER)? }
     if f.vertical_align is .Some(side) {
@@ -572,6 +572,13 @@ priv fn cell_look(mut x: office_files.Xml, cell: office_files.NodeId, f: CellFor
         put_item(mut x, props, "<w:vAlign w:val=\"$side\"/>", CELL_ORDER)?
     }
     if f.border is .Some(border) { put_borders(mut x, props, "tcBorders", border, ["top", "left", "bottom", "right"], CELL_ORDER)? }
+    if f.padding is .Some(own) { put_item(mut x, props, padding_item("tcMar", own)?, CELL_ORDER)? }
+}
+
+fn padding_item(tag: str, p: Padding) -> str fails { Error } {
+    let sides = ""
+    for (side, points) in [("top", p.top), ("left", p.left), ("bottom", p.bottom), ("right", p.right)] { sides.push("<w:$side w:w=\"${twentieths(points)?}\" w:type=\"dxa\"/>") }
+    "<w:$tag>$sides</w:$tag>"
 }
 
 /// Whether nothing but settings and marks is in a paragraph.

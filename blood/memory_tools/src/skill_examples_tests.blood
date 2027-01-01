@@ -1,0 +1,28 @@
+/// The calls in the memories skill are what a model copies, so they have to work, one after another.
+namespace memory_tools
+
+test "every call in the memories skill works" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let here = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(here, "ws"), config.join(here, "home"))
+        ctx.strictness.yolo = true
+        for folder in [ctx.cwd.clone(), ctx.home.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        let calls = ["create", "list", "read", "edit", "refresh_index", "delete"]
+        let text = std.sys.Fs.read_text("../skills/memories/SKILL.md")?
+        for action in calls {
+            let found: u64 = 0
+            for line in text.split("\n") {
+                if !line.starts_with("manageMemory {\"action\": \"$action\"") { continue }
+                found += 1
+                for tool in definitions() {
+                    if tool.name != "manageMemory" { continue }
+                    let args = tool_core.validate(tool.parameters, parsed("${line["manageMemory ".len()..]}"))?
+                    let _ = run(ctx, "manageMemory", args)?
+                }
+            }
+            assert found == 1
+        }
+    }
+}

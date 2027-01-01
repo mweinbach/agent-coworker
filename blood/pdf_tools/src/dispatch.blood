@@ -52,6 +52,8 @@ fn Book.document(mut d: Book, op: str, a: std.json.Value, inputs: Inputs) -> std
         "destinations" | "set_destinations" => d.destinations(op,a)?,
         "page_labels" | "set_page_labels" => d.labels(op,a)?,
         "set_viewer" => d.viewer(a)?,
+        "lock" => d.lock_up(a, inputs.lock)?,
+        "unlock" => d.unlock()?,
         "scripts" | "set_script" | "remove_script" | "set_page_script" => d.scripts(op, a, inputs)?,
         _ => fail tool_core.error("Unknown pdf_document operation '$op'."),
     }
@@ -84,7 +86,7 @@ fn Inputs.include(mut files: Inputs, ctx: tool_core.Context, raw: str) needs {
 }
 
 fn gather(ctx: tool_core.Context, name: str, op: str, a: std.json.Value) -> Inputs needs {
-    std.sys.Fs, tool_core.Host, tool_files.FileSys
+    std.sys.Random, std.sys.Fs, tool_core.Host, tool_files.FileSys
 } fails { tool_core.Error } {
     let loaded = Inputs {}
     if (name == "pdf_pages" && op == "insert_file") || (name == "pdf_content" && (op == "add_image" || op == "replace_image"))
@@ -100,6 +102,13 @@ fn gather(ctx: tool_core.Context, name: str, op: str, a: std.json.Value) -> Inpu
     if name == "pdf_forms" && op == "add" {
         if loose.text_at(field(a, "field"), "image") is .Some(file) { loaded.include(ctx, file)? }
     }
+    if name == "pdf_document" && op == "lock" {
+        let chance = std.sys.Random.bytes(84) catch { std.os.Errno { .. } => fail tool_core.error("No randomness for a lock.") }
+        loaded.lock = NewLock { password: secret_in(ctx, a, "new_password_file")?, owner: secret_in(ctx, a, "owner_password_file")?, chance }
+        if (args_present(a, "new_password_file") && loaded.lock.password.is_empty()) || (args_present(a, "owner_password_file") && loaded.lock.owner.is_empty()) {
+            fail tool_core.error("The first line of a password file is the password, and it is empty.")
+        }
+    }
     for key in ["font_file", "image", "rendition_file", "source_file", "sound"] {
         if loose.text_at(a, key) is .Some(source) { loaded.include(ctx, source)? }
     }
@@ -111,17 +120,24 @@ fn checked_password(ctx: tool_core.Context, v: std.json.Value) -> Vec<u8> needs 
     std.sys.Fs, tool_core.Host, tool_files.FileSys
 } fails { tool_core.Error } {
     if args_present(v, "password") { fail tool_core.error("Do not send a password in tool arguments. Use password_file.") }
-    let .Some(path) = loose.text_at(v, "password_file") else { return [] }
+    secret_in(ctx, v, "password_file")?
+}
+
+/// The first line of a file that an argument names, or nothing without the argument.
+fn secret_in(ctx: tool_core.Context, v: std.json.Value, key: str) -> Vec<u8> needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    let .Some(path) = loose.text_at(v, key) else { return [] }
     if path.trim().is_empty() { return [] }
     let bytes = tool_files.read_bytes(ctx, path.trim(), 4096) catch {
         e => {
-            if e.message.contains("4096") { fail tool_core.error("password_file exceeds the 4096 bytes tool limit.") }
+            if e.message.contains("4096") { fail tool_core.error("$key exceeds the 4096 bytes tool limit.") }
             fail move e
         }
     }
     let secret = std.bytes.Bytes.from_vec(move bytes)
     defer secret.zeroize()
-    if !std.bytes.is_valid_utf8(secret.view_of()) { fail tool_core.error("password_file must be valid UTF-8.") }
+    if !std.bytes.is_valid_utf8(secret.view_of()) { fail tool_core.error("$key must be valid UTF-8.") }
     let line = secret.view_of()
     for i in 0..line.len { if line[i] is '\r' | '\n' { return line[..i].to_vec() } }
     line.to_vec()
@@ -226,7 +242,7 @@ fn signed_doc(d: Book) -> bool {
 }
 
 fn Book.apply_to(mut d: Book, ctx: tool_core.Context, name: str, op: str, v: std.json.Value, source: tool_files.Snapshot, output: str) -> tool_core.Output needs {
-    std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
+    std.sys.Random, std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
 } fails { tool_core.Error } {
     let in_place = flag(v, "in_place", false)
     let dry = flag(v, "dry_run", false)
@@ -275,7 +291,7 @@ fn Book.check_operation(d: Book, name: str, op: str) fails { tool_core.Error } {
 /// exports and attachment extraction, go through one file boundary. Validate the op before
 /// classifying it. A read-only alias cannot select a mutating handler.
 pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs {
-    std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
+    std.sys.Random, std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
 } fails { tool_core.Error } {
     tool_core.check_cancelled()?
     let file = required(args,"file")?
@@ -309,7 +325,7 @@ fn known_operation(name: str, op: str) -> bool {
     match name {
         "pdf_annotations" => one_of(op, ["list", "list_links", "add", "add_link", "edit_link", "delete_link", "highlight", "move", "restyle", "delete", "sign"]),
         "pdf_content" => one_of(op, ["text_runs", "edit_text", "replace", "images", "move_image", "delete_image", "replace_image", "add_image", "stamp", "draw", "add_text"]),
-        "pdf_document" => one_of(op, ["info", "set_metadata", "outline", "set_outline", "attachments", "extract_attachment", "media", "add_media", "ocr", "layers", "add_layer", "edit_layer", "delete_layer", "assign_layer", "add_attachment", "remove_attachment", "destinations", "set_destinations", "page_labels", "set_page_labels", "set_viewer", "scripts", "set_script", "remove_script", "set_page_script", "transitions"]),
+        "pdf_document" => one_of(op, ["info", "set_metadata", "outline", "set_outline", "attachments", "extract_attachment", "media", "add_media", "ocr", "layers", "add_layer", "edit_layer", "delete_layer", "assign_layer", "add_attachment", "remove_attachment", "destinations", "set_destinations", "page_labels", "set_page_labels", "set_viewer", "scripts", "set_script", "remove_script", "set_page_script", "transitions", "lock", "unlock"]),
         "pdf_export" => one_of(op, ["convert"]),
         "pdf_find" => one_of(op, ["find"]),
         "pdf_forms" => one_of(op, ["list", "fill", "add", "edit", "delete", "flatten", "add_widget", "tab_order", "set_script", "set_calculation_order"]),

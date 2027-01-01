@@ -215,6 +215,7 @@ fn compare_call(
     }
     let wanted_error = if wanted.get_view("error") is .Some(own) { own.as_str() ?? "" } else { "" }
     if wanted_error.contains(FIXED_TOTALS) || wanted_error.contains(FIXED_SPILL) { return STALE }
+    failure = failure.replace(CELL_STYLES, "").replace("labels, error_bars, trendline", "labels, trendline").clone()
     for name in NEW_OPS { failure = failure.replace("$name, ", "").clone() }
     for name in OPS_WITH_MORE {
         if !failure.contains("($name): ") { continue }
@@ -253,6 +254,8 @@ const NEW_OPS: [str; 8] = [
 const OPS_WITH_MORE: [str; 4] = ["conditional_format", "protect_sheet", "change_table", "change_pivot"]
 /// What only these say, and what Rust says instead.
 const NEW_WORDS: [(str, str); 3] = [(", 3Stars, 3Triangles, 5Boxes", ""), (", `dates`", ""), ("expected `without`", "there are no fields")]
+/// What only we say about `format`.
+const CELL_STYLES: str = r#""style", a cell style such as Good, Bad, Neutral, Input, Output, Calculation, Note, Title, Heading 1 to Heading 4, Total, Percent, Comma, Currency, Accent1, "20% - Accent1", one that the workbook has, or Normal to go back to a plain look; the rest comes on top of it. "#
 const HOW_IT_IS_WRITTEN: str = " It is written like this: "
 
 /// Rust can't give a table with totals more or fewer rows.

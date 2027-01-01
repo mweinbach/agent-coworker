@@ -159,3 +159,45 @@ test "redaction fails closed on unsupported color spaces, unreadable streams, an
         assert (try zj.spans("hello")).is_err()
     }
 }
+
+fn lock_of_test(password: str, owner: str) -> NewLock {
+    NewLock { password: std.bytes.of_str(password), owner: std.bytes.of_str(owner), chance: [(i * 37 % 251).to_u8() for i in 0..84] }
+}
+
+test "a new lock opens with its passwords, keeps its limits, and comes off" {
+    let d = open_pdf(rust_report("BT /F1 12 Tf 10 50 Td (Quiet plans) Tj ET", "", "0 0 200 100"))?
+    assert !flag(d.report("info", example_args("{}"))?, "encrypted", false)
+    let said = d.lock_up(example_args("{\"allow\":[\"print\",\"fill_forms\"]}"), lock_of_test("öffne", "boss"))?
+    assert flag(said, "needs_password_to_open", false) && many(said, "allowed").len() == 2
+    let saved = d.write()?
+    assert !std.text.from_utf8_lossy(saved).contains("Quiet")
+    assert (try open_pdf(saved)) is .Err(e) && e.message == NEEDS_PASSWORD
+    let reader = open_with(saved, std.bytes.of_str("öffne"))?
+    assert reader.page_text(reader.pages[0])? == "Quiet plans" && flag(reader.report("info", example_args("{}"))?, "encrypted", false)
+    reader.check_operation("pdf_forms", "fill")?
+    assert (try reader.check_operation("pdf_content", "edit_text")).is_err() && (try reader.unlock()).is_err()
+    let owner = open_with(saved, b"boss")?
+    let _ = owner.unlock()?
+    let open = open_pdf(owner.write()?)?
+    assert open.page_text(open.pages[0])? == "Quiet plans" && (try open.unlock()).is_err()
+    // Without a password to open it, everybody reads it, and only the owner changes it.
+    let _ = open.lock_up(example_args("{\"allow\":[]}"), lock_of_test("", "boss"))?
+    let shut = open_pdf(open.write()?)?
+    assert shut.page_text(shut.pages[0])? == "Quiet plans" && (try shut.check_operation("pdf_export", "convert")).is_err()
+    for (args, password, owner) in [("{}", "", ""), ("{\"allow\":[\"print\"]}", "a", ""), ("{\"allow\":[\"print\"]}", "a", "a"), ("{\"allow\":[\"fly\"]}", "a", "b")] {
+        let fresh = open_pdf(rust_report("", "", "0 0 200 100"))?
+        assert (try fresh.lock_up(example_args(args), lock_of_test(password, owner))).is_err()
+    }
+}
+
+test "old locks come off and turn into new ones" {
+    for sample in [RC4_LOCKED, AES_LOCKED, LONG_LOCKED] {
+        let d = open_with(unpacked_file(sample)?, b"boss")?
+        let _ = d.lock_up(example_args("{}"), lock_of_test("new", ""))?
+        let again = open_with(d.write()?, b"new")?
+        again.check_operation("pdf_content", "edit_text")?
+        let _ = again.unlock()?
+        let open = open_pdf(again.write()?)?
+        assert open.page_text(open.pages[0])? == "Top secret plans"
+    }
+}

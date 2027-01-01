@@ -15,12 +15,13 @@ fn every_op(id: str, table: str, comment: str) -> Vec<(str, str)> {
         ("reply_comment", "'comment':'$comment','text':'new'"), ("resolve_comment", "'comment':'$comment'"), ("delete_comment", "'comment':'$comment'"), ("accept_changes", ""),
         ("reject_changes", ""), ("add_footnote", "'block':'$id','text':'new'"), ("set_properties", "'title':'new'"), ("insert_text", "'block':'$id','offset':1,'text':'new'"),
         ("delete_text", "'block':'$id','start':0,'end':2"), ("split_block", "'block':'$id','offset':1"), ("fill_in", "'field':'#1','value':'new'"), ("restrict_editing", "'edit':'read_only'"), ("stop_restricting", ""), ("join_blocks", "'block':'$id'"),
+        ("add_endnote", "'block':'$id','text':'new'"), ("format_rows", "'table':'$table','height':20"), ("add_bookmark", "'block':'$id','name':'New'"), ("delete_bookmark", "'name':'Old'"),
     ]
 }
 
 test "every operation is refused where nothing is open" {
     let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("a"))}</w:tc><w:tc>${para_of(words("b"))}</w:tc></w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>${para_of(words("c"))}</w:tc></w:tr></w:tbl>"
-    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("some text"))}${para_of(words("more"))}$table${para_of(added(5, words("theirs")))}${para_of(control_of(words("in")))}")?)?, sample_options(false))
+    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("some text"))}${para_of("<w:bookmarkStart w:id=\"77\" w:name=\"Old\"/>${words("more")}<w:bookmarkEnd w:id=\"77\"/>")}$table${para_of(added(5, words("theirs")))}${para_of(control_of(words("in")))}")?)?, sample_options(false))
     let _ = first.run(single_op("{'op':'add_comment','block':'${id_at(first, 0)}','text':'c'}")?)?
     let plain = first.docx.save()?
     let password = "<w:documentProtection w:edit=\"KIND\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"4\" w:cryptSpinCount=\"1\" w:hash=\"AAAA\" w:salt=\"AAAA\"/>"
@@ -41,7 +42,7 @@ test "every operation is refused where nothing is open" {
                 if done is .Err(wrong) { if !name.ends_with("_image") { assert "$name ${wrong.kind}" == "$name ${if name.contains("restrict") { ErrorKind.WrongPassword } else { ErrorKind.Restricted }}" } }
             } else if done is .Ok(_) {
                 // Nothing that was done is there without a mark: taking all marks back gives the same text.
-                if !is_comment && name != "add_footnote" {
+                if !is_comment && name != "add_footnote" && name != "add_endnote" {
                     e.set_restraint(.Override)
                     let _ = try e.run(.RejectChanges(ChangesOp { author: .Some("Ada Editor") }))
                     e.set_restraint(.Respect)

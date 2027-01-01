@@ -7,7 +7,8 @@
 /// - The Blood pdf package reads files with a strict page tree: classic and stream
 ///   xrefs, object streams and earlier revisions. mend.blood reads damaged files by
 ///   looking for their objects. locks.blood opens files locked with RC4 or AES, with
-///   either password or none, and saves them with the same lock. What the author
+///   either password or none, and saves them with the same lock. locking.blood sets and
+///   removes passwords (AES-256), which Rust can't. They come from files, never from a call. What the author
 ///   doesn't allow is refused, unless the owner password is given or the person
 ///   chooses otherwise in the window. The editor saves a full new revision, refuses
 ///   signed files, and supports visual signatures only.

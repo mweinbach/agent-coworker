@@ -1,0 +1,57 @@
+/// Bookmarks: names for places in the text, which links such as `#Results` go to.
+namespace doc_edit
+
+/// Word takes no longer names.
+const MAX_BOOKMARK: u64 = 40
+
+/// What Word takes as the name of a bookmark: letters, digits, and `_`, with a letter in front.
+priv fn check_bookmark(name: str) fails { Error } {
+    let is_fine = !name.is_empty() && std.text.char_count(name) <= MAX_BOOKMARK && !(name.byte(0) >= '0' && name.byte(0) <= '9') && name.byte(0) != '_'
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 128 || b == '_' || b >= '0' && b <= '9' || b | 0x20 >= 'a' && b | 0x20 <= 'z') { is_fine = false }
+    }
+    if !is_fine { fail error("\"$name\" can't be the name of a bookmark. Use up to $MAX_BOOKMARK letters, digits, and _, with a letter first and no spaces.") }
+}
+
+/// The start of a bookmark, and the part that it is in.
+priv fn Editor.find_bookmark(e: Editor, name: str) -> Option<doc_files.At> {
+    let wanted = std.text.lower(name)
+    for tree in e.docx.trees() { for node in e.xml(tree).find_all(e.xml(tree).root(), "bookmarkStart") {
+        if std.text.lower(e.xml(tree).attr(node, "name") ?? "") == wanted { return .Some(doc_files.At { tree, node }) }
+    } }
+    .None
+}
+
+fn Editor.add_bookmark(mut e: Editor, at: doc_files.At, part: Stretch, name: str) fails { Error } {
+    check_bookmark(name)?
+    if e.find_bookmark(name).is_some() { fail error("There is a bookmark named \"$name\" already.") }
+    if e.next_mark == 0 { for other in e.docx.trees() { e.next_mark = std.num.max(e.next_mark, last_bookmark(e.docx.package.trees[other])) } }
+    e.next_mark += 1
+    let id = e.next_mark
+    let first = fragment(mut e.docx.package.trees[at.tree], "<w:bookmarkStart w:id=\"$id\" w:name=\"$name\"/>")?
+    let last = fragment(mut e.docx.package.trees[at.tree], "<w:bookmarkEnd w:id=\"$id\"/>")?
+    if e.para(at).text.is_empty() {
+        e.docx.package.trees[at.tree].append(at.node, first)
+        e.docx.package.trees[at.tree].append(at.node, last)
+        return
+    }
+    // The end first, so that the offset of the start still holds.
+    e.insert_nodes(at, part.end, [last], .After)?
+    e.insert_nodes(at, part.start, [first], .Before)?
+}
+
+fn Editor.delete_bookmark(mut e: Editor, name: str) fails { Error } {
+    let .Some(at) = e.find_bookmark(name) else {
+        let names: Vec<str> = []
+        for tree in e.docx.trees() { for node in e.xml(tree).find_all(e.xml(tree).root(), "bookmarkStart") {
+            let own = e.xml(tree).attr(node, "name") ?? ""
+            if names.len() < 30 && !own.starts_with("_") { names.push(own) }
+        } }
+        fail error("There is no bookmark \"$name\".${if names.is_empty() { "" } else { " There are: ${std.text.join(names, ", ")}." }}")
+    }
+    let id = e.xml(at.tree).attr(at.node, "id") ?? ""
+    let root = e.xml(at.tree).root()
+    for node in e.xml(at.tree).find_all(root, "bookmarkEnd") { if e.xml(at.tree).attr_is(node, "id", id) { e.docx.package.trees[at.tree].detach(node) } }
+    e.docx.package.trees[at.tree].detach(at.node)
+}

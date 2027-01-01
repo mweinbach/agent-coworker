@@ -3,7 +3,13 @@ namespace sheet_drawings
 
 /// A series that a request gives by itself.
 @derive(Eq, Show)
-pub struct SeriesSpec { pub name: Option<str> = .None, pub values: str = "", pub color: Option<str> = .None }
+pub struct SeriesSpec {
+    pub name: Option<str> = .None
+    pub values: str = ""
+    pub color: Option<str> = .None
+    /// The cells that say how large the bubbles are.
+    pub sizes: Option<str> = .None
+}
 
 /// Adds a chart. What is missing gets the usual look.
 @derive(Eq, Show)
@@ -92,7 +98,9 @@ fn names_in(all: [str]) -> Vec<str> {
 fn chart_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, wish: DataRequest) -> Option<ChartSource> fails { Error } {
     if wish.range is .Some(range) {
         if wish.series.is_some() || wish.categories.is_some() { fail error("Give either \"range\" or \"series\", not both.") }
-        return .Some(block_series(book, sheet, kind, range)?)
+        let block = block_series(book, sheet, kind, range)?
+        check_series(kind, block)?
+        return .Some(block)
     }
     let .Some(series) = wish.series else {
         if wish.categories.is_some() { fail error("\"categories\" needs \"series\" as well.") }
@@ -106,10 +114,35 @@ fn chart_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, wish: D
         out.points = std.num.max(out.points, place.area.cells())
         if item.color is .Some(color) { let _ = needed_color(color)? }
         let name: SeriesName = if item.name is .Some(own) { given_name(book, own, sheet) } else { .Missing }
-        out.series.push(NewSeries { name, values: stored_name(book, place), color: item.color.clone() })
+        let sizes: Option<str> = .None
+        if item.sizes is .Some(cells) {
+            if kind != .Bubble { fail error("Only bubbles have \"sizes\".") }
+            let own = chart_range(book, cells, sheet)?
+            if own.area.cells() != place.area.cells() { fail error("\"sizes\" ${own.area} needs one cell for each of the \"values\" ${place.area}.") }
+            sizes = .Some(stored_name(book, own))
+        }
+        out.series.push(NewSeries { name, values: stored_name(book, place), color: item.color.clone(), sizes })
     }
+    check_series(kind, out)?
     if wish.categories is .Some(own) { out.categories = .Some(stored_name(book, chart_range(book, own, sheet)?)) }
     .Some(out)
+}
+
+/// Fails when the series don't make a chart of this type.
+fn check_series(kind: ChartKind, source: ChartSource) fails { Error } {
+    if kind == .Stock && source.series.len() != 3 && source.series.len() != 4 {
+        fail error("A stock chart needs the series high, low, close, or open, high, low, close, in this order.")
+    }
+    if kind != .Bubble { return }
+    for own in source.series { if own.sizes.is_none() { fail error("Each series of a bubble chart needs \"sizes\" besides its \"values\", and \"categories\" are where the bubbles stand.") } }
+}
+
+/// Takes every second column of a block as the sizes of the one before it.
+fn pair_sizes(all: Vec<NewSeries>) -> Vec<NewSeries> fails { Error } {
+    if all.len() % 2 != 0 { fail error("A \"range\" for bubbles has a column with x, and then two columns for each series: y and the size.") }
+    let out: Vec<NewSeries> = []
+    for i in 0..all.len() / 2 { out.push(NewSeries { sizes: .Some(all[i * 2 + 1].values.clone()), ..all[i * 2].clone() }) }
+    out
 }
 
 /// The name of a series, which is a text or stands in a cell. A name such as "Q1" is more likely a label than the cell Q1.
@@ -133,7 +166,10 @@ fn block_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, range: 
         own = place.sheet
         blocks.push(place.area)
     }
-    let shape = sheet_files.ChartShape { is_scatter: kind == .Scatter }
+    // What these series are for depends on their columns, however few rows there are.
+    let wide = if blocks.is_empty() { 0 } else { blocks[0].cols() }
+    let is_down = kind == .Bubble || (kind == .Stock && (wide == 4 || wide == 5))
+    let shape = sheet_files.ChartShape { is_scatter: kind.has_number_x(), in_columns: if is_down { .Some(true) } else { .None } }
     let data = sheet_files.read_block(book, own, blocks, shape) catch { sheet_files.Error { message } => fail error(message) }
     if data.series.len() > MAX_NEW_SERIES { fail error("\"$range\" has ${data.series.len()} series, and a chart can show $MAX_NEW_SERIES.") }
     let out = ChartSource {}
@@ -142,6 +178,7 @@ fn block_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, range: 
         out.points = std.num.max(out.points, item.values.cells())
         out.series.push(NewSeries { name, values: stored_name(book, .{ sheet: own, area: item.values }) })
     }
+    if kind == .Bubble { out.series = pair_sizes(out.series)? }
     if data.categories is .Some(cells) { out.categories = .Some(stored_name(book, .{ sheet: own, area: cells })) }
     out
 }
@@ -179,7 +216,7 @@ fn read_series(x: office_files.Xml, area: office_files.NodeId) -> ChartSource {
             if x.path(series, ["tx", "v"]) is .Some(text) { .Text { text: x.all_text(text) } } else { .Missing }
         }
         if out.categories.is_none() { out.categories = reference_of(x, series, ["cat", "xVal"]) }
-        out.series.push(NewSeries { name, values, color: own_color(x, series) })
+        out.series.push(NewSeries { name, values, color: own_color(x, series), sizes: reference_of(x, series, ["bubbleSize"]) })
     }
     out
 }
@@ -194,7 +231,7 @@ fn read_cells(reference: str) -> Option<sheet_model.Area> {
 /// Puts values and categories that stand in the chart itself, and not in cells, into the series of a new type.
 fn keep_lists(mut x: office_files.Xml, area: office_files.NodeId, old: [office_files.NodeId]) fails { Error } {
     let plot = first_plot(x, area) ?? return
-    let is_scatter = x.is(plot, "scatterChart")
+    let is_scatter = x.is(plot, "scatterChart") || x.is(plot, "bubbleChart")
     let made = x.all(plot, "ser")
     for i in 0..std.num.min(made.len(), old.len) {
         keep_list(mut x, made[i], old[i], ["cat", "xVal"], if is_scatter { "xVal" } else { "cat" })?
@@ -213,7 +250,7 @@ fn keep_list(mut x: office_files.Xml, made: office_files.NodeId, old: office_fil
     }
 }
 
-const DATA_NAMES: [str; 5] = ["tx", "cat", "val", "xVal", "yVal"]
+const DATA_NAMES: [str; 6] = ["tx", "cat", "val", "xVal", "yVal", "bubbleSize"]
 
 /// Puts other data into the series of a plot, which keep their look.
 fn change_data(mut x: office_files.Xml, plot: office_files.NodeId, chart: NewChart, points: u64, is_text: bool) fails { Error } {
@@ -325,6 +362,7 @@ fn ChangeChart.apply(c: ChangeChart, mut x: office_files.Xml, book: sheet_model.
         let given = chart_series(book, sheet, kind, wish)?
         let is_given = given.is_some()
         let source = given ?? read_series(x, area)
+        if !is_given { check_series(kind, source)? }
         let points = std.num.min(source.points, MAX_SLICES)
         let is_text = if source.categories is .Some(cells) { shows_text(book, cells) } else { false }
         let chart = NewChart { kind, series: source.series, categories: source.categories }

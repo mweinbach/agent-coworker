@@ -1295,6 +1295,41 @@ priv fn find_obj_field(keys: buf<str>, indices: Vec<u64>, target: str) -> Option
     .None
 }
 
+/// Helps whoever got the name of a property wrong: the names there are, or where this one belongs when there are many.
+fn known_names(properties: std.json.Value, wrong: str) -> str {
+    let .Object { keys, values } = properties else { return "" }
+    if keys.len() == 0 { return "" }
+    if keys.len() <= 40 { return ". It takes: ${listed(keys, keys.len())}" }
+    let homes: Vec<str> = []
+    let similar: Vec<str> = []
+    let plain = bare_name(wrong)
+    for i in 0..keys.len() {
+        if values[i].get_view("properties") is .Some(inner) { if inner.get_view(wrong) is .Some(_) { homes.push(keys[i].clone()) } }
+        let other = bare_name(keys[i])
+        if plain.len() > 2 && other.len() > 2 && (other.contains(plain) || plain.contains(other)) { similar.push(keys[i].clone()) }
+    }
+    let out = if homes.is_empty() { "" } else { ". It goes into ${std.text.join(homes, " or ")}" }
+    if !similar.is_empty() { out.push(". Similar: ${std.text.join(similar, ", ")}") }
+    out
+}
+
+fn listed(names: buf<str>, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("${if i > 0 { ", " } else { "" }}${names[i]}") }
+    out
+}
+
+fn bare_name(name: str) -> str { std.text.lower(name.replace("_", "").replace("-", "")) }
+
+/// The values of a choice, when there are not too many to read.
+fn known_values(choices: std.json.Value) -> str {
+    let .List { items } = choices else { return "" }
+    if items.len() == 0 || items.len() > 120 { return "" }
+    let out = ". Use one of: "
+    for i in 0..items.len() { out.push("${if i > 0 { ", " } else { "" }}${if items[i].as_str() is .Some(text) { text } else { items[i].encode() }}") }
+    out
+}
+
 priv fn validate_subschema(
     root: std.json.Value,
     node: std.json.Value,
@@ -1402,7 +1437,7 @@ priv fn validate_subschema(
                     false
                 }
                 if !matched {
-                    issues.push("${fmt_path(path)}: value is not one of the allowed enum values")
+                    issues.push("${fmt_path(path)}: value is not one of the allowed enum values${known_values(v)}")
                 }
             }
         } else if k == "const" {
@@ -1606,7 +1641,7 @@ priv fn validate_subschema(
                     }
                     if !handled {
                         if v is std.json.Value.Bool { value: false } {
-                            issues.push("${fmt_path(path)}: additional property \"${prop_name}\" is not allowed")
+                            issues.push("${fmt_path(path)}: additional property \"${prop_name}\" is not allowed${if props_idx is .Some(pi) { known_names(values[pi], prop_name) } else { "" }}")
                         } else if !(v is std.json.Value.Bool { value: true }) {
                             validate_subschema(root, v, iv[ii], child_path(path, prop_name), depth + 1, mut budget, mut issues)
                         }

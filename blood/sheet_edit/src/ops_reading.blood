@@ -381,9 +381,9 @@ fn gradient_from(v: std.json.Value) -> Gradient fails { Error } {
     gradient
 }
 
-const LOOKS: [str; 22] = [
+const LOOKS: [str; 23] = [
     "number_format", "bold", "italic", "underline", "strike", "font", "size", "color", "script", "fill", "align", "valign", "wrap",
-    "shrink", "indent", "rotation", "borders", "locked", "hide_formula", "pattern", "pattern_color", "gradient",
+    "shrink", "indent", "rotation", "borders", "locked", "hide_formula", "pattern", "pattern_color", "gradient", "style",
 ]
 
 /// Reads a look. `others` are fields of the operation that it stands in.
@@ -411,6 +411,7 @@ fn look_from(v: std.json.Value, others: [str]) -> Look fails { Error } {
         hide_formula: f.bit(v, "hide_formula")
         pattern: f.text(v, "pattern")
         pattern_color: f.text(v, "pattern_color")
+        style: f.text(v, "style")
     }
     if f.whole(v, "indent", U8) is .Some(n) { look.indent = .Some(n.to_u32()) }
     if given(v, "borders") is .Some(found) {

@@ -14,6 +14,7 @@
 ///
 /// ## Different from Rust on purpose
 ///
+/// - Bubble, radar and stock charts can be made, series get error bars, and `format_chart` takes colors of the theme.
 /// - The new color of a line comes before the parts that have to follow it, such as `round`. Rust puts it behind them, and
 ///   Excel says that the file is damaged.
 /// - The kept values of a chart change only where they are different, and only for charts that show changed cells or changed

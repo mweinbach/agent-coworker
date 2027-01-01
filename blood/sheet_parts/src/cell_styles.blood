@@ -1,0 +1,194 @@
+/// Cell styles such as Good, Input, or Heading 1: those of the file, and the ones that Excel offers in every workbook.
+namespace sheet_parts
+
+/// How Excel makes one of its own cell styles. Colors are written like `3F3F76`, or `theme 4 0.4` for one of the theme and how
+/// much lighter it is. A `box` has the same line on all sides.
+struct UsualStyle {
+    name: str
+    /// The number that programs know it by, whatever its name is in their language.
+    id: u64
+    bold: bool = false
+    italic: bool = false
+    size: f64 = 0.0
+    color: str = ""
+    fill: str = ""
+    box: str = ""
+    top: str = ""
+    bottom: str = ""
+    number_format: str = ""
+}
+
+const USUAL_STYLES: [UsualStyle; 24] = [
+    UsualStyle { name: "Normal", id: 0 }
+    UsualStyle { name: "Good", id: 26, color: "006100", fill: "C6EFCE" }
+    UsualStyle { name: "Bad", id: 27, color: "9C0006", fill: "FFC7CE" }
+    UsualStyle { name: "Neutral", id: 28, color: "9C5700", fill: "FFEB9C" }
+    UsualStyle { name: "Input", id: 20, color: "3F3F76", fill: "FFCC99", box: "thin 7F7F7F" }
+    UsualStyle { name: "Output", id: 21, bold: true, color: "3F3F3F", fill: "F2F2F2", box: "thin 3F3F3F" }
+    UsualStyle { name: "Calculation", id: 22, bold: true, color: "FA7D00", fill: "F2F2F2", box: "thin 7F7F7F" }
+    UsualStyle { name: "Check Cell", id: 23, bold: true, color: "theme 0", fill: "A5A5A5", box: "double 3F3F3F" }
+    UsualStyle { name: "Linked Cell", id: 24, color: "FA7D00", bottom: "double FF8001" }
+    UsualStyle { name: "Note", id: 10, fill: "FFFFCC", box: "thin B2B2B2" }
+    UsualStyle { name: "Warning Text", id: 11, color: "FF0000" }
+    UsualStyle { name: "Explanatory Text", id: 53, italic: true, color: "7F7F7F" }
+    UsualStyle { name: "Title", id: 15, size: 18.0, color: "theme 3" }
+    UsualStyle { name: "Heading 1", id: 16, bold: true, size: 15.0, color: "theme 3", bottom: "thick theme 4" }
+    UsualStyle { name: "Heading 2", id: 17, bold: true, size: 13.0, color: "theme 3", bottom: "thick theme 4 0.499984740745262" }
+    UsualStyle { name: "Heading 3", id: 18, bold: true, color: "theme 3", bottom: "medium theme 4 0.39997558519241921" }
+    UsualStyle { name: "Heading 4", id: 19, bold: true, color: "theme 3" }
+    UsualStyle { name: "Total", id: 25, bold: true, color: "theme 1", top: "thin theme 4", bottom: "double theme 4" }
+    UsualStyle { name: "Percent", id: 5, number_format: "0%" }
+    UsualStyle { name: "Comma", id: 3, number_format: "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)" }
+    UsualStyle { name: "Comma [0]", id: 6, number_format: "_(* #,##0_);_(* \\(#,##0\\);_(* \"-\"_);_(@_)" }
+    UsualStyle { name: "Currency", id: 4, number_format: "_($$* #,##0.00_);_($$* \\(#,##0.00\\);_($$* \"-\"??_);_(@_)" }
+    UsualStyle { name: "Currency [0]", id: 7, number_format: "_($$* #,##0_);_($$* \\(#,##0\\);_($$* \"-\"_);_(@_)" }
+    UsualStyle { name: "Followed Hyperlink", id: 9, color: "theme 11" }
+]
+
+/// `Accent3`, or a lighter one such as `20% - Accent3`, whose text is dark.
+fn accent_style(name: str) -> Option<UsualStyle> {
+    for n in 1..7 {
+        let first = 29 + (n - 1) * 4
+        let fill = "theme ${n + 3}"
+        if name == "accent$n" { return .Some(UsualStyle { name: "Accent$n", id: first, color: "theme 0", fill }) }
+        let step: u64 = 0
+        for (share, tint) in [("20%", "0.79998168889431442"), ("40%", "0.59999389629810485"), ("60%", "0.39997558519241921")] {
+            step += 1
+            if name == "$share - accent$n" { return .Some(UsualStyle { name: "$share - Accent$n", id: first + step, color: "theme 1", fill: "$fill $tint" }) }
+        }
+    }
+    .None
+}
+
+fn usual_style(name: str) -> Option<UsualStyle> {
+    let lower = std.text.lower(name)
+    for own in USUAL_STYLES { if std.text.lower(own.name) == lower { return .Some(own.clone()) } }
+    accent_style(lower)
+}
+
+/// Gives an element the color that a [[UsualStyle]] says.
+fn set_style_color(mut x: office_files.Xml, id: office_files.NodeId, color: str) {
+    if !color.starts_with("theme ") {
+        x.set_attr(id, "rgb", "FF$color")
+        return
+    }
+    let parts = color.split(" ")
+    x.set_attr(id, "theme", parts[1])
+    if parts.len() > 2 { x.set_attr(id, "tint", parts[2]) }
+}
+
+fn set_style_side(mut x: office_files.Xml, border: office_files.NodeId, name: str, line: str) {
+    let side = x.ensure(border, name, SIDE_ORDER)
+    if line.is_empty() { return }
+    let kind = line.split(" ")[0].clone()
+    x.set_attr(side, "style", kind)
+    let color = add_child(mut x, side, "color")
+    set_style_color(mut x, color, line[kind.len() + 1..])
+}
+
+/// The number of a cell style in `cellStyleXfs`, which is added when it is one of Excel's that the file doesn't have yet.
+fn StyleSheet.named_style(mut s: StyleSheet, mut x: office_files.Xml, name: str) -> u64 fails { Error } {
+    let wanted = std.text.lower(name.trim())
+    let known: Vec<str> = []
+    for id in entries(x, "cellStyles", "cellStyle") {
+        let own = x.attr(id, "name") ?? continue
+        if std.text.lower(own) == wanted { return x.whole(id, "xfId") ?? 0 }
+        if known.len() < 40 { known.push(own) }
+    }
+    let .Some(usual) = usual_style(wanted) else {
+        for own in USUAL_STYLES { if !known.contains(own.name) { known.push(own.name.clone()) } }
+        fail Error { message: "There is no cell style \"$name\". Use one of: ${std.text.join(known, ", ")}, Accent1 to Accent6, or a lighter one such as 20% - Accent1." }
+    }
+    let prefix = prefix_in(x).to_owned()
+    let root = x.root()
+    if entries(x, "cellStyleXfs", "xf").is_empty() {
+        let list = x.ensure(root, "cellStyleXfs", STYLE_ORDER)
+        let plain = add_child(mut x, list, "xf")
+        for key in ["numFmtId", "fontId", "fillId", "borderId"] { x.set_attr(plain, key, "0") }
+    }
+    if entries(x, "cellStyles", "cellStyle").is_empty() {
+        let list = x.ensure(root, "cellStyles", STYLE_ORDER)
+        add_style_name(mut x, list, "Normal", 0, 0)
+    }
+    if usual.id == 0 { return 0 }
+    let plain = entries(x, "cellStyleXfs", "xf")[0]
+    let font_id = x.whole(plain, "fontId") ?? 0
+    let made = item_from("<${prefix}xf numFmtId=\"0\" fontId=\"$font_id\" fillId=\"0\" borderId=\"0\"/>")?
+    let is_lettered = usual.bold || usual.italic || usual.size > 0.0 || !usual.color.is_empty()
+    if is_lettered {
+        let font = copied(x, s.fonts.at(x, font_id), "font")?
+        let top = font.root()
+        edit_font(mut font, top, StylePatch { bold: if usual.bold { .Some(true) } else { .None }, italic: if usual.italic { .Some(true) } else { .None }, size: if usual.size > 0.0 { .Some(usual.size) } else { .None } })
+        if !usual.color.is_empty() {
+            font.remove_all(top, ["color"])
+            let color = font.ensure(top, "color", FONT_ORDER)
+            set_style_color(mut font, color, usual.color)
+        }
+        made.set_attr(made.root(), "fontId", "${s.fonts.add(mut x, font)?}")
+    }
+    if !usual.fill.is_empty() {
+        let fill = new_item(prefix, "fill")?
+        let pattern = add_child(mut fill, fill.root(), "patternFill")
+        fill.set_attr(pattern, "patternType", "solid")
+        let front = add_child(mut fill, pattern, "fgColor")
+        set_style_color(mut fill, front, usual.fill)
+        let back = add_child(mut fill, pattern, "bgColor")
+        fill.set_attr(back, "indexed", "64")
+        made.set_attr(made.root(), "fillId", "${s.add_fill(mut x, fill)?}")
+    }
+    let is_lined = !(usual.box.is_empty() && usual.top.is_empty() && usual.bottom.is_empty())
+    if is_lined {
+        let border = new_item(prefix, "border")?
+        let top = border.root()
+        for side in ["left", "right", "top", "bottom"] {
+            if side == "top" && !usual.top.is_empty() { set_style_side(mut border, top, side, usual.top) }
+            else if side == "bottom" && !usual.bottom.is_empty() { set_style_side(mut border, top, side, usual.bottom) }
+            else { set_style_side(mut border, top, side, usual.box) }
+        }
+        made.set_attr(made.root(), "borderId", "${s.borders.add(mut x, border)?}")
+    }
+    let is_number = !usual.number_format.is_empty()
+    if is_number { made.set_attr(made.root(), "numFmtId", "${s.format_id(mut x, usual.number_format)}") }
+    // What the style doesn't say stays as a cell has it.
+    for (key, on) in [("applyNumberFormat", is_number), ("applyFont", is_lettered), ("applyFill", !usual.fill.is_empty()), ("applyBorder", is_lined), ("applyAlignment", false), ("applyProtection", false)] {
+        if !on { made.set_attr(made.root(), key, "0") }
+    }
+    let item = x.fragment(made.outer(made.root())) catch { office_files.Error { message } => fail Error { message } }
+    let at = entries(x, "cellStyleXfs", "xf").len()
+    let list = x.ensure(root, "cellStyleXfs", STYLE_ORDER)
+    x.append(list, item)
+    x.set_attr(list, "count", "${at + 1}")
+    let names = x.ensure(root, "cellStyles", STYLE_ORDER)
+    add_style_name(mut x, names, usual.name, at, usual.id)
+    at
+}
+
+fn add_style_name(mut x: office_files.Xml, list: office_files.NodeId, name: str, at: u64, id: u64) {
+    let own = add_child(mut x, list, "cellStyle")
+    x.set_attr(own, "name", name)
+    x.set_attr(own, "xfId", "$at")
+    x.set_attr(own, "builtinId", "$id")
+    x.set_attr(list, "count", "${x.all(list, "cellStyle").len()}")
+}
+
+/// Makes a format follow a cell style. It takes over what the style says, and keeps the rest.
+fn StyleSheet.follow(mut s: StyleSheet, mut x: office_files.Xml, mut xf: office_files.Xml, name: str) fails { Error } {
+    let at = s.named_style(mut x, name)?
+    let styles = entries(x, "cellStyleXfs", "xf")
+    if at >= styles.len() { fail Error { message: "The cell style \"$name\" is damaged in this file." } }
+    let (style, root) = (styles[at], xf.root())
+    xf.set_attr(root, "xfId", "$at")
+    for (key, applies) in [("numFmtId", "applyNumberFormat"), ("fontId", "applyFont"), ("fillId", "applyFill"), ("borderId", "applyBorder")] {
+        if !is_on(x, style, applies, true) { continue }
+        xf.set_attr(root, key, x.attr(style, key) ?? "0")
+        xf.remove_attr(root, applies)
+    }
+    for (child, applies) in [("alignment", "applyAlignment"), ("protection", "applyProtection")] {
+        if !is_on(x, style, applies, true) { continue }
+        xf.remove_all(root, [child.clone()])
+        xf.remove_attr(root, applies)
+        let .Some(own) = x.child(style, child) else { continue }
+        let copy = xf.fragment(x.outer(own)) catch { office_files.Error { message } => fail Error { message } }
+        xf.insert_ordered(root, copy, FORMAT_ORDER)
+    }
+}

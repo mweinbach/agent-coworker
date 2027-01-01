@@ -52,6 +52,8 @@ const POINT_ORDER: [str; 8] = ["idx", "invertIfNegative", "marker", "bubble3D", 
 
 const MARKER_ORDER: [str; 4] = ["symbol", "size", "spPr", "extLst"]
 
+const ERROR_ORDER: [str; 9] = ["errDir", "errBarType", "errValType", "noEndCap", "plus", "minus", "val", "spPr", "extLst"]
+
 const TREND_ORDER: [str; 12] = [
     "name", "spPr", "trendlineType", "order", "period", "forward", "backward", "intercept", "dispRSqr", "dispEq", "trendlineLbl",
     "extLst",

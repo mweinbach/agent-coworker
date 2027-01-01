@@ -3,14 +3,15 @@ namespace doc_edit
 
 priv const TEXT_KEYS: [str; 17] = ["clear", "bold", "italic", "underline", "strike", "superscript", "subscript", "small_caps", "all_caps", "code", "color", "highlight", "font", "size", "link", "link_title", "style"]
 priv const PARA_KEYS: [str; 16] = ["clear", "style", "align", "space_before", "space_after", "line_spacing", "indent_left", "indent_right", "first_line", "keep_with_next", "keep_together", "page_break_before", "right_to_left", "shading", "border", "tabs"]
-priv const PAGE_KEYS: [str; 11] = ["size", "width", "height", "orientation", "margin_top", "margin_bottom", "margin_left", "margin_right", "columns", "column_gap", "first_page_number"]
-priv const CELL_KEYS: [str; 5] = ["fill", "align", "vertical_align", "border", "text_format"]
+priv const PAGE_KEYS: [str; 13] = ["size", "width", "height", "orientation", "margin_top", "margin_bottom", "margin_left", "margin_right", "columns", "column_gap", "first_page_number", "header_distance", "footer_distance"]
+priv const CELL_KEYS: [str; 6] = ["fill", "align", "vertical_align", "border", "text_format", "padding"]
 priv const BLOCK_TYPES: [str; 12] = ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"]
-priv const OP_NAMES: [str; 39] = [
+priv const OP_NAMES: [str; 43] = [
     "insert", "delete", "move", "replace", "set_text", "replace_text", "format_text", "format_paragraph", "set_list", "define_style", "set_cells", "insert_rows",
     "delete_rows", "insert_columns", "delete_columns", "format_table", "format_cells", "merge_cells", "unmerge_cells", "format_image", "delete_image", "page_setup",
     "set_header", "set_footer", "update_table_of_contents", "add_comment", "reply_comment", "resolve_comment", "delete_comment", "accept_changes", "reject_changes",
     "add_footnote", "set_properties", "insert_text", "delete_text", "split_block", "fill_in", "restrict_editing", "stop_restricting",
+    "add_endnote", "format_rows", "add_bookmark", "delete_bookmark",
 ]
 priv const LAST_OP: str = "join_blocks"
 
@@ -129,10 +130,17 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
             .DeleteColumns(DeleteLinesOp { table: need_text(v, "table")?, first: need_count(v, "column")?, count: count_at(v, "count")? })
         }
         "format_table" => {
-            known(v, "op", ["table", "style", "widths", "align", "header", "banded", "border"])?
+            known(v, "op", ["table", "style", "widths", "align", "header", "banded", "border", "padding"])?
             .FormatTable(FormatTableOp {
                 table: need_text(v, "table")?, style: text_at(v, "style")?, widths: numbers_at(v, "widths")?, align: align_at(v)?, header: maybe_bit(v, "header")?, banded: maybe_bit(v, "banded")?,
-                border: border_at(v)?,
+                border: border_at(v)?, padding: padding_at(v)?,
+            })
+        }
+        "format_rows" => {
+            known(v, "op", ["table", "row", "row_count", "height", "exact", "keep_together"])?
+            .FormatRows(FormatRowsOp {
+                table: need_text(v, "table")?, row: count_at(v, "row")?, row_count: count_at(v, "row_count")?, height: number_at(v, "height")?, exact: bit_at(v, "exact", false)?,
+                keep_together: maybe_bit(v, "keep_together")?,
             })
         }
         "format_cells" => {
@@ -191,6 +199,18 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
         "add_footnote" => {
             known(v, "op", ["block", "find", "text"])?
             .AddFootnote(AddFootnoteOp { block: need_text(v, "block")?, find: text_at(v, "find")?, text: need_text(v, "text")? })
+        }
+        "add_endnote" => {
+            known(v, "op", ["block", "find", "text"])?
+            .AddEndnote(AddFootnoteOp { block: need_text(v, "block")?, find: text_at(v, "find")?, text: need_text(v, "text")? })
+        }
+        "add_bookmark" => {
+            known(v, "op", ["block", "name", "find", "start", "end"])?
+            .AddBookmark(AddBookmarkOp { block: need_text(v, "block")?, name: need_text(v, "name")?, part: part_at(v)? })
+        }
+        "delete_bookmark" => {
+            known(v, "op", ["name"])?
+            .DeleteBookmark(need_text(v, "name")?)
         }
         "set_properties" => {
             known(v, "op", ["title", "author", "subject", "keywords"])?
@@ -439,7 +459,8 @@ pub fn page_spec(v: std.json.Value) -> PageSpec fails { Error } {
     PageSpec {
         size: text_at(v, "size")?, width: number_at(v, "width")?, height: number_at(v, "height")?, orientation: text_at(v, "orientation")?, margin_top: number_at(v, "margin_top")?,
         margin_bottom: number_at(v, "margin_bottom")?, margin_left: number_at(v, "margin_left")?, margin_right: number_at(v, "margin_right")?, columns: count_at(v, "columns")?,
-        column_gap: number_at(v, "column_gap")?, first_page_number: whole_at(v, "first_page_number")?,
+        column_gap: number_at(v, "column_gap")?, first_page_number: whole_at(v, "first_page_number")?, header_distance: number_at(v, "header_distance")?,
+        footer_distance: number_at(v, "footer_distance")?,
     }
 }
 
@@ -494,7 +515,20 @@ priv fn cell_format(v: std.json.Value, is_cell: bool) -> CellFormat fails { Erro
         }
     }
     let look: Option<TextFormat> = if given(v, "text_format") is .Some(f) { .Some(text_format(f)?) } else { .None }
-    CellFormat { fill: text_at(v, "fill")?, align: align_at(v)?, vertical_align: text_at(v, "vertical_align")?, border: border_at(v)?, text_format: look }
+    CellFormat { fill: text_at(v, "fill")?, align: align_at(v)?, vertical_align: text_at(v, "vertical_align")?, border: border_at(v)?, text_format: look, padding: padding_at(v)? }
+}
+
+/// One number for all sides, or one each for the top, right, bottom, and left.
+priv fn padding_at(v: std.json.Value) -> Option<Padding> fails { Error } {
+    let .Some(own) = given(v, "padding") else { return .None }
+    let wrong = "\"padding\" is a number of points, or four of them: [top, right, bottom, left]."
+    let sides: Vec<f64> = if own.is_array() { list_of(own) { item => try number_of(item) }? } else {
+        let all = number_of(own)?
+        [all, all, all, all]
+    }
+    if sides.len() != 4 { fail error(wrong) }
+    for side in sides { if !(side >= 0.0 && side <= 200.0) { fail error(wrong) } }
+    .Some(Padding { top: sides[0], right: sides[1], bottom: sides[2], left: sides[3] })
 }
 
 /// A number as text, with the digits that it needs.

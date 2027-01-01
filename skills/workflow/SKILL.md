@@ -136,14 +136,37 @@ export default async function run({ agent, parallel, pipeline, phase, log, args,
 | `agent(prompt, opts?)` | One child agent. Returns final text, or a validated object when `opts.schema` is set. |
 | `parallel(thunks)` | **Barrier** — awaits all. A rejected thunk yields `null`. |
 | `pipeline(items, ...stages)` | Per-item stages, **no barrier between them**. Stages get `(prev, originalItem, index)`. |
-| `judge(candidate, opts)` | `n` independent judges; `aggregate`: `majority`/`unanimous`/`meanScore`/`worst`. |
+| `judge(candidate, opts)` | `n` independent judges (default 3, at most 9). See below. |
 | `compact(items)` | Drop nulls. |
 | `phase(title)`, `log(msg)` | Progress. Titles must be in `meta.phases`. |
+| `workflow(title, fn)` | Starts the phase `title`, then runs and returns `fn()`. |
 | `args`, `budget` | Frozen tool input; `{ total, spent(), remaining() }` in USD. |
 
 `agent()` options: `label`, `phase`, `schema`, `model`, `effort`, `agentType`
 (`default`/`explorer`/`research`/`worker`/`reviewer`, or a profile ref),
 `targetPaths`, `isolation` + `briefing`, `onError`, `timeoutMs`.
+
+- `effort`: `none`, `minimal`, `light`, `low`, `medium`, `high`, `xhigh`, or `max`.
+- `targetPaths`: a list of paths that the child may change. Give children that write separate ones.
+- A child does not see your conversation. Put what it needs into the prompt, or pass background that several share as `briefing` (at most 20,000 characters) with `isolation: "brief"`.
+- `onError`: `"fail"` (default) or `"null"`.
+- `timeoutMs`: 1000 to 3600000. The default is ten minutes.
+- `label`: at most 120 characters. `phase` is one of `meta.phases`.
+
+`judge()` options: `rubric` (the question for each judge), `n`, `aggregate`, and
+`agent` (options for the judges, such as `model`). It returns
+`{ verdict, score, votes }`: `verdict` is `"pass"` or `"fail"`, `score` a number
+from the judges, and each vote has `pass`, `score`, and `reason`. `aggregate` is
+`majority` (default), `unanimous`, `meanScore` (passes from 0.5, so ask in the
+rubric for a score from 0 to 1), or `worst` (all must pass, and the lowest score
+counts).
+
+```ts
+const { verdict, votes } = await judge(draft, {
+  rubric: "Does this answer every question in the brief? Score from 0 to 1.",
+  n: 3, aggregate: "majority", agent: { phase: "verify" },
+});
+```
 
 ## Default to pipeline, not parallel
 

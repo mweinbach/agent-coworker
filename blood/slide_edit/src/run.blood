@@ -44,6 +44,7 @@ fn Editor.run(mut ed: Editor, name: str, map: std.json.Value, mut a: Args, files
         "remove_diagram_node" => ed.remove_diagram_node(map, mut a)?
         "add_chart" => ed.add_chart(map, mut a)?
         "set_chart_data" => ed.set_chart_data(map, mut a)?
+        "format_chart" => ed.format_chart(map, mut a)?
         "set_position" => ed.set_position(map, mut a)?
         "format_shape" => ed.format_shape(map, mut a, files)?
         "order_shape" => ed.order_shape(map, mut a)?
@@ -55,6 +56,7 @@ fn Editor.run(mut ed: Editor, name: str, map: std.json.Value, mut a: Args, files
         "group_shapes" => ed.group_shapes(map, mut a)?
         "ungroup_shapes" => ed.ungroup_shapes(map, mut a)?
         "set_alt_text" => ed.set_alt_text(map, mut a)?
+        "set_properties" => ed.set_properties(mut a)?
         "set_slide_size" => ed.set_slide_size(mut a)?
         "add_layout" => ed.add_layout(map, mut a)?
         "rename_layout" => ed.rename_layout(map, mut a)?

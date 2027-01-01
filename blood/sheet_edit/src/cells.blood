@@ -254,6 +254,7 @@ fn Editor.patched(mut e: Editor, base: u32, patch: sheet_parts.StylePatch) -> u3
         sheet_parts.Error { message } => fail error(message)
     }
     e.show_new_styles(tree, style)
+    if patch.cell_style.is_some() { e.book.named_styles = e.file.styles.named_styles(e.file.package.trees[tree]) }
     style.to_u32()
 }
 

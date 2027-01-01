@@ -11,13 +11,20 @@ priv const DRAWING_NAMES: str = "http://schemas.openxmlformats.org/drawingml/200
 priv const SHEET_NAMES: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 priv const LINK_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
-priv const CHART_KINDS: [str; 14] = [
-    "column", "bar", "line", "area", "pie", "doughnut", "scatter", "waterfall", "treemap", "sunburst", "histogram", "pareto", "box_whisker", "funnel",
+priv const CHART_KINDS: [str; 17] = [
+    "column", "bar", "line", "area", "pie", "doughnut", "scatter", "bubble", "radar", "stock", "waterfall", "treemap", "sunburst", "histogram", "pareto", "box_whisker", "funnel",
 ]
 priv const LEGENDS: [str; 5] = ["none", "bottom", "right", "top", "left"]
 
 /// A series as an operation gives it. The color is XML, or empty.
-struct NewSeries { name: str, values: Vec<Option<f64>>, xs: Option<Vec<Option<f64>>>, color: str }
+struct NewSeries {
+    name: str
+    values: Vec<Option<f64>>
+    xs: Option<Vec<Option<f64>>>
+    color: str
+    /// How large the bubbles are.
+    sizes: Option<Vec<Option<f64>>> = .None
+}
 
 struct ChartData {
     categories: Vec<str> = []
@@ -56,9 +63,11 @@ fn read_series(list: std.json.Value) -> Vec<NewSeries> fails { office_files.Erro
         let values = read_numbers(map, a.see("values"), name)? ?? fail error("Series '$name' needs 'values'.")
         let xs = read_numbers(map, a.see("x"), name)?
         if xs is .Some(own) { if own.len() != values.len() || (own.any { v => v.is_none() }) { fail error("'x' and 'values' of series '$name' must match.") } }
+        let sizes = read_numbers(map, a.see("sizes"), name)?
+        if sizes is .Some(own) { if own.len() != values.len() || (own.any { v => v.is_none() }) { fail error("'sizes' and 'values' of series '$name' must match.") } }
         let color = a.color("color")? ?? ""
         a.finish()?
-        out.push(NewSeries { name, values, xs, color })
+        out.push(NewSeries { name, values, xs, color, sizes })
     }
     out
 }
@@ -93,13 +102,21 @@ fn column_name(column: u64) -> str {
 @derive(Copy)
 struct Columns { first: u64, values: u64 }
 
+fn ChartData.has_sizes(d: ChartData) -> bool { d.series.any { s => s.sizes.is_some() } }
+
 /// Series share the first column unless each has x values of its own.
 fn ChartData.shares_first(d: ChartData) -> bool {
+    if d.has_sizes() { return false }
     for i in 1..d.series.len() { if d.series[i].xs != d.series[0].xs { return false } }
     true
 }
 
-fn ChartData.columns(d: ChartData, index: u64, is_shared: bool) -> Columns { if is_shared { Columns { first: 0, values: index + 1 } } else { Columns { first: index * 2, values: index * 2 + 1 } } }
+fn ChartData.columns(d: ChartData, index: u64, is_shared: bool) -> Columns {
+    if is_shared { return Columns { first: 0, values: index + 1 } }
+    // Bubbles have a third column with their sizes.
+    let each: u64 = if d.has_sizes() { 3 } else { 2 }
+    Columns { first: index * each, values: index * each + 1 }
+}
 
 fn sheet_range(column: u64, count: u64) -> str {
     let name = column_name(column)
@@ -164,6 +181,7 @@ fn ChartData.sheet_rows(d: ChartData) -> str {
         let (first, values) = names[i]
         if d.series[i].xs.is_some() && (i == 0 || !is_shared) { out.push(text_cell("${first}1", "X")) }
         out.push(text_cell("${values}1", d.series[i].name))
+        if d.series[i].sizes.is_some() { out.push(text_cell("${column_name(d.columns(i, is_shared).values + 1)}1", "Size")) }
     }
     out.push("</row>")
     for point in 0..count {
@@ -172,6 +190,7 @@ fn ChartData.sheet_rows(d: ChartData) -> str {
         for i in 0..d.series.len() {
             if i == 0 || !is_shared { cells.push(d.first_cell(i, point, "${names[i].0}$row")) }
             if point < d.series[i].values.len() { if d.series[i].values[point] is .Some(v) { cells.push("<c r=\"${names[i].1}$row\"><v>${plain(v)}</v></c>") } }
+            if d.series[i].sizes is .Some(sizes) { if point < sizes.len() { if sizes[point] is .Some(v) { cells.push("<c r=\"${column_name(d.columns(i, is_shared).values + 1)}$row\"><v>${plain(v)}</v></c>") } } }
         }
         if cells != "" { out.push("<row r=\"$row\">$cells</row>") }
     }
@@ -235,8 +254,8 @@ fn ChartData.fill_series(d: ChartData, mut x: office_files.Xml, ser: office_file
     let name = x.fragment("<c:tx>${text_reference("Sheet1!$$${column_name(columns.values)}$$1", [d.series[index].name.clone()])}</c:tx>")?
     x.insert_after_tags(ser, name, SERIES_ORDER[..2])
     let format = format_of(x, ser) ?? "General"
-    x.remove_all(ser, ["cat", "val", "xVal", "yVal"])
-    let (first, second) = if kind == .Scatter { ("xVal", "yVal") } else { ("cat", "val") }
+    x.remove_all(ser, ["cat", "val", "xVal", "yVal", "bubbleSize"])
+    let (first, second) = if kind.has_number_x() { ("xVal", "yVal") } else { ("cat", "val") }
     let head = ""
     if d.series[index].xs is .Some(xs) { head = number_reference(sheet_range(columns.first, count), xs, "General") }
         else if d.numbers is .Some(numbers) { head = number_reference(sheet_range(columns.first, count), numbers.values, numbers.format) }
@@ -249,6 +268,10 @@ fn ChartData.fill_series(d: ChartData, mut x: office_files.Xml, ser: office_file
     x.insert_after_tags(ser, e, SERIES_ORDER[..12])
     let values = x.fragment("<c:$second>${number_reference(sheet_range(columns.values, count), d.series[index].values, format)}</c:$second>")?
     x.insert_after_tags(ser, values, SERIES_ORDER)
+    if d.series[index].sizes is .Some(sizes) {
+        let own = x.fragment("<c:bubbleSize>${number_reference(sheet_range(columns.values + 1, count), sizes, "General")}</c:bubbleSize>")?
+        x.insert_after(values, own)
+    }
     // Settings of single points that are gone.
     drop_points(mut x, ser, "dPt", count)
     if x.child(ser, "dLbls") is .Some(labels) { drop_points(mut x, labels, "dLbl", count) }
@@ -322,6 +345,11 @@ fn NewChart.series_xml(c: NewChart, d: ChartData) -> str {
         out.push(match c.kind {
             .Line => "<c:marker><c:symbol val=\"none\"/></c:marker>"
             .Scatter => "<c:marker><c:symbol val=\"circle\"/><c:size val=\"8\"/></c:marker>"
+            .Bubble => "<c:spPr><a:solidFill><a:schemeClr val=\"accent${i % 6 + 1}\"><a:alpha val=\"70000\"/></a:schemeClr></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr><c:invertIfNegative val=\"0\"/><c:bubble3D val=\"0\"/>"
+            .Radar => "<c:spPr><a:ln w=\"28575\" cap=\"rnd\"><a:solidFill>${usual_color(i)}</a:solidFill><a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/></c:marker>"
+            .Stock => if i + 1 == d.series.len() {
+                "<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val=\"dash\"/><c:size val=\"7\"/><c:spPr><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr></c:marker>"
+            } else { "<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker>" }
             .Column => "<c:invertIfNegative val=\"0\"/>"
             .Bar => "<c:invertIfNegative val=\"0\"/>"
             _ => ""
@@ -331,7 +359,7 @@ fn NewChart.series_xml(c: NewChart, d: ChartData) -> str {
                 out.push("<c:dPt><c:idx val=\"$n\"/><c:bubble3D val=\"0\"/><c:spPr><a:solidFill>${usual_color(n)}</a:solidFill><a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill></a:ln></c:spPr></c:dPt>")
             }
         }
-        if c.kind == .Line || c.kind == .Scatter { out.push("<c:smooth val=\"0\"/>") }
+        if c.kind == .Line || c.kind == .Scatter || c.kind == .Stock { out.push("<c:smooth val=\"0\"/>") }
         out.push("</c:ser>")
     }
     out
@@ -341,7 +369,7 @@ priv const AXIS_LINE: str = "<c:spPr><a:ln w=\"9525\"><a:solidFill><a:schemeClr 
 
 /// An axis of a new chart. The first one has the names, or the x values.
 fn NewChart.axis_xml(c: NewChart, which: AxisPlace) -> str {
-    let is_scatter = c.kind == .Scatter
+    let is_scatter = c.kind.has_number_x()
     let is_first = which == .First
     let is_value = !is_first || is_scatter
     let tag = if is_value { "valAx" } else { "catAx" }
@@ -349,7 +377,7 @@ fn NewChart.axis_xml(c: NewChart, which: AxisPlace) -> str {
     // Horizontal bars have their names at the side, and read from the top down.
     let is_bar = c.kind == .Bar
     let place = if is_first == is_bar { "l" } else { "b" }
-    let grid = if is_value && !is_first { "<c:majorGridlines>$AXIS_LINE</c:majorGridlines>" } else { "" }
+    let grid = if (is_value && !is_first) || c.kind == .Radar { "<c:majorGridlines>$AXIS_LINE</c:majorGridlines>" } else { "" }
     let title = ""
     if (if is_first { c.x_title } else { c.y_title }) is .Some(text) { title = title_xml(text, 12, if place == "l" { " rot=\"-5400000\" vert=\"horz\"" } else { "" }) }
     let format = if is_value { "<c:numFmt formatCode=\"${quoted(if c.stacked == "percent" { "0%" } else { c.format ?? "General" })}\" sourceLinked=\"0\"/>" } else { "" }
@@ -357,13 +385,17 @@ fn NewChart.axis_xml(c: NewChart, which: AxisPlace) -> str {
     let order = if is_bar && !is_value { "maxMin" } else { "minMax" }
     let crosses = if is_bar && is_value { "max" } else { "autoZero" }
     // Below zero, names would be on top of the bars unless they stay at the edge.
-    let labels = if is_value { "nextTo" } else { "low" }
+    let labels = if is_value || c.kind == .Radar { "nextTo" } else { "low" }
     let tail = if !is_value { "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>" } else { "<c:crossBetween val=\"${if is_scatter || c.kind == .Area { "midCat" } else { "between" }}\"/>" }
     "<c:$tag><c:axId val=\"$id\"/><c:scaling><c:orientation val=\"$order\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"$place\"/>$grid$title$format<c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"$labels\"/>$line<c:crossAx val=\"$cross\"/><c:crosses val=\"$crosses\"/>$tail</c:$tag>"
 }
 
 @derive(Copy, Eq)
 enum AxisPlace { First, Second }
+
+priv const STOCK_LINE: str = "<c:spPr><a:ln w=\"12700\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></c:spPr>"
+/// Boxes from the price at the start to that at the end, empty when it went up.
+priv const UP_DOWN: str = "<c:upDownBars><c:gapWidth val=\"150\"/><c:upBars><c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></c:spPr></c:upBars><c:downBars><c:spPr><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></c:spPr></c:downBars></c:upDownBars>"
 
 /// A whole chart part, without the data of the series.
 fn NewChart.xml(c: NewChart, d: ChartData) -> str {
@@ -376,6 +408,9 @@ fn NewChart.xml(c: NewChart, d: ChartData) -> str {
         .Area => "<c:areaChart><c:grouping val=\"$grouping\"/>$plain_colors$body$axes</c:areaChart>"
         .Pie => "<c:pieChart><c:varyColors val=\"1\"/>$body<c:firstSliceAng val=\"0\"/></c:pieChart>"
         .Doughnut => "<c:doughnutChart><c:varyColors val=\"1\"/>$body<c:firstSliceAng val=\"0\"/><c:holeSize val=\"60\"/></c:doughnutChart>"
+        .Bubble => "<c:bubbleChart>$plain_colors$body<c:bubbleScale val=\"60\"/><c:showNegBubbles val=\"0\"/>$axes</c:bubbleChart>"
+        .Radar => "<c:radarChart><c:radarStyle val=\"marker\"/>$plain_colors$body$axes</c:radarChart>"
+        .Stock => "<c:stockChart>$body<c:hiLowLines>$STOCK_LINE</c:hiLowLines>${if d.series.len() == 4 { UP_DOWN } else { "" }}$axes</c:stockChart>"
         .Scatter => "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/>$plain_colors$body$axes</c:scatterChart>"
         .Line => "<c:lineChart><c:grouping val=\"$grouping\"/>$plain_colors$body<c:marker val=\"1\"/>$axes</c:lineChart>"
         _ => "<c:barChart><c:barDir val=\"${if c.kind == .Bar { "bar" } else { "col" }}\"/><c:grouping val=\"$grouping\"/>$plain_colors$body<c:gapWidth val=\"60\"/><c:overlap val=\"${if grouping == "clustered" { "-10" } else { "100" }}\"/>$axes</c:barChart>"
@@ -387,14 +422,20 @@ fn NewChart.xml(c: NewChart, d: ChartData) -> str {
 
 /// Series beyond the end of `kinds` have its last kind.
 fn ChartData.check(d: ChartData, kinds: Vec<slide_files.ChartKind>) fails { office_files.Error } {
+    if (kinds.any { k => k == .Stock }) && d.series.len() != 3 && d.series.len() != 4 {
+        fail error("A stock chart needs the series high, low, close, or open, high, low, close, in this order.")
+    }
     for i in 0..d.series.len() {
         let own: view NewSeries = d.series[i]
-        let is_scatter = !kinds.is_empty() && kinds[std.num.min(i, kinds.len() - 1)] == .Scatter
-        if is_scatter {
-            if own.xs.is_none() { fail error("Series '${own.name}' of a scatter chart needs 'x' values.") }
+        let kind: slide_files.ChartKind = if kinds.is_empty() { .Column } else { kinds[std.num.min(i, kinds.len() - 1)] }
+        if kind.has_number_x() {
+            if own.xs.is_none() { fail error("Series '${own.name}' of a ${kind.name()} chart needs 'x' values.") }
+            if kind == .Bubble && own.sizes.is_none() { fail error("Series '${own.name}' of a bubble chart needs 'sizes'.") }
+            if kind != .Bubble && own.sizes.is_some() { fail error("'sizes' is only for bubble charts.") }
             continue
         }
-        if own.xs.is_some() { fail error("'x' is only for scatter charts. Use 'categories'.") }
+        if own.sizes.is_some() { fail error("'sizes' is only for bubble charts.") }
+        if own.xs.is_some() { fail error("'x' is only for scatter and bubble charts. Use 'categories'.") }
         if !d.categories.is_empty() && own.values.len() != d.categories.len() {
             fail error("Series '${own.name}' has ${own.values.len()} values, but there are ${d.categories.len()} categories.")
         }
@@ -451,6 +492,9 @@ fn Editor.add_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer 
         "pie" => .Pie
         "doughnut" => .Doughnut
         "scatter" => .Scatter
+        "bubble" => .Bubble
+        "radar" => .Radar
+        "stock" => .Stock
         _ => .Column
     }
     let newer = NewerChart { kind: word.clone() }
@@ -511,14 +555,12 @@ fn Editor.new_chart(mut ed: Editor, look: NewChart, data: ChartData) -> str fail
 }
 
 /// What a chart had before its data changes.
-struct OldChart { kinds: Vec<slide_files.ChartKind>, categories: Vec<str>, numbers: Option<slide_files.ChartNumbers>, is_from_1904: bool, has_bubbles: bool, count: u64 }
+struct OldChart { kinds: Vec<slide_files.ChartKind>, categories: Vec<str>, numbers: Option<slide_files.ChartNumbers>, is_from_1904: bool, count: u64 }
 
 fn OldChart.read(x: office_files.Xml) -> OldChart fails { office_files.Error } {
     let .Some(chart) = slide_files.Chart.read(slide_files.root_of(x)) else { fail error("This chart type cannot be edited.") }
     let kinds: Vec<slide_files.ChartKind> = []
-    let has_bubbles = false
     for i in 0..chart.groups.len() {
-        if chart.groups[i].kind == .Bubble { has_bubbles = true }
         for _ in 0..chart.groups[i].series.len() { kinds.push(chart.groups[i].kind) }
     }
     let count = kinds.len()
@@ -526,7 +568,7 @@ fn OldChart.read(x: office_files.Xml) -> OldChart fails { office_files.Error } {
     if !chart.groups.is_empty() { kinds.push(chart.groups[chart.groups.len() - 1].kind) }
     let is_from_1904 = false
     if x.child(x.root(), "date1904") is .Some(e) { is_from_1904 = x.flag(e, "val") != .Some(false) }
-    OldChart { kinds, categories: chart.categories.clone(), numbers: chart.category_numbers.clone(), is_from_1904, has_bubbles, count }
+    OldChart { kinds, categories: chart.categories.clone(), numbers: chart.category_numbers.clone(), is_from_1904, count }
 }
 
 fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
@@ -540,7 +582,6 @@ fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> An
     let out = ed.about(spot)
     declare_chart(mut ed.deck.package.trees[tree])
     if series is .Some(list) {
-        if old.has_bubbles { fail error("The data of bubble charts cannot be edited.") }
         let data = ChartData { is_from_1904: old.is_from_1904, series: read_series(list)?, categories: old.categories.clone(), numbers: old.numbers.clone() }
         if categories is .Some(names) {
             data.categories = read_categories(names)?
@@ -567,6 +608,30 @@ fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> An
     look_chart(mut ed.deck.package.trees[tree], title, legend)?
     if labels is .Some(is_on) { label_chart(mut ed.deck.package.trees[tree], if is_on { .Some(format) } else { .None })? }
     out
+}
+
+/// Changes one part of a chart, such as an axis or the labels of a series.
+fn Editor.format_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let chart = ed.chart_of(spot) ?? fail error("This shape is not a chart.")
+    let tree = ed.tree_at(chart)?
+    if ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "chartData").is_some() {
+        fail error("The parts of this kind of chart cannot be changed. 'set_chart_data' changes its data, title, legend, and labels.")
+    }
+    let part = a.need_text("part")?
+    let request = std.json.object()
+    if map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = a.see(keys[i])
+            if !is_one_of(key, ["op", "slide", "shape"]) { request.push(key, values[i]) }
+        }
+    }
+    if !ed.deck.package.trees[tree].full_name(ed.deck.package.trees[tree].root()).starts_with("c:") { fail error("This chart uses unusual XML names and cannot be edited.") }
+    declare_chart(mut ed.deck.package.trees[tree])
+    sheet_drawings.format_part(mut ed.deck.package.trees[tree], request.finish()) catch {
+        sheet_drawings.Error { message } => fail error(if part == "series" && message.starts_with("The names and values") { "$message Use 'set_chart_data'." } else { message })
+    }
+    ed.about(spot)
 }
 
 /// Makes the usual prefixes mean what new elements of a chart need.
@@ -609,6 +674,8 @@ fn label_chart(mut x: office_files.Xml, shown: Option<Option<str>>) fails { offi
             "doughnutChart" => .Doughnut
             "lineChart" => .Line
             "scatterChart" => .Scatter
+            "bubbleChart" => .Bubble
+            "radarChart" => .Radar
             _ => .Column
         }
         x.remove_all(group, ["dLbls"])

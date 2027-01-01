@@ -3,6 +3,7 @@ namespace tool_core
 /// Accept the names used by other clients before checking required arguments. An explicit
 /// canonical spelling wins, including when the model supplied it as null.
 pub fn aliases(name: str, args: std.json.Value) -> std.json.Value {
+    if is_document_tool(name) { return document_names(name, args) }
     if name != "read" && name != "edit" && name != "write" && name != "skill" { return args.clone() }
     let std.json.Value.Object { keys, values } = args else { return args.clone() }
     let out = std.json.object()
@@ -32,4 +33,28 @@ priv fn has_name(keys: buf<str>, name: str) -> bool {
 
 priv fn other_name(key: str, keys: buf<str>, canonical: str, first: str, second: str) -> str {
     if !has_name(keys, canonical) && (key == first || key == second && !has_name(keys, first)) { canonical.clone() } else { key.clone() }
+}
+
+priv fn is_document_tool(name: str) -> bool {
+    name.starts_with("doc_") || name.starts_with("sheet_") || name.starts_with("slides_") || name.starts_with("pdf_") || name == "office_to_pdf"
+}
+
+/// Other tools call the file `file_path`, and some models write that here too.
+priv fn document_names(name: str, args: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = args else { return args.clone() }
+    let makes = name.ends_with("_create")
+    let target = if makes { "output" } else { "file" }
+    let out = std.json.object()
+    let done = has_name(keys, target)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        // The PDF tools have a `path` of their own.
+        let is_file = k == "file_path" || k == "filePath" || k == "path" && !name.starts_with("pdf_") || makes && k == "file"
+        let to = if !done && is_file {
+            done = true
+            target
+        } else if !makes && k == "output_path" && !has_name(keys, "output") { "output" } else { k }
+        out.push(to, values[i])
+    }
+    out.finish()
 }

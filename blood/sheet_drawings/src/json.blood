@@ -32,7 +32,7 @@ const CHANGE_CHART: [Field; 14] = [
     .{ name: "y_title", wants: .Text }, .{ name: "labels", wants: .Bool }, .{ name: "colors", wants: .TextsOrNull },
     .{ name: "number_format", wants: .Text },
 ]
-const FORMAT_CHART: [Field; 61] = [
+const FORMAT_CHART: [Field; 67] = [
     .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Usual }, .{ name: "nth", wants: .Place },
     .{ name: "part", wants: .Text, need: .Usual }, .{ name: "series", wants: .Place }, .{ name: "point", wants: .Place },
     .{ name: "trendline", wants: .Place }, .{ name: "add", wants: .Bool, need: .Usual }, .{ name: "delete", wants: .Bool, need: .Usual },
@@ -51,6 +51,8 @@ const FORMAT_CHART: [Field; 61] = [
     .{ name: "stacking", wants: .Text }, .{ name: "gap", wants: .Small }, .{ name: "overlap", wants: .Signed },
     .{ name: "hole", wants: .Small }, .{ name: "angle", wants: .Small }, .{ name: "vary_colors", wants: .Bool },
     .{ name: "markers", wants: .Bool }, .{ name: "lines", wants: .Bool },
+    .{ name: "direction", wants: .Text }, .{ name: "by", wants: .Text }, .{ name: "amount", wants: .Float }, .{ name: "caps", wants: .Bool },
+    .{ name: "bubble_scale", wants: .Small }, .{ name: "filled", wants: .Bool },
     .{ name: "style", wants: .Small }, .{ name: "blanks", wants: .Text }, .{ name: "hidden_cells", wants: .Bool },
 ]
 const PLACE_DRAWING: [Field; 8] = [
@@ -92,7 +94,9 @@ const LOOK: [Field; 26] = [
     .{ name: "keep_ratio", wants: .Bool },
 ]
 const DELETE_DRAWING: [Field; 3] = [.{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place }]
-const SERIES: [Field; 3] = [.{ name: "name", wants: .Text }, .{ name: "values", wants: .Text, need: .Needed }, .{ name: "color", wants: .Text }]
+const SERIES: [Field; 4] = [
+    .{ name: "name", wants: .Text }, .{ name: "values", wants: .Text, need: .Needed }, .{ name: "color", wants: .Text }, .{ name: "sizes", wants: .Text },
+]
 const FONT: [Field; 6] = [
     .{ name: "bold", wants: .Bool }, .{ name: "italic", wants: .Bool }, .{ name: "underline", wants: .Bool }, .{ name: "size", wants: .Float },
     .{ name: "color", wants: .Text }, .{ name: "font", wants: .Text },
@@ -352,7 +356,7 @@ fn some_series(v: std.json.Value, key: str) -> Option<Vec<SeriesSpec>> {
     let all: Vec<SeriesSpec> = []
     for i in 0..own.len() {
         let one = own.at_view(i)?
-        all.push(SeriesSpec { name: some_text(one, "name"), values: text_in(one, "values"), color: some_text(one, "color") })
+        all.push(SeriesSpec { name: some_text(one, "name"), values: text_in(one, "values"), color: some_text(one, "color"), sizes: some_text(one, "sizes") })
     }
     .Some(all)
 }
@@ -421,7 +425,8 @@ fn change_from(v: std.json.Value) -> ChartChange {
         backward: some_float(v, "backward"), intercept: float_or_null(v, "intercept"), equation: some_bool(v, "equation")
         r_squared: some_bool(v, "r_squared"), stacking: some_text(v, "stacking"), gap: some_whole(v, "gap"), overlap: some_signed(v, "overlap")
         hole: some_whole(v, "hole"), angle: some_whole(v, "angle"), vary_colors: some_bool(v, "vary_colors"), markers: some_bool(v, "markers")
-        lines: some_bool(v, "lines"), style: some_whole(v, "style"), blanks: some_text(v, "blanks"), hidden_cells: some_bool(v, "hidden_cells")
+        lines: some_bool(v, "lines"), direction: some_text(v, "direction"), by: some_text(v, "by"), amount: some_float(v, "amount")
+        caps: some_bool(v, "caps"), bubble_scale: some_whole(v, "bubble_scale"), filled: some_bool(v, "filled"), style: some_whole(v, "style"), blanks: some_text(v, "blanks"), hidden_cells: some_bool(v, "hidden_cells")
     }
 }
 

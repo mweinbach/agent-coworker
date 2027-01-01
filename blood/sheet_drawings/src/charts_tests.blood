@@ -196,7 +196,7 @@ test "another type keeps the data and what the types share" {
         assert back.plots[0].series.len() == 2
     }
     let b = with_chart()?
-    assert b.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'radar'}")?.contains("no chart type")
+    assert b.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'roof'}")?.contains("no chart type")
 }
 
 test "other data goes into the same chart" {
@@ -424,4 +424,41 @@ test "charts are made from lists of series" {
     assert line.plots[0].series[0].name == "Price" && shown_color(line.plots[0].series[0].color) == "c00000" && line.value_axis.title == "EUR"
     let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}]")?
     assert b.reread()?.sheets[0].drawings.len() == 2
+}
+
+test "bubble, radar and stock charts, and error bars" {
+    let rows = ""
+    rows.push(row_text(1, ["X", "Y", "Size", "Y2", "Size2"]))
+    rows.push(row_text(2, ["1", "4", "10", "6", "3"]))
+    rows.push(row_text(3, ["2", "5", "20", "7", "4"]))
+    let b = small_book(["Budget"], rows)?
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'bubble', 'range': 'A1:E3'}]")?
+    let xml = b.text(CHART)?
+    assert count_of(xml, "<c:ser>") == 2
+    assert xml.contains("<c:bubbleSize><c:numRef><c:f>Budget!$$E$$2:$$E$$3</c:f><c:numCache>")
+    assert b.refused("{'op': 'add_chart', 'sheet': 'Budget', 'type': 'bubble', 'range': 'A1:D3'}")?.contains("the size")
+    assert b.refused("{'op': 'add_chart', 'sheet': 'Budget', 'type': 'bubble', 'series': [{'values': 'B2:B3'}], 'categories': 'A2:A3'}")?.contains("sizes")
+    assert b.refused("{'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'series': [{'values': 'B2:B3', 'sizes': 'C2:C3'}]}")?.contains("Only bubbles")
+    b.format("'part': 'group', 'bubble_scale': 80")?
+    b.format("'part': 'error_bars', 'series': 1, 'direction': 'x', 'by': 'std_error'")?
+    assert b.text(CHART)?.contains("<c:bubbleScale val=\"80\"/>")
+    assert b.text(CHART)?.contains("<c:errDir val=\"x\"/><c:errBarType val=\"both\"/><c:errValType val=\"stdErr\"/><c:noEndCap val=\"0\"/><c:spPr>")
+    b.format("'part': 'error_bars', 'series': 1, 'direction': 'x', 'delete': true")?
+    assert !b.text(CHART)?.contains("errBars")
+
+    // Of what is left of a chart with one value for each point there are no sizes.
+    let other = with_chart()?
+    assert other.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'bubble'}")?.contains("sizes")
+    assert other.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'stock'}")?.contains("high, low, close")
+    assert other.refused("{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'error_bars', 'series': 1, 'direction': 'x'}")?.contains("scatter")
+    other.change("'type': 'radar'")?
+    assert other.text(CHART)?.contains("<c:radarStyle val=\"marker\"/>")
+    other.format("'part': 'group', 'filled': true")?
+    assert other.text(CHART)?.contains("<c:radarStyle val=\"filled\"/>")
+    other.change("'type': 'column'")?
+    other.format("'part': 'series', 'series': 1, 'fill': 'accent2 darker 25%'")?
+    other.format("'part': 'error_bars', 'series': 1, 'by': 'fixed', 'amount': 3, 'caps': false")?
+    let text = other.text(CHART)?
+    assert text.contains("<a:schemeClr val=\"accent2\"><a:lumMod val=\"75000\"/></a:schemeClr>")
+    assert text.contains("<c:errBars><c:errBarType val=\"both\"/><c:errValType val=\"fixedVal\"/><c:noEndCap val=\"1\"/><c:val val=\"3\"/>")
 }

@@ -1,0 +1,101 @@
+/// Runs every example in the skill for PDFs, which is what a model copies.
+namespace pdf_tools
+
+const DOT_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+/// A file with these texts on pages of letter paper. Texts that `|` divides stand in columns.
+fn letter_paper(pages: [str]) -> Vec<u8> needs { tool_core.Host } fails { tool_core.Error } {
+    let d = open_pdf(rust_report("", "", "0 0 612 792"))?
+    for i in 1..pages.len { let _ = d.page_ops("duplicate", example_args("{\"pages\":\"$i\"}"), Inputs {})? }
+    for i in 0..pages.len {
+        let code = ""
+        let lines = pages[i].split("\n")
+        for row in 0..lines.len() {
+            let cells = lines[row].split("|")
+            for column in 0..cells.len() { code.push("BT /F1 12 Tf ${72 + column * 150} ${720 - row * 20} Td (${cells[column]}) Tj ET\n") }
+        }
+        d.set_contents(d.pages[i], std.bytes.of_str(code))
+    }
+    d.write()?
+}
+
+/// A quarter of a second of silence.
+fn silence() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + 2000)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(8000)
+    b.push_u32_le(8000)
+    b.push_u16_le(1)
+    b.push_u16_le(8)
+    b.push_str("data")
+    b.push_u32_le(2000)
+    for _ in 0..2000 { b.push_byte(128) }
+    b.into_vec()
+}
+
+/// The files that the examples are about.
+fn lay_out(folder: str) needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error, std.sys.IoError } {
+    let put = [
+        ("report.pdf", letter_paper(["Our renewal date is in May" for _ in 0..12])?), ("scan.pdf", letter_paper(["one", "two", "three"])?), ("appendix.pdf", letter_paper(["Appendix"])?),
+        ("draft.pdf", letter_paper(["This is subject to approval"])?), ("offer.pdf", letter_paper(["Offer for 2025"])?), ("contract.pdf", letter_paper(["Ada Example, ada@example.com"])?),
+        ("table.pdf", letter_paper(["Region|Units|Sales\nNorth|12|120\nSouth|9|90\nWest|7|70"])?), ("photo.png", unpacked_file(DOT_PNG)?),
+        ("chime.wav", silence()), ("data.csv", std.bytes.of_str("a,b\n1,2\n")), ("open.txt", std.bytes.of_str("sesame\n")), ("owner.txt", std.bytes.of_str("boss\n")),
+    ]
+    for (name, bytes) in put { std.sys.Fs.write(std.path.join(folder, name), bytes)? }
+    let form = open_pdf(letter_paper(["Form"])?)?
+    for field in ["{\"name\":\"Full name\",\"page\":1,\"kind\":\"text\",\"rect\":[20,20,150,40]}", "{\"name\":\"Agree\",\"page\":1,\"kind\":\"checkbox\",\"rect\":[20,60,40,80]}"] {
+        let _ = form.forms("add", example_args("{\"field\":$field}"), Inputs {})?
+    }
+    std.sys.Fs.write(std.path.join(folder, "form.pdf"), form.write()?)?
+}
+
+test "every example in the skill for PDFs works" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, TestRecognition } {
+        let problems = ""
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        for file in ["SKILL.md", "references/operations.md"] {
+            let tmp = std.r#test.TempDir.with_prefix("pdf-skill")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let sandbox = tool_core.Context.local(std.path.join(tmp.path(), "ws"), std.path.join(tmp.path(), "home"))
+            let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, supports_images: true, ..sandbox }
+            std.sys.Fs.make_dir_all(ctx.cwd)?
+            lay_out(ctx.cwd)?
+            for line in std.sys.Fs.read_text("../skills/pdfs/$file")?.split("\n") {
+                let space = line.find(" {") ?? continue
+                let name = line[..space].clone()
+                for d in definitions() {
+                    if d.name != name { continue }
+                    let done = try {
+                        // The id of the first mark or link stands in for the made-up one.
+                        let text = "${line[space + 1..]}"
+                        if text.contains("\"12 0\"") {
+                            let links = text.contains("_link")
+                            let listed = open_pdf(std.sys.Fs.read(std.path.join(ctx.cwd, string(example_args(text), "file"))) catch { _ => fail tool_core.error("no file") })?
+                            let marks = many(listed.annotations(if links { "list_links" } else { "list" }, example_args("{}"))?, if links { "links" } else { "annotations" })
+                            if marks.is_empty() { fail tool_core.error("no marks") }
+                            text = text.replace("12 0", string(marks[0], "id"))
+                        }
+                        let args = tool_core.validate(d.parameters, example_args(text))?
+                        let _ = seen.insert("$name ${string(args, "op")}")
+                        let said = run(ctx, name, args)?
+                        if said.parts().is_empty() { fail tool_core.error("It said nothing.") }
+                    }
+                    if done is .Err(wrong) { problems.push("$file: $line\n  $wrong\n") }
+                }
+            }
+        }
+        // An operation without an example is one that nobody finds.
+        for d in definitions() {
+            let ops = field(field(field(d.parameters, "properties"), "op"), "enum")
+            if ops is .List { items } {
+                for i in 0..items.len() { if !seen.contains("${d.name} ${items[i].as_str() ?? ""}") { problems.push("no example: ${d.name} ${items[i].as_str() ?? ""}\n") } }
+            }
+        }
+        assert problems == ""
+    }
+}

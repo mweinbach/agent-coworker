@@ -1,0 +1,40 @@
+/// Heights of rows, room around cells, endnotes, bookmarks, and where headers are.
+namespace doc_edit
+
+test "rows get a height, and cells get room" {
+    let bytes = sample("| a | b |\n|---|---|\n| c | d |\n| e | f |")?
+    let id = ids_of(bytes)?[0]
+    let done = run_sample(bytes, "[{'op': 'format_rows', 'table': '$id', 'row': 2, 'height': 30, 'exact': true, 'keep_together': true}, {'op': 'format_table', 'table': '$id', 'padding': 6}, {'op': 'format_cells', 'table': '$id', 'row': 1, 'column': 1, 'cell_format': {'padding': [1, 2, 3, 4]}}]", false)?
+    let xml = body_xml(done.docx)
+    assert xml.contains("<w:trHeight w:val=\"600\" w:hRule=\"exact\"/>") && xml.split("<w:cantSplit/>").len() == 4
+    assert xml.contains("<w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"120\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"120\" w:type=\"dxa\"/></w:tblCellMar>")
+    assert xml.contains("<w:tcMar><w:top w:w=\"20\" w:type=\"dxa\"/><w:left w:w=\"80\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"40\" w:type=\"dxa\"/></w:tcMar>")
+    let back = run_sample(done.docx.save()?, "[{'op': 'format_rows', 'table': '$id', 'height': 0, 'keep_together': false}]", false)?
+    assert !body_xml(back.docx).contains("trHeight") && !body_xml(back.docx).contains("cantSplit")
+    for (ops, wanted) in [("'op': 'format_rows', 'table': '$id'", "height"), ("'op': 'format_rows', 'table': '$id', 'row': 9, 'height': 5", "rows"), ("'op': 'format_table', 'table': '$id', 'padding': [1, 2]", "four")] {
+        if !failure_of(bytes, "[{$ops}]").contains(wanted) { fail error("$ops: ${failure_of(bytes, "[{$ops}]")}") }
+    }
+}
+
+test "text gets bookmarks and endnotes" {
+    let bytes = sample("The results are here.\n\nSee above.")?
+    let ids = ids_of(bytes)?
+    let done = run_sample(bytes, "[{'op': 'add_bookmark', 'block': '${ids[0]}', 'name': 'Results', 'find': 'results'}, {'op': 'format_text', 'block': '${ids[1]}', 'find': 'above', 'text_format': {'link': '#Results'}}, {'op': 'add_endnote', 'block': '${ids[1]}', 'find': 'See', 'text': 'A source'}]", false)?
+    let xml = body_xml(done.docx)
+    assert xml.contains("w:name=\"Results\"/><w:r><w:t xml:space=\"preserve\">results</w:t></w:r><w:bookmarkEnd")
+    assert xml.contains("w:anchor=\"Results\"") && xml.contains("<w:endnoteReference w:id=\"1\"/>")
+    let .Some(notes) = done.docx.related("endnotes") else { fail error("There are no endnotes.") }
+    assert done.docx.package.trees[notes].all_text(done.docx.package.trees[notes].root()).contains("A source")
+    let again = done.docx.save()?
+    assert failure_of(again, "[{'op': 'add_bookmark', 'block': '${ids[0]}', 'name': 'results'}]").contains("already")
+    assert failure_of(again, "[{'op': 'add_bookmark', 'block': '${ids[0]}', 'name': '2 words'}]").contains("letter first")
+    assert failure_of(again, "[{'op': 'delete_bookmark', 'name': 'Nothing'}]").contains("There are: Results")
+    let gone = run_sample(again, "[{'op': 'delete_bookmark', 'name': 'RESULTS'}]", false)?
+    assert !body_xml(gone.docx).contains("bookmark")
+}
+
+test "headers and footers keep their distance from the edge" {
+    let done = run_sample(sample("x")?, "[{'op': 'page_setup', 'page': {'header_distance': 20, 'footer_distance': 25.5}}]", false)?
+    assert body_xml(done.docx).contains("w:header=\"400\"") && body_xml(done.docx).contains("w:footer=\"510\"")
+    assert failure_of(sample("x")?, "[{'op': 'page_setup', 'page': {'header_distance': 900}}]").contains("edge of the paper")
+}

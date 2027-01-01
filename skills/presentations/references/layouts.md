@@ -23,4 +23,4 @@ Each line is one entry of `slides`. `title`, `notes`, `background`, and `add` wo
 
 - `left`, `right`, and each of `columns` take text, a list, or an object with `heading` and one of `body`, `table`, `chart`, or `picture`.
 - `add` takes the `add_*` operations of `slides_edit`, without `slide`.
-- Chart types: column, bar, line, area, pie, doughnut, and scatter. Use bar for long names, line for time, and pie only for up to five parts of a whole.
+- Chart types: column, bar, line, area, pie, doughnut, and scatter. If your tool lists more, [charts.md](charts.md) has an example of each. Use bar for long names, line for time, and pie only for up to five parts of a whole.

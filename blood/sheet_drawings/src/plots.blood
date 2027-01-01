@@ -35,6 +35,9 @@ pub fn kind_of(x: office_files.Xml, plot: office_files.NodeId) -> Option<ChartKi
         "pieChart" => .Pie
         "doughnutChart" => .Doughnut
         "scatterChart" => .Scatter
+        "bubbleChart" => .Bubble
+        "radarChart" => .Radar
+        "stockChart" => .Stock
         _ => return .None
     })
 }
@@ -405,6 +408,8 @@ fn set_plot(mut x: office_files.Xml, plot: office_files.NodeId, name: str, value
         "gapWidth" | "overlap" => x.is(plot, "barChart")
         "holeSize" => x.is(plot, "doughnutChart")
         "firstSliceAng" => x.is(plot, "pieChart") || x.is(plot, "doughnutChart")
+        "bubbleScale" => x.is(plot, "bubbleChart")
+        "radarStyle" => x.is(plot, "radarChart")
         "varyColors" => !is_one_of(x.tag(plot), ["stockChart", "surfaceChart", "surface3DChart"])
         _ => true
     }

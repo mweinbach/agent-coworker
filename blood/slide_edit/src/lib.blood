@@ -43,6 +43,8 @@
 /// 1,000 operations in a call, 10,000 slides, 200,000 bytes and 5,000 paragraphs of text, tables with 500 rows and 100 columns,
 /// charts with 100 series of 10,000 values, pictures with 50 MiB, and 1,000 slides in an outline.
 ///
+/// Only here: `format_chart` with every part of a chart, bubble, radar and stock charts, `points` in `add_shape`, and `set_properties`.
+///
 /// Different from Rust on purpose. Bugs there:
 /// - Deleting one of several slides that share a part keeps the part for the others.
 /// - A slide that is named twice in `delete_slide` counts once, and is mentioned once.

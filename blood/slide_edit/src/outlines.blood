@@ -1,0 +1,59 @@
+/// Shapes with an outline of their own, which goes from point to point.
+namespace slide_edit
+
+/// Points of one shape.
+const MAX_CORNERS: u64 = 5_000
+
+/// The lines around a shape, in points on the slide. Each of them starts somewhere else.
+struct Outline { lines: Vec<Vec<drawing.Point>>, is_closed: bool, left: f64, top: f64, right: f64, bottom: f64 }
+
+fn outline_error() -> office_files.Error {
+    error("'points' is a list of two or more [x, y] in points on the slide, such as [[100, 100], [200, 100], [150, 180]], or a list of such lists for a shape with holes or several pieces.")
+}
+
+/// Whether a value is a place, and not a list of places.
+fn is_place(v: std.json.Value) -> bool { if v.at_view(0) is .Some(first) { !first.is_array() } else { false } }
+
+fn Outline.read(points: std.json.Value, is_closed: bool) -> Outline fails { office_files.Error } {
+    if points.len() == 0 { fail outline_error() }
+    let out = Outline { lines: [], is_closed, left: 1.0e9, top: 1.0e9, right: -1.0e9, bottom: -1.0e9 }
+    if is_place(item_of(points, 0)?) { out.add_line(points)? } else { for i in 0..points.len() { out.add_line(item_of(points, i)?)? } }
+    // What has no width or height is a line, which has an operation of its own.
+    if out.right - out.left < 0.01 && out.bottom - out.top < 0.01 { fail outline_error() }
+    out
+}
+
+fn Outline.add_line(mut o: Outline, points: std.json.Value) fails { office_files.Error } {
+    if !points.is_array() || points.len() < 2 { fail outline_error() }
+    if points.len() > MAX_CORNERS { fail error("A shape has at most $MAX_CORNERS points.") }
+    let line: Vec<drawing.Point> = []
+    for i in 0..points.len() {
+        let place = item_of(points, i)?
+        if !place.is_array() || place.len() != 2 { fail outline_error() }
+        let x = item_of(place, 0)?.as_f64() ?? fail outline_error()
+        let y = item_of(place, 1)?.as_f64() ?? fail outline_error()
+        if !(x >= -20_000.0 && x <= 20_000.0 && y >= -20_000.0 && y <= 20_000.0) { fail error("A point is too far away from the slide.") }
+        o.left = std.num.min(o.left, x)
+        o.right = std.num.max(o.right, x)
+        o.top = std.num.min(o.top, y)
+        o.bottom = std.num.max(o.bottom, y)
+        line.push(drawing.Point { x, y })
+    }
+    o.lines.push(line)
+}
+
+fn Outline.frame(o: Outline) -> drawing.Rect { drawing.Rect.new(o.left, o.top, o.right - o.left, o.bottom - o.top) }
+
+fn Outline.xml(o: Outline) -> str {
+    let steps = ""
+    for line in o.lines {
+        for i in 0..line.len() {
+            let place = "<a:pt x=\"${slide_files.to_emu(line[i].x - o.left)}\" y=\"${slide_files.to_emu(line[i].y - o.top)}\"/>"
+            steps.push(if i == 0 { "<a:moveTo>$place</a:moveTo>" } else { "<a:lnTo>$place</a:lnTo>" })
+        }
+        if o.is_closed { steps.push("<a:close/>") }
+    }
+    let fill = if o.is_closed { "" } else { " fill=\"none\"" }
+    let (width, height) = (slide_files.to_emu(o.right - o.left), slide_files.to_emu(o.bottom - o.top))
+    "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst><a:path w=\"$width\" h=\"$height\"$fill>$steps</a:path></a:pathLst></a:custGeom>"
+}

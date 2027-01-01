@@ -17,8 +17,8 @@ priv enum Target {
 priv fn target_of(op: Op) -> Target {
     match op {
         .Insert(_) | .Delete(_) | .Move(_) | .Replace(_) | .SetText(_) | .ReplaceText(_) | .FormatText(_) | .FormatParagraph(_) | .SetList(_) => .Content
-        .SetCells(_) | .InsertRows(_) | .DeleteRows(_) | .InsertColumns(_) | .DeleteColumns(_) | .FormatTable(_) | .FormatCells(_) | .MergeCells(_) | .UnmergeCells(_) => .Content
-        .FillIn(_) | .FormatImage(_) | .DeleteImage(_) | .AddFootnote(_) | .InsertText(_) | .DeleteText(_) | .SplitBlock(_) | .JoinBlocks(_) => .Content
+        .SetCells(_) | .InsertRows(_) | .DeleteRows(_) | .InsertColumns(_) | .DeleteColumns(_) | .FormatTable(_) | .FormatCells(_) | .FormatRows(_) | .MergeCells(_) | .UnmergeCells(_) => .Content
+        .FillIn(_) | .FormatImage(_) | .DeleteImage(_) | .AddFootnote(_) | .AddEndnote(_) | .AddBookmark(_) | .DeleteBookmark(_) | .InsertText(_) | .DeleteText(_) | .SplitBlock(_) | .JoinBlocks(_) => .Content
         .AddComment(_) | .ReplyComment(_) | .ResolveComment(_) | .DeleteComment(_) => .Comments
         .AcceptChanges(_) | .RejectChanges(_) => .Settling
         .DefineStyle(_) | .PageSetup(_) | .SetHeader(_) | .SetFooter(_) | .UpdateTableOfContents | .SetProperties(_) | .RestrictEditing(_) | .StopRestricting(_) => .Everything
@@ -72,8 +72,8 @@ priv fn formats_beside_styles(op: Op) -> bool {
         .FormatParagraph(o) => o.format != ParaFormat { clear: o.format.clear, style: o.format.style.clone() }
         .InsertText(o) => if o.format is .Some(f) { !is_styled(f) } else { false }
         .SetList(o) => o.kind != .None
-        .FormatTable(o) => !o.widths.is_empty() || o.align.is_some() || o.border.is_some()
-        .FormatCells(_) => true
+        .FormatTable(o) => !o.widths.is_empty() || o.align.is_some() || o.border.is_some() || o.padding.is_some()
+        .FormatCells(_) | .FormatRows(_) => true
         // What new text looks like is seen in the document.
         _ => false
     }

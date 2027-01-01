@@ -23,7 +23,7 @@ fn change_letters(mut x: office_files.Xml, letters: office_files.NodeId, change:
     if change.underline is .Some(on) { x.set_attr(letters, "u", if on { "sng" } else { "none" }) }
     if change.color is .Some(color) {
         remove_fills(mut x, letters)
-        if color != "none" { let _ = insert_new(mut x, letters, solid(needed_color(color)?), LETTERS_ORDER)? }
+        if color != "none" { let _ = insert_new(mut x, letters, color_fill(color)?, LETTERS_ORDER)? }
     }
     if change.font is .Some(font) {
         x.remove_all(letters, ["latin", "ea", "cs"])

@@ -74,6 +74,7 @@ fn read_look(look: Look) -> sheet_parts.StylePatch fails { Error } {
             _ => fail error("\"script\" is super, sub, or none.")
         })
     }
+    if look.style is .Some(name) { patch.cell_style = .Some(name.clone()) }
     patch.pattern = read_pattern(look)?
     if look.gradient is .Some(gradient) { patch.gradient = .Some(read_gradient(gradient)?) }
     patch

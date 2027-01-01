@@ -169,6 +169,10 @@ Your tools may have more fields than the examples on this page. Look at their in
 - `as: "json"` in `doc_read` gives blocks, lists, and the rows of tables as data, and `save_to` puts them into a new JSON file for a script.
 - `overview: true` in `doc_render` shows up to 96 pages small, 12 on a picture. Look at a long document as a whole first, then draw the pages that need a closer look.
 
+- An error about a field or value lists the right ones. Correct the call from it, and do not try another name.
+
+[references/operations.md](references/operations.md) has every kind of block, every format, and every operation with an example. Read it before you build a document with more than text and tables, or when an operation that you need is not on this page: row heights and cell padding, bookmarks, endnotes, equations, columns, header distances, forms, restrictions, letterheads, templates, and what to do when something fails.
+
 ## Quality
 
 - Match the document. Reuse its styles, look at how it handles headings, tables, and captions, and do the same.

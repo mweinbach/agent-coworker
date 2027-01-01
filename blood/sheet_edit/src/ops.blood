@@ -302,6 +302,8 @@ pub struct BorderSpec {
 /// Every part is optional, and what is left out stays as it is.
 @derive(Eq)
 pub struct Look {
+    /// A cell style such as Good or Heading 1, which the rest comes on top of.
+    pub style: Option<str> = .None
     pub number_format: Option<str> = .None
     pub bold: Option<bool> = .None
     pub italic: Option<bool> = .None

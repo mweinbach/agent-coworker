@@ -402,7 +402,8 @@ fn look_at_glyphs(ops: [drawing.Op], place: drawing.Transform, mut seen: Seen) {
     for op in ops {
         match op {
             .Glyphs(run) => {
-                if run.text.trim().is_empty() { continue }
+                // An equation carries its words for search in letters too small to see. PowerPoint's own text has at least 1 point.
+                if run.text.trim().is_empty() || run.size < 1.0 { continue }
                 seen.smallest = std.f64.min(seen.smallest, run.size)
                 if seen.color.is_none() { seen.color = .Some(run.color) }
                 for corner in [drawing.Point.at(run.x, run.y - run.size * 0.8), drawing.Point.at(run.x + run.width, run.y + run.size * 0.2)] {

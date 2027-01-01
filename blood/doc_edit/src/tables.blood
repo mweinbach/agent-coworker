@@ -535,6 +535,7 @@ priv fn table_look(mut x: office_files.Xml, table: office_files.NodeId, first_ro
     let props = x.ensure_first(table, "tblPr")
     if o.align is .Some(align) { align_props(mut x, props, align, TABLE_ORDER)? }
     if o.border is .Some(border) { put_borders(mut x, props, "tblBorders", border, ["top", "left", "bottom", "right", "insideH", "insideV"], TABLE_ORDER)? }
+    if o.padding is .Some(own) { put_item(mut x, props, padding_item("tblCellMar", own)?, TABLE_ORDER)? }
     if o.header is .Some(on) { put_look(mut x, props, "w:firstRow", 0x20, on) }
     if o.banded is .Some(on) { put_look(mut x, props, "w:noHBand", 0x200, !on) }
     if o.header is .Some(on) { if first_row is .Some(row) {
@@ -581,6 +582,34 @@ priv fn lines_of(first: Option<u64>, count: Option<u64>, total: u64, what: str) 
 }
 
 /// Formats the cells in a rectangle, and gives how many these are.
+/// Sets how high rows are, and whether they stay on one page.
+fn Editor.format_rows(mut e: Editor, at: doc_files.At, o: FormatRowsOp) -> u64 fails { Error } {
+    if o.height is .None && o.keep_together is .None { fail error("Give \"height\" or \"keep_together\".") }
+    if o.exact && o.height is .None { fail error("\"exact\" belongs to \"height\".") }
+    if o.height is .Some(height) { if !(height >= 0.0 && height <= 1584.0) { fail error("\"height\" is between 0 and 1584 points. 0 lets the text decide.") } }
+    let shape = shape_of(e.xml(at.tree), at.node)
+    let rows = lines_of(o.row, o.row_count, shape.rows.len(), "rows")?
+    for r in rows.0..rows.0 + rows.1 {
+        let props = row_props(mut e.docx.package.trees[at.tree], shape.rows[r].node)
+        // The settings of a row can stand in any order, but for the marks of changes at the end.
+        if o.height is .Some(height) {
+            e.docx.package.trees[at.tree].remove_all(props, ["trHeight"])
+            if height > 0.0 {
+                let item = fragment(mut e.docx.package.trees[at.tree], "<w:trHeight w:val=\"${twentieths(height)?}\" w:hRule=\"${if o.exact { "exact" } else { "atLeast" }}\"/>")?
+                e.docx.package.trees[at.tree].insert(props, 0, item)
+            }
+        }
+        if o.keep_together is .Some(on) {
+            e.docx.package.trees[at.tree].remove_all(props, ["cantSplit"])
+            if on {
+                let item = e.docx.package.trees[at.tree].element("cantSplit")
+                e.docx.package.trees[at.tree].insert(props, 0, item)
+            }
+        }
+    }
+    rows.1
+}
+
 fn Editor.format_cells(mut e: Editor, at: doc_files.At, o: FormatCellsOp) -> u64 fails { Error } {
     let shape = shape_of(e.xml(at.tree), at.node)
     let rows = lines_of(o.row, o.row_count, shape.rows.len(), "rows")?

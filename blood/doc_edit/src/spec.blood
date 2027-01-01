@@ -124,7 +124,13 @@ pub struct CellFormat {
     pub vertical_align: Option<str> = .None,
     pub border: Option<BorderSpec> = .None,
     pub text_format: Option<TextFormat> = .None,
+    /// Points between the sides of a cell and its text.
+    pub padding: Option<Padding> = .None,
 }
+
+/// Points from the sides of a cell to its text.
+@derive(Copy, Eq, Show)
+pub struct Padding { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
 
 /// New content.
 @derive(Eq, Show)
@@ -239,6 +245,9 @@ pub struct PageSpec {
     pub margin_right: Option<f64> = .None,
     pub columns: Option<u64> = .None,
     pub column_gap: Option<f64> = .None,
+    /// From the edge of the paper to the header, and to the footer.
+    pub header_distance: Option<f64> = .None,
+    pub footer_distance: Option<f64> = .None,
     pub first_page_number: Option<i64> = .None,
 }
 
@@ -301,6 +310,10 @@ pub enum Op {
     AcceptChanges(ChangesOp),
     RejectChanges(ChangesOp),
     AddFootnote(AddFootnoteOp),
+    AddEndnote(AddFootnoteOp),
+    FormatRows(FormatRowsOp),
+    AddBookmark(AddBookmarkOp),
+    DeleteBookmark(str),
     SetProperties(PropertiesOp),
     /// Typing.
     InsertText(InsertTextOp),
@@ -441,6 +454,21 @@ pub struct FormatTableOp {
     pub header: Option<bool> = .None,
     pub banded: Option<bool> = .None,
     pub border: Option<BorderSpec> = .None,
+    /// What cells have that don't say it themselves.
+    pub padding: Option<Padding> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FormatRowsOp {
+    pub table: str,
+    pub row: Option<u64> = .None,
+    pub row_count: Option<u64> = .None,
+    /// In points. Zero lets the text decide.
+    pub height: Option<f64> = .None,
+    /// Whether rows keep the height when their text needs more.
+    pub exact: bool = false,
+    /// Whether a row stays on one page.
+    pub keep_together: Option<bool> = .None,
 }
 
 @derive(Eq, Show)
@@ -526,6 +554,13 @@ pub struct AddFootnoteOp {
     /// The mark goes after this text, or at the end.
     pub find: Option<str> = .None,
     pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct AddBookmarkOp {
+    pub block: str,
+    pub name: str,
+    pub part: PartSpec = PartSpec {},
 }
 
 @derive(Eq, Show)

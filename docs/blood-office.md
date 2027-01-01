@@ -119,6 +119,12 @@ What an app has to do:
 - Let only the user decide to override restrictions, and show the notes of an edit.
 - Ask `OpenFile.check_in_place` before a workbook is saved over its file.
 
+### The skills
+
+`skills/documents`, `spreadsheets`, `presentations` and `pdfs` tell a model how to use the tools. Both apps ship them, so `SKILL.md` has only what both can do. What only Blood has goes into `references/`, and each of those pages says that a version may lack something.
+
+A model copies the examples, so tests run each of them: `skill_examples_tests.blood` in `office_tools`, `pdf_tools`, `memory_tools` and `workflow_tools`. They also fail when an operation of the Word, PowerPoint or PDF tools has no example. When you add one, add its example to the page in `references/`, and then run `blood/builtin_files/embed.sh`.
+
 ## Rules
 
 The rules of [blood-port.md](blood-port.md) apply. These matter most here:

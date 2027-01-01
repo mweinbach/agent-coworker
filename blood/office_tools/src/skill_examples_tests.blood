@@ -1,0 +1,208 @@
+/// Runs every example in the skills for Word, Excel, and PowerPoint, which is what a model copies.
+namespace office_tools
+
+const DOT_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+/// Runs one call, and gives its text or what went wrong.
+fn result_of(ctx: tool_core.Context, name: str, args: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } {
+    let out = ""
+    let answer = call(ctx, name, args) catch { tool_core.Error { message } => return ("", message) }
+    for part in answer.parts() { if part is .Text { text } { out.push("$text\n") } }
+    (out, "")
+}
+
+/// What stands in brackets on the line with a text.
+fn id_by(text: str, mark: str) -> str {
+    for line in text.split("\n") {
+        if !line.contains(mark) { continue }
+        let start = line.find("[") catch { NotFound { .. } => continue }
+        let end = line.find_from("]", start) catch { NotFound { .. } => continue }
+        return "${line[start + 1..end]}"
+    }
+    "no id for $mark"
+}
+
+/// The document that the examples are about, and the made-up ids with the real ones.
+fn lay_out_report(ctx: tool_core.Context) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } {
+    let text = "Demand grew 12% last year. Acme expects 5 percent in 2025.\\n\\nSecond.\\n\\nThird.\\n\\nFourth.\\n\\n## Key findings\\n\\n| Region | Growth |\\n|---|---|\\n| North | 14% |\\n| South | 9% |\\n\\n![Sales](chart.png)"
+    let _ = result_of(ctx, "doc_create", "{\"output\":\"report.docx\",\"markdown\":\"$text\"}")
+    let (read, _) = result_of(ctx, "doc_read", "{\"file\":\"report.docx\"}")
+    let first = id_by(read, "Demand grew")
+    let _ = result_of(ctx, "doc_edit", "{\"file\":\"report.docx\",\"in_place\":true,\"operations\":[{\"op\":\"add_comment\",\"block\":\"$first\",\"text\":\"Check.\"},{\"op\":\"insert\",\"before\":\"${id_by(read, "Key findings")}\",\"blocks\":[{\"type\":\"page_break\"}]}]}")
+    let _ = result_of(ctx, "doc_edit", "{\"file\":\"report.docx\",\"in_place\":true,\"track_changes\":true,\"author\":\"Ada Example\",\"operations\":[{\"op\":\"replace_text\",\"find\":\"Fourth\",\"replace\":\"Last\"}]}")
+    let pieces = read.split("[picture ")
+    let picture = if pieces.len() > 1 { "${pieces[1].split(",")[0]}" } else { "no picture" }
+    [("3C1F0A21", first), ("3C1F0A22", id_by(read, "Second.")), ("3C1F0A23", id_by(read, "Third.")), ("t5D20B7E4", id_by(read, "table, 3 rows")), ("7E9A1C05#1", picture)]
+}
+
+fn with_ids(example: str, ids: Vec<(str, str)>) -> str {
+    let out = example.clone()
+    for (made_up, real) in ids { out = out.replace(made_up, real) }
+    out
+}
+
+/// The lines with calls of these tools, such as `doc_read {"file": "report.docx"}`, in the order of the file.
+fn run_calls(ctx: tool_core.Context, file: str, ids: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { std.sys.IoError, std.Malformed } {
+    let problems = ""
+    for line in std.sys.Fs.read_text("../skills/$file")?.split("\n") {
+        let space = line.find(" {") ?? continue
+        let name = line[..space].clone()
+        if !(definitions().any { d => d.name == name }) { continue }
+        let (_, wrong) = result_of(ctx, name, with_ids("${line[space + 1..]}", ids))
+        if !wrong.is_empty() { problems.push("$file: $line\n  $wrong\n") }
+    }
+    problems
+}
+
+fn bench(root: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError, tool_core.Error } {
+    let ctx = local_tools(root)?
+    for name in ["chart.png", "office.png", "team.png"] {
+        std.sys.Fs.write(std.path.join(ctx.cwd, name), std.enc.base64_decode_vec(std.bytes.of_str(DOT_PNG), .Standard) catch { _ => fail tool_core.error("bad sample") })?
+    }
+    ctx
+}
+
+test "every example in the skill for Word works" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let problems = ""
+        let shown: std.BTreeSet<str> = std.BTreeSet.new()
+        for file in ["documents/SKILL.md", "documents/references/operations.md"] {
+            let tmp = std.r#test.TempDir.with_prefix("doc-skill")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ctx = bench(tmp.path())?
+            let ids = lay_out_report(ctx)
+            let number: u64 = 0
+            let before = ""
+            for line in std.sys.Fs.read_text("../skills/$file")?.split("\n") {
+                if !line.starts_with("{\"op\"") { continue }
+                let own = with_ids(line, ids)
+                let op = own.split("\"")[3].clone()
+                let _ = shown.insert(op.clone())
+                // Only a merged cell can be unmerged.
+                let all = if op == "unmerge_cells" { "$before,$own" } else { own.clone() }
+                let (_, wrong) = result_of(ctx, "doc_edit", "{\"file\":\"report.docx\",\"output\":\"op-$number.docx\",\"operations\":[$all]}")
+                // Nobody is here to approve a restriction.
+                if !wrong.is_empty() && !(op.contains("restrict") && wrong.starts_with("Only the user can approve")) { problems.push("$file: $line\n  $wrong\n") }
+                before = own
+                number += 1
+            }
+            problems.push(run_calls(ctx, file, ids)?)
+        }
+        for name in doc_edit.op_names() { if !shown.contains(name) && !std.sys.Fs.read_text("../skills/documents/references/operations.md")?.contains("\"op\": \"$name\"") && name != "unmerge_cells" { problems.push("no example: $name\n") } }
+        assert problems == ""
+    }
+}
+
+const FEW_SLIDES: str = r#"[{"layout":"title","title":"Review","subtitle":"2026"},{"title":"First","body":["First point","Second point"]},{"title":"Second","body":"Text"},{"title":"Third","body":"Text"}]"#
+
+/// A quarter of a second of silence.
+fn quiet_sound() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + 2000)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(8000)
+    b.push_u32_le(8000)
+    b.push_u16_le(1)
+    b.push_u16_le(8)
+    b.push_str("data")
+    b.push_u32_le(2000)
+    for _ in 0..2000 { b.push_byte(128) }
+    b.into_vec()
+}
+
+test "the input of sheet_edit takes every example that the tool shows" {
+    provide { std.sys.Host, tool_core.NoHost } {
+        for tool in definitions() {
+            if tool.name != "sheet_edit" { continue }
+            for usage in sheet_edit.USAGE {
+                let call = "{\"file\":\"a.xlsx\",\"output\":\"b.xlsx\",\"operations\":[${usage.example}]}"
+                let args = arguments_from(call)?
+                let _ = tool_core.validate(tool.parameters, args) catch { tool_core.Error { message } => fail tool_core.error("${usage.name}: $message") }
+            }
+        }
+    }
+}
+
+/// The entries of a file, one on each line, as a list.
+fn entries_of(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.sys.Fs.read_text("../skills/$file")?.split("\n") { if line.starts_with("{\"") { out.push(line.clone()) } }
+    out
+}
+
+/// Runs entries one after another on a file, each on what the one before it made.
+fn run_in_turn(ctx: tool_core.Context, tool: str, file: str, entries: [str]) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } {
+    let problems = ""
+    for entry in entries {
+        let (_, wrong) = result_of(ctx, tool, "{\"file\":\"$file\",\"in_place\":true,\"operations\":[$entry]}")
+        if !wrong.is_empty() { problems.push("$entry\n  $wrong\n") }
+    }
+    problems
+}
+
+test "every example in the references for Excel works" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = bench(tmp.path())?
+        let rows = r#"["Month","Plan","Actual","Growth"],["Jan",90,80,0.1],["Feb",100,95,0.2],["Mar",110,105,0.15],["Apr",120,118,0.12],["May",130,151,0.28],["Jun",140,160,0.06]"#
+        let (_, made) = result_of(ctx, "sheet_create", "{\"output\":\"charts.xlsx\",\"sheets\":[{\"name\":\"Data\",\"values\":[$rows]}]}")
+        assert made == ""
+        let costs = r#"["Item","Plan","Actual"],["Rent",120,120],["Power",90,104],["Food",80,76],["Trips",150,170],["Books",20,10]"#
+        let (_, also) = result_of(ctx, "sheet_create", "{\"output\":\"costs.xlsx\",\"sheets\":[{\"name\":\"Budget\",\"values\":[$costs]}],\"operations\":[{\"op\":\"add_table\",\"range\":\"Budget!A1:C6\",\"name\":\"Costs\"}]}")
+        assert also == ""
+        let sales = r#"["Region","Date","Item","Units","Sales"],["North","2026-01-10","Pens",3,30],["South","2026-04-02","Pens",5,50],["North","2026-08-20","Ink",1,12]"#
+        let (_, sold) = result_of(ctx, "sheet_create", "{\"output\":\"sales.xlsx\",\"sheets\":[{\"name\":\"Data\",\"values\":[$sales]}]}")
+        assert sold == ""
+        let problems = ""
+        for problem in run_calls(ctx, "spreadsheets/SKILL.md", [])?.split("\nspreadsheets/") {
+            // Files with macros and of Excel 97 have tests of their own.
+            if !problem.contains("orders.xlsm") && !problem.contains("old.xls\"") && !problem.contains("sheet_edit_macros") && !problem.trim().is_empty() { problems.push("$problem\n") }
+        }
+        problems.push(run_in_turn(ctx, "sheet_edit", "charts.xlsx", entries_of("spreadsheets/references/charts.md")?))
+        problems.push(run_in_turn(ctx, "sheet_edit", "costs.xlsx", entries_of("spreadsheets/references/more-operations.md")?))
+        for file in ["charts.xlsx", "costs.xlsx"] {
+            let (found, wrong) = result_of(ctx, "sheet_read", "{\"file\":\"$file\",\"check\":true}")
+            if wrong != "" { problems.push("$file: $wrong\n") }
+            if found.contains("#REF!") || found.contains("#NAME?") { problems.push("$file: $found\n") }
+        }
+        assert problems == ""
+    }
+}
+
+test "every example in the references for PowerPoint works, and every operation has one" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("slide-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = bench(tmp.path())?
+        let problems = ""
+        let shown = ""
+        for file in ["review", "roadmap"] {
+            let (_, wrong) = result_of(ctx, "slides_create", "{\"output\":\"$file.pptx\",\"slides\":$FEW_SLIDES}")
+            assert wrong == ""
+        }
+        std.sys.write_text(std.path.join(ctx.cwd, "demo.vtt"), "WEBVTT\n\n00:01.000 --> 00:04.000\nWelcome.\n")?
+        std.sys.Fs.write(std.path.join(ctx.cwd, "welcome.wav"), quiet_sound())?
+        let layouts = std.text.join(entries_of("presentations/references/layouts.md")?, ",")
+        let (_, unmade) = result_of(ctx, "slides_create", "{\"output\":\"layouts.pptx\",\"slides\":[$layouts]}")
+        if unmade != "" { problems.push("layouts: $unmade\n") }
+        problems.push(run_calls(ctx, "presentations/SKILL.md", [])?)
+        for page in ["operations", "charts", "more-operations"] {
+            let text = std.sys.Fs.read_text("../skills/presentations/references/$page.md")?
+            shown.push(text)
+            let (_, made) = result_of(ctx, "slides_create", "{\"output\":\"$page.pptx\",\"slides\":$FEW_SLIDES}")
+            assert made == ""
+            let all = entries_of("presentations/references/$page.md")?
+            let (answer, wrong) = result_of(ctx, "slides_edit", "{\"file\":\"$page.pptx\",\"in_place\":true,\"operations\":[${std.text.join(all, ",")}]}")
+            if wrong != "" { problems.push("$page: $wrong\n") }
+            for bad in ["text_overflow", "low_contrast", "small_text", "off_slide"] { if answer.contains("\"$bad\"") { problems.push("$page: $answer\n") } }
+        }
+        for name in slide_edit.OPERATIONS { if !shown.contains("\"op\": \"$name\"") { problems.push("no example: $name\n") } }
+        assert problems == ""
+    }
+}

@@ -279,7 +279,7 @@ priv fn Editor.bookmark(mut e: Editor, para: doc_files.Para, mut next_mark: i64)
 }
 
 /// The highest number of a bookmark in a part.
-priv fn last_bookmark(x: office_files.Xml) -> i64 {
+fn last_bookmark(x: office_files.Xml) -> i64 {
     let last: i64 = 0
     let at = x.next_inside(x.root(), x.root())
     while at is .Some(node) {

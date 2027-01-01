@@ -17,6 +17,8 @@ The built-in `pdf_*` tools are enough for everything here, and they work on ever
 
 Pages count from 1. Rectangles are `[left, top, right, bottom]` in points (72 per inch) from the top left corner of the page.
 
+[references/operations.md](references/operations.md) has an example of every operation, recipes, and what to do when something fails. Read it before you build a form, change single runs of text, add links, bookmarks, layers, or attachments, work with passwords, or compare two files.
+
 ## Read and search
 
 ```text
@@ -93,6 +95,6 @@ office_to_pdf {"file": "deck.pptx", "output": "deck-summary.pdf", "pages": "1-3,
 ```
 
 - To write a new PDF, first make a document with the `documents` skill, a deck with `presentations`, or a workbook with `spreadsheets`. Then convert it with `office_to_pdf`. Keep both files so that the user can edit the source.
-- For layout-heavy visual reports (or when turning an HTML page you already previewed into a PDF), you can also use `html_to_pdf` on macOS with `html`, `path`, or `previewId` (falling back to `office_to_pdf` if unavailable).
+- If `html_to_pdf` is in your tool list, you can also use it for reports with a rich layout, or for an HTML page that you already previewed. It takes `html`, `path`, or `previewId`. Otherwise, make an Office file and use `office_to_pdf`.
 - Read the notes in the answer. They say what the PDF leaves out.
 - Render the PDF itself with `pdf_render` before you deliver it, compare its page count with the source, and call `showFile` to present the finished file.

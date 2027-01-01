@@ -298,7 +298,7 @@ fn case_difference(b: Bench, case: std.json.Value, wanted: std.json.Value) -> st
             }
             parts_difference(before, Contents.of(ed.deck)?, wanted.get_view("parts") ?? std.json.Value.Null)?
         }
-        .Err(e) => if (error ?? "") == as_in_rust(e.message, case) { "" } else { "It says '${e.message}', and Rust '${error ?? "did it"}'" }
+        .Err(e) => if (error ?? "") == as_in_rust(e.message.replace("only for scatter and bubble charts", "only for scatter charts"), case) { "" } else { "It says '${e.message}', and Rust '${error ?? "did it"}'" }
     }
 }
 

@@ -91,8 +91,26 @@ fn Editor.run_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
         .AddFootnote(o) => {
             let at = e.find_para(o.block)?
             let part = stretch_of(e, at, e.para(at).text, PartSpec { find: o.find.clone() })?
-            e.add_footnote(at, part.end, o.text)?
+            e.add_note(at, part.end, o.text, "footnote")?
             done("added a footnote", e.own_id(at))
+        }
+        .AddEndnote(o) => {
+            let at = e.find_para(o.block)?
+            let part = stretch_of(e, at, e.para(at).text, PartSpec { find: o.find.clone() })?
+            e.add_note(at, part.end, o.text, "endnote")?
+            done("added an endnote", e.own_id(at))
+        }
+        .AddBookmark(o) => {
+            e.warn_untracked("Bookmarks")
+            let at = e.find_para(o.block)?
+            let part = stretch_of(e, at, e.para(at).text, o.part)?
+            e.add_bookmark(at, part, o.name)?
+            done("added the bookmark ${o.name}. Link to it with #${o.name}", e.own_id(at))
+        }
+        .DeleteBookmark(name) => {
+            e.warn_untracked("Bookmarks")
+            e.delete_bookmark(name)?
+            done("deleted the bookmark $name", [])
         }
         .InsertText(o) => {
             let at = e.find_para(o.block)?
@@ -185,6 +203,12 @@ priv fn Editor.run_table_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
             let at = e.find_table(o.table)?
             e.format_table(at, o)?
             done("formatted the table", e.own_id(at))
+        }
+        .FormatRows(o) => {
+            e.warn_untracked("Table settings")
+            let at = e.find_table(o.table)?
+            let count = e.format_rows(at, o)?
+            done("formatted ${count_word(count, "row")}", e.own_id(at))
         }
         .FormatCells(o) => {
             let at = e.find_table(o.table)?

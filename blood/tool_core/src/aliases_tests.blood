@@ -10,3 +10,13 @@ test "aliases for files and skills are independent of object order" {
     assert loose.text_at(aliases("skill", both), "skillName") == .Some("b")
     assert aliases("recallMemory", raw) == raw
 }
+
+test "document tools take the file under the names that other tools have for it" {
+    for (tool, given, wanted) in [
+        ("doc_read", "{\"path\":\"a.docx\"}", "{\"file\":\"a.docx\"}"),
+        ("sheet_edit", "{\"file_path\":\"a.xlsx\",\"output_path\":\"b.xlsx\"}", "{\"file\":\"a.xlsx\",\"output\":\"b.xlsx\"}"),
+        ("slides_create", "{\"file\":\"a.pptx\",\"slides\":[]}", "{\"output\":\"a.pptx\",\"slides\":[]}"),
+        ("pdf_pages", "{\"filePath\":\"a.pdf\",\"path\":\"b.pdf\"}", "{\"file\":\"a.pdf\",\"path\":\"b.pdf\"}"),
+        ("doc_edit", "{\"file\":\"a.docx\",\"path\":\"b.docx\"}", "{\"file\":\"a.docx\",\"path\":\"b.docx\"}"),
+    ] { assert aliases(tool, std.json.Value.parse(given)?).encode() == wanted }
+}

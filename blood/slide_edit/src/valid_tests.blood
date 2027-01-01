@@ -3,7 +3,7 @@
 namespace slide_edit
 
 /// Elements with the names of their children in order. Names with a bar between them share a place.
-priv const ORDERS: [(str, str); 48] = [
+priv const ORDERS: [(str, str); 53] = [
     ("sld", "cSld clrMapOvr transition timing extLst"),
     ("sldLayout", "cSld clrMapOvr transition timing hf extLst"),
     ("sldMaster", "cSld clrMap sldLayoutIdLst transition timing hf txStyles extLst"),
@@ -40,7 +40,7 @@ priv const ORDERS: [(str, str); 48] = [
     ("timing", "tnLst bldLst extLst"),
     ("cTn", "stCondLst endCondLst endSync iterate childTnLst subTnLst"),
     ("chartSpace", "chartData date1904 lang roundedCorners AlternateContent style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst"),
-    ("plotArea", "plotAreaRegion axis layout barChart|bar3DChart|lineChart|line3DChart|areaChart|pieChart|doughnutChart|scatterChart catAx|valAx|dateAx|serAx dTable spPr extLst"),
+    ("plotArea", "plotAreaRegion axis layout barChart|bar3DChart|lineChart|line3DChart|areaChart|pieChart|doughnutChart|scatterChart|bubbleChart|radarChart|stockChart catAx|valAx|dateAx|serAx dTable spPr extLst"),
     ("chartData", "externalData data extLst"),
     ("plotAreaRegion", "plotSurface series extLst"),
     ("series", "tx spPr valueColors valueColorPositions dataPt dataLabels dataId layoutPr axisId extLst"),
@@ -51,7 +51,12 @@ priv const ORDERS: [(str, str); 48] = [
     ("areaChart", "grouping varyColors ser dLbls dropLines axId extLst"),
     ("pieChart", "varyColors ser dLbls firstSliceAng extLst"),
     ("scatterChart", "scatterStyle varyColors ser dLbls axId extLst"),
-    ("ser", "idx order tx spPr invertIfNegative|marker|explosion pictureOptions dPt dLbls trendline errBars cat|xVal val|yVal smooth|shape extLst"),
+    ("bubbleChart", "varyColors ser dLbls bubble3D bubbleScale showNegBubbles sizeRepresents axId extLst"),
+    ("radarChart", "radarStyle varyColors ser dLbls axId extLst"),
+    ("stockChart", "ser dLbls dropLines hiLowLines upDownBars axId extLst"),
+    ("upDownBars", "gapWidth upBars downBars extLst"),
+    ("errBars", "errDir errBarType errValType noEndCap plus minus val spPr extLst"),
+    ("ser", "idx order tx spPr invertIfNegative|marker|explosion pictureOptions dPt dLbls trendline errBars cat|xVal val|yVal smooth|shape|bubbleSize bubble3D extLst"),
 ]
 
 /// The least and the most that attributes may hold, by element and name.

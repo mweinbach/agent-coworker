@@ -1,6 +1,8 @@
 /// `doc_edit`: changes to a Word document by operations, all or nothing, and new documents from blocks or Markdown.
 ///
 /// Different from Rust on purpose:
+/// - Endnotes, bookmarks (also as the target of a link), heights of rows, room inside of cells, and how far headers and footers are from
+///   the edge: `add_endnote`, `add_bookmark`, `delete_bookmark`, `format_rows`, `padding`, `header_distance` and `footer_distance`.
 /// - Text that is written twice for programs that know different things (`mc:AlternateContent` around runs, blocks, rows or cells) can be changed. A change in it leaves only the branch that is shown, as the other one would have the old text. A change beside it keeps both.
 /// - An operation that fails goes back to a version of the document. There are no copies of trees.
 /// - Many tracked edits, or formats, of one paragraph are made with one look at it. Where an edit needs a look of its own, there is a bound on them.

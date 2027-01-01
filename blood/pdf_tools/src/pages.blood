@@ -5,6 +5,7 @@ namespace pdf_tools
 struct Inputs {
     files: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>(),
     total: u64 = 0,
+    lock: NewLock = NewLock {},
 }
 
 fn Inputs.read(s: Inputs, path: str) -> [u8] from { s } fails { tool_core.Error } {

@@ -3,9 +3,9 @@ namespace sheet_drawings
 
 /// The types of chart that can be made here.
 @derive(Copy, Eq, Show)
-pub enum ChartKind { Column, Bar, Line, Area, Pie, Doughnut, Scatter }
+pub enum ChartKind { Column, Bar, Line, Area, Pie, Doughnut, Scatter, Bubble, Radar, Stock }
 
-pub const CHART_KINDS: [str; 7] = ["column", "bar", "line", "area", "pie", "doughnut", "scatter"]
+pub const CHART_KINDS: [str; 10] = ["column", "bar", "line", "area", "pie", "doughnut", "scatter", "bubble", "radar", "stock"]
 
 /// The type with a name of [[CHART_KINDS]].
 pub fn ChartKind.of(name: str) -> Option<ChartKind> {
@@ -17,6 +17,9 @@ pub fn ChartKind.of(name: str) -> Option<ChartKind> {
         "pie" => .Pie
         "doughnut" => .Doughnut
         "scatter" => .Scatter
+        "bubble" => .Bubble
+        "radar" => .Radar
+        "stock" => .Stock
         _ => return .None
     })
 }
@@ -31,10 +34,16 @@ pub fn ChartKind.name(kind: ChartKind) -> str {
         .Pie => "pie"
         .Doughnut => "doughnut"
         .Scatter => "scatter"
+        .Bubble => "bubble"
+        .Radar => "radar"
+        .Stock => "stock"
     }
 }
 
 fn ChartKind.is_round(kind: ChartKind) -> bool { kind == .Pie || kind == .Doughnut }
+
+/// Whether the points stand at numbers and not at labels.
+fn ChartKind.has_number_x(kind: ChartKind) -> bool { kind == .Scatter || kind == .Bubble }
 
 /// The parts of a chart that a caller chose.
 struct NewChart {
@@ -58,7 +67,13 @@ enum SeriesName {
     Text { text: str }
 }
 
-struct NewSeries { name: SeriesName = .Missing, values: str = "", color: Option<str> = .None }
+struct NewSeries {
+    name: SeriesName = .Missing
+    values: str = ""
+    color: Option<str> = .None
+    /// How large the bubbles are.
+    sizes: Option<str> = .None
+}
 
 const TEXT_COLOR: str = "595959"
 const GRID_COLOR: str = "D9D9D9"
@@ -69,6 +84,12 @@ const OTHER_AXIS: str = "222222222"
 fn val(name: str, value: str) -> str { "<c:$name val=\"${quoted(value)}\"/>" }
 
 fn solid(color: str) -> str { "<a:solidFill><a:srgbClr val=\"$color\"/></a:solidFill>" }
+
+/// A fill that shows some of what is behind it.
+fn see_through(fill: str) -> str {
+    let kind = if fill.contains("a:schemeClr") { "schemeClr" } else { "srgbClr" }
+    fill.replace("\"/></a:solidFill>", "\"><a:alpha val=\"70000\"/></a:$kind></a:solidFill>")
+}
 
 fn line_look(color: str) -> str { "<a:ln w=\"9525\" cap=\"rnd\">${solid(color)}<a:round/></a:ln>" }
 
@@ -159,14 +180,31 @@ fn NewChart.series_text(chart: NewChart, index: u64, series: NewSeries, points: 
             out.push("<c:marker>${val("symbol", "circle")}${val("size", "7")}<c:spPr>$color$NO_LINE</c:spPr></c:marker>")
         }
         .Column | .Bar => out.push("<c:spPr>$color</c:spPr>${val("invertIfNegative", "0")}")
+        // Bubbles can lie on each other.
+        .Bubble => out.push("<c:spPr>${see_through(color)}$NO_LINE</c:spPr>${val("invertIfNegative", "0")}")
+        .Radar => {
+            out.push("<c:spPr><a:ln w=\"28575\" cap=\"rnd\">$color<a:round/></a:ln></c:spPr>")
+            out.push("<c:marker>${val("symbol", "circle")}${val("size", "5")}<c:spPr>$color$NO_LINE</c:spPr></c:marker>")
+        }
+        .Stock => {
+            out.push("<c:spPr>$NO_LINE</c:spPr>")
+            // The last one is the price at the end of the day.
+            if index + 1 == chart.series.len() {
+                out.push("<c:marker>${val("symbol", "dash")}${val("size", "7")}<c:spPr>${solid(TEXT_COLOR)}$NO_LINE</c:spPr></c:marker>")
+            } else { out.push("<c:marker>${val("symbol", "none")}</c:marker>") }
+        }
         .Area => out.push("<c:spPr>$color</c:spPr>")
     }
     let is_round = chart.kind.is_round()
     if chart.labels { out.push(label_settings(is_round, if is_round { .None } else { chart.number_format.clone() })) }
-    let is_scatter = chart.kind == .Scatter
+    let is_scatter = chart.kind.has_number_x()
     if chart.categories is .Some(cells) { out.push(data(if is_scatter { "xVal" } else { "cat" }, cells, is_scatter)) }
     out.push(data(if is_scatter { "yVal" } else { "val" }, series.values, true))
-    if is_scatter || chart.kind == .Line { out.push(val("smooth", "0")) }
+    if chart.kind == .Bubble {
+        if series.sizes is .Some(cells) { out.push(data("bubbleSize", cells, true)) }
+        out.push(val("bubble3D", "0"))
+    }
+    if chart.kind == .Scatter || chart.kind == .Line || chart.kind == .Stock { out.push(val("smooth", "0")) }
     out.push("</c:ser>")
     out
 }
@@ -180,6 +218,9 @@ fn ChartKind.plot_name(kind: ChartKind) -> str {
         .Pie => "pieChart"
         .Doughnut => "doughnutChart"
         .Scatter => "scatterChart"
+        .Bubble => "bubbleChart"
+        .Radar => "radarChart"
+        .Stock => "stockChart"
     }
 }
 
@@ -193,9 +234,10 @@ fn NewChart.plot_text(chart: NewChart, points: u64) -> str {
         }
         .Line | .Area => out.push(val("grouping", if chart.stacked { "stacked" } else { "standard" }))
         .Scatter => out.push(val("scatterStyle", if chart.series.is_empty() { "marker" } else { "lineMarker" }))
-        .Pie | .Doughnut => {}
+        .Radar => out.push(val("radarStyle", "marker"))
+        .Pie | .Doughnut | .Bubble | .Stock => {}
     }
-    out.push(val("varyColors", bit(chart.kind.is_round())))
+    if chart.kind != .Stock { out.push(val("varyColors", bit(chart.kind.is_round()))) }
     for i in 0..chart.series.len() { out.push(chart.series_text(i, chart.series[i], points)) }
     match chart.kind {
         .Column | .Bar => {
@@ -206,7 +248,17 @@ fn NewChart.plot_text(chart: NewChart, points: u64) -> str {
         .Line => out.push(val("marker", bit(!chart.series.is_empty())))
         .Pie => out.push(val("firstSliceAng", "0"))
         .Doughnut => out.push("${val("firstSliceAng", "0")}${val("holeSize", "60")}")
-        .Area | .Scatter => {}
+        .Bubble => out.push("${val("bubbleScale", "60")}${val("showNegBubbles", "0")}")
+        .Stock => {
+            out.push("<c:hiLowLines><c:spPr>${line_look(TEXT_COLOR)}</c:spPr></c:hiLowLines>")
+            // With the price at the start, a box shows whether it went up or down.
+            if chart.series.len() == 4 {
+                let up = "<c:upBars><c:spPr>${solid("FFFFFF")}${line_look(TEXT_COLOR)}</c:spPr></c:upBars>"
+                let down = "<c:downBars><c:spPr>${solid(TEXT_COLOR)}${line_look(TEXT_COLOR)}</c:spPr></c:downBars>"
+                out.push("<c:upDownBars>${val("gapWidth", "150")}$up$down</c:upDownBars>")
+            }
+        }
+        .Area | .Scatter | .Radar => {}
     }
     if !chart.kind.is_round() { out.push("${val("axId", FIRST_AXIS)}${val("axId", OTHER_AXIS)}") }
     out.push("</c:$name>")
@@ -216,26 +268,26 @@ fn NewChart.plot_text(chart: NewChart, points: u64) -> str {
 /// The axis with the labels when it is the first one, and else the one with the values.
 fn NewChart.axis_text(chart: NewChart, first: bool) -> str {
     let is_bar = chart.kind == .Bar
-    let is_values = !first || chart.kind == .Scatter
+    let is_values = !first || chart.kind.has_number_x()
     let place = if first != is_bar { "b" } else { "l" }
     let name = if is_values { "valAx" } else { "catAx" }
     let out = "<c:$name>${val("axId", if first { FIRST_AXIS } else { OTHER_AXIS })}"
     // Bars read from the top, in the order of the rows.
     out.push("<c:scaling>${val("orientation", if first && is_bar { "maxMin" } else { "minMax" })}</c:scaling>")
     out.push("${val("delete", "0")}${val("axPos", place)}")
-    if !first { out.push(gridlines("majorGridlines")) }
+    if !first || chart.kind == .Radar { out.push(gridlines("majorGridlines")) }
     let words = if first { chart.x_title.clone() } else { chart.y_title.clone() }
     if words is .Some(text) { out.push(title(text, axis_title(place == "l"))) }
     let format: Option<str> = if first { .None } else { chart.number_format.clone() }
     out.push(number_format(format ?? "General", format.is_none()))
-    out.push("${val("majorTickMark", "none")}${val("minorTickMark", "none")}${val("tickLblPos", if first { "low" } else { "nextTo" })}")
+    out.push("${val("majorTickMark", "none")}${val("minorTickMark", "none")}${val("tickLblPos", if first && chart.kind != .Radar { "low" } else { "nextTo" })}")
     out.push("<c:spPr>${if first { line_look("BFBFBF") } else { NO_LINE.clone() }}</c:spPr>")
     out.push(small_text())
     out.push(val("crossAx", if first { OTHER_AXIS } else { FIRST_AXIS }))
     // With bars from the top, the values would go to the top edge as well.
     out.push(val("crosses", if !first && is_bar { "max" } else { "autoZero" }))
     if is_values {
-        out.push(val("crossBetween", if chart.kind == .Scatter || chart.kind == .Area { "midCat" } else { "between" }))
+        out.push(val("crossBetween", if chart.kind.has_number_x() || chart.kind == .Area { "midCat" } else { "between" }))
     } else {
         out.push("${val("auto", "1")}${val("lblAlgn", "ctr")}${val("lblOffset", "100")}${val("noMultiLvlLbl", "0")}")
     }

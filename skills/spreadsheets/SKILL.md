@@ -66,7 +66,11 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 | Pivot tables | `create_pivot`, `change_pivot`, `refresh_pivot`, `delete_pivot`, `add_slicer`, `slice`, `change_slicer` |
 | Charts, shapes, and printing | `add_chart`, `change_chart`, `format_chart` (axes, series, labels, trendlines), `add_picture`, `add_shape`, `change_shape`, `copy_drawing` (also from another workbook), `place_drawing`, `delete_drawing`, `page_setup` |
 
-[references/operations.md](references/operations.md) has an example of each.
+Read the page you need before the first `sheet_edit` call of that kind:
+
+- [references/operations.md](references/operations.md) has an example of each operation.
+- [references/charts.md](references/charts.md): which chart to choose, and every part of a chart that can change, with recipes such as a line on a second axis.
+- [references/more-operations.md](references/more-operations.md): rows of a table, cell styles, color rules, circular formulas, recipes for models and messy data, and what to do about `#REF!` and other errors.
 
 - Operations run in order, so later ones see rows that earlier ones inserted. When one fails, the file stays as it was.
 - Inserting and deleting moves formulas, charts, names, and formats along. So does `move`. Never move cells by writing them again.
@@ -74,7 +78,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 - A pivot table shows its data as it was at the last refresh. Call `refresh_pivot` after you change that data. Never write into its cells: change its fields instead. `sheet_read` names its fields, and the formula `GETPIVOTDATA` reads one of its values.
 - `fields` in `change_pivot` also filters: by date (`{"by": "date", "is": "this_month"}`), label, value, or top 10. Dates such as "this month" follow today's date, and are worked out again at each refresh.
 - A pivot table that would cover other cells is refused. Give it another place, and use `"overwrite": true` only when those cells are not needed.
-- Protection keeps people in Excel from changing cells. Your operations still work on a protected sheet, so ask the user before you change one. Never take protection away unless the user asked for it.
+- Protection says what people may change. In this app, operations may be refused on a protected sheet, or may still work. Either way, ask the user before you change what is protected. Never take protection away unless the user asked for it.
 - Formulas that this app cannot calculate, or that take too much work, keep their last value until Excel opens the file. The answer names them. Tell the user.
 - CSV and TSV files take values only. Save as `.xlsx` for formats, formulas that stay, or several sheets.
 
@@ -108,6 +112,7 @@ Your tools may have more fields than the examples on this page. Look at their in
 - `json_file` in `sheet_edit` and `sheet_create` is the path of a JSON file with the operations or sheets. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.
 - `as: "json"` in `sheet_read` gives numbers, texts, dates, and formulas as data, and `save_to` puts them into a new JSON file for a script.
 - `check: true` in `sheet_read` looks at the whole workbook: errors, values in the file that are out of date, formulas and numbers unlike their neighbors, numbers stored as text, and color rules that never match. Run it before you hand a workbook over, also when a script made it.
+- An error about a field or value lists the right ones. Correct the call from it, and do not try another name.
 - `inputs` in `sheet_read` answers a what-if question, such as `{"Inputs!B4": 0.08}`, and saves nothing.
 - `overview: true` in `sheet_render` shows up to 96 pages small, 12 on a picture.
 

@@ -14,6 +14,30 @@ fn needed_color(text: str) -> str fails { Error } {
     color_text(color)
 }
 
+/// The names that a theme has for its colors, and how a file writes them.
+const THEME_NAMES: [(str, str); 10] = [
+    ("text1", "tx1"), ("text2", "tx2"), ("background1", "bg1"), ("background2", "bg2"), ("accent1", "accent1"), ("accent2", "accent2"),
+    ("accent3", "accent3"), ("accent4", "accent4"), ("accent5", "accent5"), ("accent6", "accent6"),
+]
+
+/// A fill with one color: `#1F4E78`, a color of the theme such as `accent1`, or a shade of one such as `accent1 lighter 40%`. One of
+/// the theme follows it when the theme changes.
+fn color_fill(text: str) -> str fails { Error } {
+    let words: Vec<str> = []
+    for word in text.split(" ") { if !word.trim().is_empty() { words.push(word.trim().clone()) } }
+    let own = ""
+    if !words.is_empty() { for (name, file) in THEME_NAMES { if name == words[0] { own = "$file" } } }
+    if own == "" { return solid(needed_color(text)?) }
+    if words.len() == 1 { return "<a:solidFill><a:schemeClr val=\"$own\"/></a:solidFill>" }
+    let wrong = "\"$text\" is not a color. Write a shade like \"accent1 lighter 40%\" or \"accent2 darker 25%\"."
+    if words.len() != 3 || !is_one_of(words[1], ["lighter", "darker"]) { fail error(wrong) }
+    let share = std.num.parse_f64(words[2].replace("%", "")) catch { std.Malformed { .. } => fail error(wrong) }
+    if !(share >= 0.0 && share <= 100.0) { fail error(wrong) }
+    let off = std.f64.round(share * 1000.0).to_u64()
+    let more = if words[1] == "lighter" { "<a:lumOff val=\"$off\"/>" } else { "" }
+    "<a:solidFill><a:schemeClr val=\"$own\"><a:lumMod val=\"${100_000 - off}\"/>$more</a:schemeClr></a:solidFill>"
+}
+
 /// `1F4E78`. Charts and shapes write how much of it can be seen elsewhere.
 fn color_text(color: drawing.Color) -> str {
     let text = sheet_parts.to_hex(color)

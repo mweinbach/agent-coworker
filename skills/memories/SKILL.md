@@ -18,10 +18,26 @@ Use the conversation to resolve routine details and carry out the requested mana
 5. Use memory types consistently: `feedback` for user preferences or corrections, `project` for workspace-specific implementation context, and `note` for durable general context.
 6. After any unavoidable manual memory file repair, run `manageMemory` action `refresh_index`.
 
+## Calls
+
+```text
+manageMemory {"action": "list"}
+manageMemory {"action": "read", "slug": "report-format"}
+manageMemory {"action": "create", "name": "Report format", "type": "feedback", "description": "Reports are Word files with a one-page summary first", "body": "The user wants reports as Word files, with a summary of one page first."}
+manageMemory {"action": "edit", "slug": "report-format", "body": "The user wants reports as PDF files, with a summary of one page first."}
+manageMemory {"action": "delete", "slug": "report-format"}
+manageMemory {"action": "refresh_index"}
+```
+
+- `slug` is the stable id of a memory, as `list` shows it. `edit` needs it. A `name` in an `edit` renames the memory, and fields that you leave out stay.
+- `body` replaces the whole text. To add a line, read the memory and send the old text with the new line.
+- `description` is one line that says what the memory is about. It is what a later chat sees first, so name the subject and the fact.
+- When your tool has `scope`, `workspace` (the default) is for this project, and `global` for what holds everywhere, such as how the user likes to be answered.
+
 ## Boundaries
 
 - Use `manageMemory` for list/read/create/edit/refresh. Do not hand-write Markdown memory files when the tool is available.
-- Writes always go to the active memory folder for this chat or workspace.
+- Writes go to the active memory folder for this chat or workspace, unless you pass another `scope`.
 - `(chats)` may appear as shared readable context from project workspaces, but do not try to write to it unless it is the active folder.
-- Do not delete memories from this skill. Use the app or admin memory controls for deletion.
-- If `manageMemory` is unavailable, advanced memory may be disabled. Use the legacy `memory` tool only when it is present.
+- Delete a memory only when the user asks to forget or remove it, and only that one. Read it first, and say which one you deleted. When a fact has changed, edit the memory instead. If your tool has no `delete`, the user can do it in the app.
+- If `manageMemory` is unavailable, advanced memory may be disabled. Use the legacy `memory` tool only when it is present: `memory {"action": "write", "key": "report-format", "content": "Reports are Word files."}`, with `read`, `search` (`query`), and `delete` besides.

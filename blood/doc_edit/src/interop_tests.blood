@@ -263,8 +263,8 @@ fn differing_errors() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError
             let text = ""
             for o in edited.outcomes { text.push("${o.summary} ${std.text.join(o.blocks, " ")}\n") }
             text
-        // Rust has no operations for restrictions and forms.
-        } catch { Error { message, .. } => "${message.replace(" `fill_in`, `restrict_editing`, `stop_restricting`,", "")}\n" }
+        // Rust has no operations for restrictions, forms, endnotes, rows, and bookmarks, and no padding or distances of headers.
+        } catch { Error { message, .. } => "${message.replace(" `fill_in`, `restrict_editing`, `stop_restricting`, `add_endnote`, `format_rows`, `add_bookmark`, `delete_bookmark`,", "").replace(", `padding`", "").replace(", `header_distance`, `footer_distance`", "")}\n" }
         if made != wanted { out.push("${ops.encode()}\nmade:   ${made}wanted: $wanted\n") }
     }
     out

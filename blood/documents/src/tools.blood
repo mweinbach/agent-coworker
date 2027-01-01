@@ -114,12 +114,15 @@ priv fn paragraph_format() -> str {
     ]), "")
 }
 
+priv const PADDING: str = r#"{"type":["number","array"],"items":{"type":"number"},"description":"Points between the sides of cells and their text: one number, or [top, right, bottom, left]."}"#
+
 priv fn cell_look() -> str {
     members([
         ("fill", COLOR),
         ("align", align_schema("Alignment of the text.")),
         ("vertical_align", choice_of("", ["top", "center", "bottom"])),
         ("border", border_schema("All four sides when left out.")),
+        ("padding", PADDING),
         ("text_format", r#"{"type":"object","description":"Formatting for all text in the cell, with the fields of runs except text."}"#),
     ])
 }
@@ -148,6 +151,8 @@ priv fn page_schema() -> str {
         ("columns", r#"{"type":"integer","minimum":1,"maximum":12,"description":"Columns of text."}"#),
         ("column_gap", points.clone()),
         ("first_page_number", r#"{"type":"integer"}"#),
+        ("header_distance", r#"{"type":"number","description":"From the top of the paper to the header, in points."}"#),
+        ("footer_distance", r#"{"type":"number","description":"From the bottom of the paper to the footer, in points."}"#),
     ]), "")
 }
 
@@ -187,7 +192,7 @@ priv fn block_schema() -> str {
 }
 
 /// What each operation takes. `?` means optional.
-priv const OP_FIELDS: str = "Fields of each (? means optional). insert: blocks or markdown, equations?, and one of after, before, at. delete: block, to?. move: block, to?, and after or before. replace: block, to?, blocks or markdown, equations?. set_text: block, text or runs, equations?. replace_text: find, replace, block?, to?, match_case?, whole_word?, regex?, expect?; also finds letters in equations, unless regex or whole_word is set. format_text: block, to?, find? or start? and end?, text_format. format_paragraph: block, to?, paragraph_format. set_list: block, to?, kind, level?, start?. define_style: name, based_on?, next?, text_format?, paragraph_format?. set_cells: table, cells. insert_rows: table, after_row, rows or count. delete_rows: table, row, count?. insert_columns: table, after_column, columns or count. delete_columns: table, column, count?. format_table: table, style?, widths?, align?, header?, banded?, border?. format_cells: table, row?, column?, row_count?, column_count?, cell_format. merge_cells: table, row, column, row_count, column_count. unmerge_cells: table, row, column. format_image: image, width?, height?, alt?, path?. delete_image: image. page_setup: page, section?. set_header and set_footer: content?, pages?, section?. update_table_of_contents: nothing. add_comment: block, text, find? or start? and end?. reply_comment: comment, text. resolve_comment: comment, resolved?. delete_comment: comment. accept_changes and reject_changes: changes?, author?. add_footnote: block, text, find?. set_properties: title?, author?, subject?, keywords?. insert_text: block, offset, text, text_format?. delete_text: block, start, end. split_block: block, offset. join_blocks: block (with the one after it). fill_in (a field of a form, listed by doc_read): field, value. restrict_editing: edit?, formatting?, password?, current_password?. stop_restricting: password?."
+priv const OP_FIELDS: str = "Fields of each (? means optional). insert: blocks or markdown, equations?, and one of after, before, at. delete: block, to?. move: block, to?, and after or before. replace: block, to?, blocks or markdown, equations?. set_text: block, text or runs, equations?. replace_text: find, replace, block?, to?, match_case?, whole_word?, regex?, expect?; also finds letters in equations, unless regex or whole_word is set. format_text: block, to?, find? or start? and end?, text_format. format_paragraph: block, to?, paragraph_format. set_list: block, to?, kind, level?, start?. define_style: name, based_on?, next?, text_format?, paragraph_format?. set_cells: table, cells. insert_rows: table, after_row, rows or count. delete_rows: table, row, count?. insert_columns: table, after_column, columns or count. delete_columns: table, column, count?. format_table: table, style?, widths?, align?, header?, banded?, border?, padding?. format_rows: table, row?, row_count?, height?, exact?, keep_together?. format_cells: table, row?, column?, row_count?, column_count?, cell_format. merge_cells: table, row, column, row_count, column_count. unmerge_cells: table, row, column. format_image: image, width?, height?, alt?, path?. delete_image: image. page_setup: page, section?. set_header and set_footer: content?, pages?, section?. update_table_of_contents: nothing. add_comment: block, text, find? or start? and end?. reply_comment: comment, text. resolve_comment: comment, resolved?. delete_comment: comment. accept_changes and reject_changes: changes?, author?. add_footnote and add_endnote: block, text, find?. add_bookmark: block, name, find? or start? and end?; link to it with #name. delete_bookmark: name. set_properties: title?, author?, subject?, keywords?. insert_text: block, offset, text, text_format?. delete_text: block, start, end. split_block: block, offset. join_blocks: block (with the one after it). fill_in (a field of a form, listed by doc_read): field, value. restrict_editing: edit?, formatting?, password?, current_password?. stop_restricting: password?."
 
 /// One flat object, so that a wrong field gets an error that names it. Every field means the same in each operation that takes it.
 priv fn operation_schema() -> str {
@@ -217,7 +222,7 @@ priv fn operation_schema() -> str {
         ("paragraph_format", r#"{"type":"object","description":"Paragraph settings, with the fields of paragraph_format in blocks."}"#),
         ("kind", choice_of("", ["bullet", "number", "none"])),
         ("level", whole_schema("List level; 0 is the outermost.")),
-        ("name", words_schema("Name of the style.")),
+        ("name", words_schema("Name of the style, or of the bookmark.")),
         ("based_on", words_schema("Style to start from.")),
         ("next", words_schema("Style of the paragraph that follows.")),
     ])
@@ -240,6 +245,9 @@ priv fn operation_schema() -> str {
         ("header", switch("The first row repeats on every page.")),
         ("banded", switch("Shade every other row, if the style does.")),
         ("border", border_schema("All sides and inside lines when left out.")),
+        ("padding", PADDING),
+        ("exact", switch("format_rows: keep the height even when the text needs more.")),
+        ("keep_together", switch("format_rows: a row stays on one page.")),
     ])
     let rest = members([
         ("image", words_schema("Id of a picture, such as 1A2B3C4D#1, from doc_read.")),
@@ -288,7 +296,7 @@ priv fn read_tool() -> Tool {
 priv fn edit_tool() -> Tool {
     Tool {
         name: "doc_edit"
-        description: "Edit a Word document (.docx, .docm; $OTHER_FILES are saved as a new .docx): change, insert, move, or delete paragraphs, headings, lists, tables, and pictures; equations as LaTeX; find and replace, also in equations; formatting and styles; page setup, headers, footers, and page numbers; table of contents; footnotes; fields of forms; comments; and tracked changes (make, accept, reject). Get block ids from doc_read first. Operations run in order, and nothing is saved if one fails. Everything else in the file stays as it was. Check the result with doc_render."
+        description: "Edit a Word document (.docx, .docm; $OTHER_FILES are saved as a new .docx): change, insert, move, or delete paragraphs, headings, lists, tables, and pictures; equations as LaTeX; find and replace, also in equations; formatting and styles; page setup, headers, footers, and page numbers; table of contents; footnotes, endnotes, and bookmarks; fields of forms; comments; and tracked changes (make, accept, reject). Get block ids from doc_read first. Operations run in order, and nothing is saved if one fails. Everything else in the file stays as it was. Check the result with doc_render."
         input: shape_of("", members([
             ("file", words_schema("Path to the document.")),
             ("output", words_schema("Path for the edited copy. It must not exist yet. Pass this or in_place. For a file that is not .docx or .docm, pass this with a name that ends in .docx, or in .docm to keep the macros of a .doc.")),

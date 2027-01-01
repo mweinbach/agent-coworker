@@ -120,6 +120,9 @@ fn Book.on_state(d: Book, widget: u64) -> str {
     if d.objects[normal].kind == .Dict {
         for key in d.objects[normal].entries.keys_cloned() { if key != "Off" { return key.clone() } }
     }
+    // A new button isn't drawn yet.
+    let wanted = d.tag(widget, "CoworkOn")
+    if !wanted.is_empty() { return wanted }
     "Yes"
 }
 

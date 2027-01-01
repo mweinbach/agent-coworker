@@ -59,6 +59,11 @@ priv fn usual_value(entry: std.json.Value, name: str) -> Option<str> {
     .None
 }
 
+/// The model that new chats begin with: [[AUTO]], or the router where the list has only that.
+pub fn usual_model(models: Vec<Model>) -> str {
+    if !models.any({ m => m.id == AUTO }) && models.any({ m => m.id == "auto-smart" }) { "auto-smart" } else { AUTO.clone() }
+}
+
 /// Whether asking for `model` needs the list of models first.
 pub fn needs_list(model: str) -> bool { model != AUTO && model != "" }
 

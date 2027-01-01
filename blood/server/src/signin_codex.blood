@@ -12,11 +12,15 @@ pub linear struct PendingProviderLogin {
 
 pub shareable service ProviderLogins {
     fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin>;
-    fn exchange_grok(move next: Option<PendingGrokLogin>) -> Option<PendingGrokLogin>;
-    fn grok_pending(owner: str) -> bool;
-    /// Each sign-in and sign-out of Grok Build begins a new round. Only the latest may save its key.
+    /// Each sign-in and sign-out of Grok Build begins a new round, which closes the login that waits. Only the latest
+    /// round may keep its login or save its key.
     fn next_grok_round() -> u64;
     fn grok_round() -> u64;
+    /// Keeps `next` if its round is the latest. Otherwise closes it and answers false.
+    fn keep_grok(move next: PendingGrokLogin) -> bool;
+    /// Takes the login that waits for `owner`. One of somebody else stays.
+    fn take_grok(owner: str) -> Option<PendingGrokLogin>;
+    fn grok_pending(owner: str) -> bool;
     fn installer() -> Option<agent_runtimes.Setup>;
     fn claim() -> bool;
     fn release();
@@ -40,16 +44,25 @@ pub layer KeptProviderLogins(system: Option<agent_runtimes.Setup>): ProviderLogi
     let signed: std.sync.Mutex<sign_in.Logins> = std.sync.Mutex.new(sign_in.Logins {})
     let editing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     defer finish_pending(move current)
-    let grok: std.sync.Mutex<Option<PendingGrokLogin>> = std.sync.Mutex.new(.None)
-    let round: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let grok: std.sync.Mutex<GrokSlot> = std.sync.Mutex.new(GrokSlot { waiting: .None, round: 0 })
     defer finish_grok(move grok)
 
-    fn exchange_grok(move next: Option<PendingGrokLogin>) -> Option<PendingGrokLogin> {
-        grok.with { mut old => std.mem.replace(mut old, move next) }
+    fn next_grok_round() -> u64 {
+        let (round, old) = grok.with { mut g =>
+            g.round += 1
+            (g.round, std.mem.replace(mut g.waiting, .None))
+        }
+        close_grok(move old)
+        round
     }
-    fn grok_pending(owner: str) -> bool { grok.with { mut one => one is .Some(p) && p.owner == owner } }
-    fn next_grok_round() -> u64 { round.with { mut n => { n += 1; n } } }
-    fn grok_round() -> u64 { round.with { mut n => n } }
+    fn grok_round() -> u64 { grok.with { mut g => g.round } }
+    fn keep_grok(move next: PendingGrokLogin) -> bool {
+        let (kept, old) = grok.with { mut g => keep_grok_locked(mut g, move next) }
+        close_grok(move old)
+        kept
+    }
+    fn take_grok(owner: str) -> Option<PendingGrokLogin> { grok.with { mut g => take_grok_locked(mut g, owner) } }
+    fn grok_pending(owner: str) -> bool { grok.with { mut g => g.waiting is .Some(p) && p.owner == owner } }
 
     fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin> {
         current.with { mut old => std.mem.replace(mut old, move next) }
@@ -219,7 +232,8 @@ fn logout(
     let gone = providers.disconnect(paths, specs, provider, [], codex, id) catch { _ => fail provider_failed() }
     if !gone.event.ok { gone.event.message = "Could not finish signing out. Check the provider's own settings." }
     else if provider == .ClaudeSdk { gone.event.message = "Disconnected. Only Claude Code itself can sign out its own account." }
-    else if !gone.left_over.is_empty() { gone.event.message = "Disconnected. Some saved provider preferences could not be removed." }
+    // Grok Build's own message says this too, and where to revoke its key.
+    else if !gone.left_over.is_empty() && provider != .GrokBuild { gone.event.message = "Disconnected. Some saved provider preferences could not be removed." }
     protocol.ProviderAuthResult { event: gone.event }
 }
 

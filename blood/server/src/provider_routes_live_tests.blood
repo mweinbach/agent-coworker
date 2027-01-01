@@ -755,6 +755,7 @@ test "Grok Build signs in, lists its models and signs out without showing its ke
             let login = r#"{"provider":"grok-build","methodId":"oauth_cli"}"#
             assert (try setting(home, "auth/authorize", login)).is_err()
             let .Some(programs) = launched_program(.GrokBuild, "/bin/sh", ["-c", GROK_BRIDGE.clone()], home.root, "1", std.sys.EnvMap.empty()) else { assert false; return }
+            let .Some(how) = programs.grok.clone() else { assert false; return }
             home.profile = .Some(harness.Profile { paths: .Some(paths.clone()), programs, enabled: [.GrokBuild] })
             bind_program_workspace(mut home)
             assert home.profile is .Some(p) && p.programs.grok is .Some(g) && g.cwd == home.cwd
@@ -784,6 +785,24 @@ test "Grok Build signs in, lists its models and signs out without showing its ke
             let .ProviderAuthLogout(out) = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)? else { assert false; return }
             assert out.event.ok && (try setting(home, "auth/callback", login)).is_err()
             assert config.read_connections(paths)?.api_key(.GrokBuild).is_none()
+
+            // A login from an earlier round neither replaces a newer one nor comes back.
+            let stale = ProviderLogins.next_grok_round()
+            let latest = ProviderLogins.next_grok_round()
+            assert ProviderLogins.keep_grok(PendingGrokLogin { owner: "new", began_ns: 0, round: latest, login: providers.GrokLogin.start(how)? })
+            assert !ProviderLogins.keep_grok(PendingGrokLogin { owner: "old", began_ns: 0, round: stale, login: providers.GrokLogin.start(how)? })
+            assert ProviderLogins.grok_pending("new") && !ProviderLogins.grok_pending("old")
+            let taken = ProviderLogins.take_grok("old")
+            let none = taken.is_none()
+            close_grok(taken)
+            assert none && ProviderLogins.grok_pending("new")
+            drop_grok_login()
+            assert !ProviderLogins.grok_pending("new")
+
+            std.sys.Fs.make_dir_all(paths.config)?
+            std.sys.write_text(config.join(paths.config, "config.json"), "{")?
+            let .ProviderAuthLogout(partly) = setting(home, "auth/logout", r#"{"provider":"grok-build"}"#)? else { assert false; return }
+            assert partly.event.ok && partly.event.message.contains("could not be removed") && partly.event.message.contains("https://grok.com/dashboard/api-keys")
         }
     }
 }

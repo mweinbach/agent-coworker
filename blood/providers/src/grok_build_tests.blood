@@ -254,6 +254,13 @@ test "signing in to Grok Build saves its key, lists its models, and signing out 
 
         // A key that the user typed works the same.
         assert d.save(.GrokBuild, "api_key", GROK_KEY)?.ok && programs_to_ask(l.sources("")?, ask) == [.GrokBuild]
+
+        // What can't be removed doesn't hide where the key is revoked.
+        std.sys.Fs.make_dir_all(d.paths.config)?
+        std.sys.write_text(config.join(d.paths.config, "config.json"), "{")?
+        let partly = disconnect(d.paths, d.specs, .GrokBuild, [], .None, "s")?
+        assert partly.event.ok && !partly.left_over.is_empty()
+        assert partly.event.message.contains("could not be removed") && partly.event.message.contains("https://grok.com/dashboard/api-keys")
     }
 }
 

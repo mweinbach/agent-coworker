@@ -151,8 +151,10 @@ fn list_grok(how: GrokBuild, key: str) -> Vec<config.CachedModel> needs { std.sy
         }
     }
     let out: Vec<config.CachedModel> = []
-    for m in grok_build.models_of(answer) {
-        out.push(model_catalog.grok_model(m.id, m.name, m.description, m.efforts, m.effort))
+    let models = grok_build.models_of(answer)
+    let usual = grok_build.usual_model(models)
+    for m in models {
+        out.push(model_catalog.grok_model(m.id, m.name, m.description, m.efforts, m.effort, m.id == usual))
     }
     out
 }

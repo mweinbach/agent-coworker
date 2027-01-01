@@ -82,6 +82,13 @@ test "models keep their efforts and get the default parameters" {
     assert selection(request, .Null).encode() == r#"{"id":"auto"}"#
 }
 
+test "the usual model is auto, and the router only without it" {
+    let both = models_of(json(r#"{"models":[{"id":"auto-smart"},{"id":"default"}]}"#))
+    assert usual_model(both) == "auto"
+    assert usual_model(models_of(json(r#"{"models":[{"id":"grok-9"},{"id":"auto-smart"}]}"#))) == "auto-smart"
+    assert usual_model(models_of(json(r#"{"models":[{"id":"grok-9"}]}"#))) == "auto"
+}
+
 test "a later turn goes on with the same agent" {
     let request = a_request()
     let first = text_of(message(request, instructions(request), .None))

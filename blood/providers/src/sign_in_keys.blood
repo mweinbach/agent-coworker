@@ -126,7 +126,8 @@ pub fn disconnect(
     if provider == .GrokBuild {
         let dir = agent_runtimes.grok_build_home(paths.root)
         if is_there(dir) && (try std.sys.Fs.remove_tree(dir)).is_err() { left_over.push("${dir} can't be removed") }
-        result = .Ok((.None, "Signed out of Grok Build on this computer. To revoke its key, delete it at ${GROK_KEYS_PAGE}."))
+        let rest = if left_over.is_empty() { "" } else { " Some of its saved data could not be removed." }
+        result = .Ok((.None, "Signed out of Grok Build on this computer.${rest} To revoke its key, delete it at ${GROK_KEYS_PAGE}."))
     }
     Disconnected { event: auth_result(session_id, provider, "logout", result), left_over }
 }

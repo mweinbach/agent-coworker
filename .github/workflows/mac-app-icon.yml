@@ -23,7 +23,7 @@ concurrency:
 jobs:
   compile:
     name: Compile
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - name: Checkout

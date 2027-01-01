@@ -181,7 +181,7 @@ describe("main CI workflow", () => {
     );
     expect(macJobs).toContain("cargo build --workspace --bin cowork-server --bin cowork");
     expect(macWorkflow).toContain("name: macOS ARM64 smoke");
-    expect(macWorkflow).toContain("runs-on: macos-15");
+    expect(macWorkflow).toContain("runs-on: xcode-27");
     expect(macWorkflow).toContain("- name: macOS runtime and resource smoke");
     expect(macWorkflow).toContain("test/cli-entrypoint.test.ts");
     expect(macWorkflow).toContain("test/build-desktop-resources.test.ts");
@@ -194,7 +194,7 @@ describe("main CI workflow", () => {
       expect(settings["cancel-in-progress"]).toBe("${{ github.ref != 'refs/heads/main' }}");
       expect(settings.group).toContain("${{ github.workflow }}-${{ github.ref }}");
     }
-    expect(workflow).not.toContain("macos-15");
+    expect(workflow).not.toContain("xcode-27");
   });
 
   test("runs the mobile install, typecheck, autolinking, and dual-platform export lane", () => {

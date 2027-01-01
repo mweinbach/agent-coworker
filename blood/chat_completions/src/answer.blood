@@ -31,6 +31,9 @@ pub struct AnswerReader {
     priv stretches: u64 = 0,
     priv thinking_field: Option<str> = .None,
     priv details: Vec<std.json.Value> = [],
+    /// Growing `text`/`summary` for each `details` entry, written back in [[flush_details]].
+    priv detail_fields: Vec<str> = [],
+    priv detail_bodies: Vec<str> = [],
     priv texts: Vec<str> = [],
     priv text_is_open: bool = false,
     priv calls: Vec<ToolCall> = [],
@@ -119,6 +122,7 @@ pub impl inference.AnswerReader for AnswerReader {
                 }
             })
         }
+        r.flush_details()
         let meta = inference.ProviderMeta { openai_response_id: r.response_id.clone() }
         if r.details.len() > 0 { meta.extra.insert(REASONING_DETAILS_KEY.clone(), loose.list(r.details)) }
         inference.StepResult {
@@ -241,26 +245,72 @@ priv fn detail_field(d: std.json.Value) -> Option<str> {
 }
 
 /// Adds an entry of `reasoning_details` to what goes back on the next call. Text that comes in pieces
-/// becomes one entry.
+/// becomes one entry. Growing text lives in `detail_bodies` so each chunk can `str.push` instead of
+/// rebuilding the JSON object and concatenating from scratch.
 priv fn AnswerReader.keep_detail(mut r: AnswerReader, d: std.json.Value) {
     let .Some(field) = detail_field(d) else {
         let again = loose.value_at(d, "id").is_some() && r.last_like(d, .Some("data")).is_some()
-        if !again { r.details.push(d.clone()) }
+        if !again { r.push_detail(d.clone(), "", "") }
         return
     }
     let at = r.last_like(d, .None)
     // Without an index or an id, it can only go on with the last one.
     if d.get_view("index") is .None && d.get_view("id") is .None && (at ?? 0) + 1 != r.details.len() { at = .None }
     let .Some(i) = at else {
-        r.details.push(d.clone())
+        r.start_detail(d, field)
         return
     }
-    let all = config_core.object_of(r.details[i]) ?? Map.new()
-    for (key, value) in (config_core.object_of(d) ?? Map.new()).entries() {
-        if key == field { if value.as_str() is .Some(more) { all.insert(key.clone(), loose.text("${config_core.text_at(all, key) ?? ""}${more}")) } }
-        else if !value.is_null() { all.insert(key.clone(), value.clone()) }
+    if loose.text_at(d, field) is .Some(more) {
+        let body = std.mem.replace(mut r.detail_bodies[i], "")
+        body.push(more)
+        r.detail_bodies[i] = body
     }
+    r.merge_detail_keys(i, d)
+}
+
+priv fn AnswerReader.push_detail(mut r: AnswerReader, move d: std.json.Value, move field: str, move body: str) {
+    r.details.push(d)
+    r.detail_fields.push(field)
+    r.detail_bodies.push(body)
+}
+
+priv fn AnswerReader.start_detail(mut r: AnswerReader, d: std.json.Value, field: str) {
+    let .Some(m) = config_core.object_of(d) else {
+        r.push_detail(d.clone(), field.clone(), "")
+        return
+    }
+    let body = (config_core.text_at(m, field) ?? "").clone()
+    m.insert(field.clone(), std.json.Value.Str { value: "" })
+    r.push_detail(config_core.object_value(m), field.clone(), body)
+}
+
+/// Later chunks may add `signature` and the like. Type, index, and the growing text field are already stored.
+priv fn AnswerReader.merge_detail_keys(mut r: AnswerReader, i: u64, d: std.json.Value) {
+    let incoming = config_core.object_of(d) ?? Map.new()
+    let field = r.detail_fields[i]
+    let extra: Map<str, std.json.Value> = Map.new()
+    for (key, value) in incoming.entries() {
+        if key == field || key == "type" || key == "index" || value.is_null() { continue }
+        extra.insert(key.clone(), value.clone())
+    }
+    if extra.len() == 0 { return }
+    if !r.details[i].is_object() { return }
+    let stored = std.mem.replace(mut r.details[i], std.json.Value.Null)
+    let all = config_core.object_from(stored) ?? Map.new()
+    for (key, value) in extra.entries() { all.insert(key.clone(), value.clone()) }
     r.details[i] = config_core.object_value(all)
+}
+
+priv fn AnswerReader.flush_details(mut r: AnswerReader) {
+    for i in 0..r.details.len() {
+        let field = r.detail_fields[i]
+        if field.is_empty() { continue }
+        if !r.details[i].is_object() { continue }
+        let stored = std.mem.replace(mut r.details[i], std.json.Value.Null)
+        let m = config_core.object_from(stored) ?? Map.new()
+        m.insert(field.clone(), std.json.Value.Str { value: std.mem.replace(mut r.detail_bodies[i], "") })
+        r.details[i] = config_core.object_value(m)
+    }
 }
 
 /// The last entry with the same type, index and id, and the same value under `also`.
@@ -302,7 +352,7 @@ priv fn AnswerReader.add_call(mut r: AnswerReader, piece: std.json.Value, mut ou
     let function = loose.value_at(piece, "function") ?? std.json.Value.Null
     let name = loose.text_at(function, "name")
     let at = r.call_for(loose.count_at(piece, "index"), id, name.is_some())
-    let call = r.calls[at].clone()
+    let call = std.mem.replace(mut r.calls[at], ToolCall { id: "" })
     // The app already knows a call that has started by its id.
     if id is .Some(own) { if !call.has_own_id && !call.started {
         call.id = own
@@ -315,7 +365,7 @@ priv fn AnswerReader.add_call(mut r: AnswerReader, piece: std.json.Value, mut ou
     }
     if loose.text_at(function, "arguments") is .Some(more) {
         call.arguments.push(more)
-        if call.started { out.push(.ToolCallDelta { key: call.id.clone(), name: call.name.clone(), delta: more }) }
+        if call.started { out.push(.ToolCallDelta { key: call.id.clone(), name: call.name.clone(), delta: more.clone() }) }
     }
     r.calls[at] = call
 }

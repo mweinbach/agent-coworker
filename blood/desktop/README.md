@@ -378,7 +378,8 @@ resolved attempt. The button requires tools and a server that advertised
   cards, dialogs and settings: drag, click twice for a word or three times for a
   paragraph, and copy with **⌘C**. Shift and a click make a selection in the
   chat longer, and a drag to the edge scrolls.
-* A message that you send while a turn works steers it. Files go along, with or
+* A message that you send while a turn works steers it, and the server reads the
+  skills and plugins that it names. Files go along, with or
   without words. They are read or copied first, and until then the message stays
   in the box. If the turn ends before that, it stays there. If the turn ends
   before the model takes a sent message, **Retry exact message** sends it again

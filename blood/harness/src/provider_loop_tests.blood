@@ -45,6 +45,12 @@ priv fn fixture_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loop
 /// The caller sees every notice of the turn.
 priv fn watched_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loopback) -> (Result<Completion,protocol.Fault>,str)
     needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys, Delivery } {
+    provide { NoSteering } { steered_step(home,j,body,server) }
+}
+
+/// The caller also says what the user sends during the turn.
+priv fn steered_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loopback) -> (Result<Completion,protocol.Fault>,str)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys, Delivery, SteeringInput } {
     let full = tool_core.Context.local(home.cwd,home.root)
     let out = scope {
         let serve = fork { on_wire(server,body) }
@@ -52,7 +58,9 @@ priv fn watched_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loop
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess, interactive_tools.NoTasks } {
                     provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
-                        try run(home,j)
+                        provide { ZeroHostCosts } {
+                            try { run_with_access(home,j,tool_access(home,j)?)? }
+                        }
                     }
                 }
             }

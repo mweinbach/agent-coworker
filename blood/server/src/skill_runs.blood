@@ -405,8 +405,8 @@ fn skill_note(j: harness.Job, done: harness.Finished) -> Option<SkillNote> {
         }
     }
     if uses.is_empty() { return .None }
-    // Items leave out the message of the person when the turn started with it.
-    if !done.items.any({ i => i is .UserMessage { .. } }) { lines.insert(0,"[user] ${cut_text(j.message.trim(),8000)}") ?? () }
+    // Items leave out the message of the person when the turn started with it, and hold those sent during it.
+    if !done.items.any({ i => i is .UserMessage { steer_request_id: .None, .. } }) { lines.insert(0,"[user] ${cut_text(j.message.trim(),8000)}") ?? () }
     let from = j.record.data.messages.len()
     .Some(SkillNote { uses, talk: SkillTalk {
         session_id: j.record.session_id.clone(), turn_id: j.id.clone(), working_directory: j.record.data.working_directory.clone(),

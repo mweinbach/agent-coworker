@@ -5,6 +5,9 @@
 /// A plugin with no such member supplies neither executable code nor instructions.
 /// Limit file loads, mention bytes and rendered context independently. Keep project
 /// procedures inside interactive_tools' untrusted frame, never in the system prompt.
+///
+/// A message sent during a turn gets the same context. The server has already accepted that message, so what
+/// doesn't fit or can't be read stays out of it and the turn goes on.
 namespace harness
 
 priv const MAX_REFERENCE_HINT: u64 = 512
@@ -48,7 +51,12 @@ priv struct ReferenceIndex {
     seen_plugins: std.BTreeSet<str> = std.BTreeSet.new(),
     sections: Vec<str> = [],
     bytes_left: u64 = MAX_REFERENCED_TEXT,
+    excess: Excess = .Refuse,
 }
+
+/// What becomes of a reference beyond the limits.
+@derive(Copy)
+priv enum Excess { Refuse, Skip }
 
 priv fn ReferenceIndex.name(index: ReferenceIndex, raw: str) -> Option<str> {
     let key = std.text.ascii_lower_str(raw)
@@ -98,10 +106,29 @@ priv fn ReferenceIndex.plugin(mut index: ReferenceIndex, raw: str) fails { proto
     index.sections.push(move section)
 }
 
+/// True if `raw` names a skill, also when that one had to stay out.
+priv fn ReferenceIndex.take_skill(mut index: ReferenceIndex, raw: str, skills: std.BTreeMap<str,interactive_tools.DiscoveredSkill>) -> bool needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { protocol.Fault } {
+    if index.excess is .Skip { return index.skill(raw,skills) ?? true }
+    index.skill(raw,skills)?
+}
+
+priv fn ReferenceIndex.take_plugin(mut index: ReferenceIndex, raw: str) fails { protocol.Fault } {
+    if index.excess is .Skip { index.plugin(raw) ?? (); return }
+    index.plugin(raw)?
+}
+
 fn resolved_references(
     raw: [str], refs: [protocol.TurnReference], skills: std.BTreeMap<str,interactive_tools.DiscoveredSkill>,
 ) -> str needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
-    let index = ReferenceIndex {}
+    render_references(raw,refs,skills,ReferenceIndex {})?
+}
+
+priv fn render_references(
+    raw: [str], refs: [protocol.TurnReference], skills: std.BTreeMap<str,interactive_tools.DiscoveredSkill>, start: ReferenceIndex,
+) -> str needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
+    let index = start.clone()
     for name in skills.keys_cloned() {
         let .Some(s) = skills.get_view(name) else { continue }
         if !s.enabled || name.len() > MAX_REFERENCE_HINT { continue }
@@ -116,23 +143,35 @@ fn resolved_references(
         }
     }
     for r in refs {
-        if r.kind is .Skill { let _ = index.skill(r.name.trim(),skills)? }
+        if r.kind is .Skill { let _ = index.take_skill(r.name.trim(),skills)? }
     }
     for r in refs {
-        if r.kind is .Plugin { index.plugin(r.name.trim())? }
+        if r.kind is .Plugin { index.take_plugin(r.name.trim())? }
     }
     for token in raw {
         let trimmed = normal_mention(token)
         if trimmed.is_empty() { continue }
-        if index.skill(trimmed,skills)? || (token != trimmed && index.skill(token,skills)?) { continue }
-        index.plugin(trimmed)?
+        if index.take_skill(trimmed,skills)? || (token != trimmed && index.take_skill(token,skills)?) { continue }
+        index.take_plugin(trimmed)?
     }
     std.text.join(index.sections,"\n\n")
 }
 
-/// Used by both start and steer. The catalog only reads the roots granted to the
+/// For the message that starts a turn. The catalog only reads the roots granted to the
 /// active child or thread and reopens the entry in the same directory at use time.
 pub fn reference_prompt(text: str, refs: Vec<protocol.TurnReference>, ctx: tool_core.Context) -> str needs {
+    Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    references_within(text,refs,ctx,ReferenceIndex {})?
+}
+
+/// For a message sent during a turn, from the same catalog. `room` is how many bytes of it the turn can take.
+fn steer_reference_prompt(input: TurnInput, ctx: tool_core.Context, room: u64) -> str needs { Disk, tool_files.FileSys } {
+    if room == 0 { return "" }
+    references_within(input.text,input.references,ctx,ReferenceIndex { bytes_left: std.num.min(room,MAX_REFERENCED_TEXT), excess: .Skip }) ?? ""
+}
+
+priv fn references_within(text: str, refs: Vec<protocol.TurnReference>, ctx: tool_core.Context, index: ReferenceIndex) -> str needs {
     Disk, tool_files.FileSys
 } fails { protocol.Fault } {
     if refs.len() > 32 || text.len() > INPUT_BYTES { fail invalid("Too much reference input.") }
@@ -142,6 +181,6 @@ pub fn reference_prompt(text: str, refs: Vec<protocol.TurnReference>, ctx: tool_
     if tokens.is_empty() && refs.is_empty() { return "" }
     provide { tool_core.NoHost } {
         let catalog = interactive_tools.skills_for_turn(ctx) catch { _ => fail invalid("Could not read the turn's filtered skill list.") }
-        resolved_references(tokens,refs,catalog)?
+        render_references(tokens,refs,catalog,index)?
     }
 }

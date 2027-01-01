@@ -93,7 +93,7 @@ fn AllWindows.close(mut d: AllWindows, i: u64) {
         d.small[i].texture = ui.ImageId.none()
         return
     }
-    let _ = d.small.try_remove(i)
+    d.drop_small(i)
 }
 
 /// The words of a window that closes come after those that its chat already has, so none are lost.
@@ -209,6 +209,8 @@ fn AllWindows.receive_from(mut d: AllWindows, root: str, raw: str) -> bool {
     if frame is .Answer { id: .Text(id), .. } {
         if window_of(id) is .Some(n) {
             if n == 0 { d.lead_takes(root,move frame) } else if d.at(n) is .Some(i) { d.small[i].take_frame(move frame) }
+            // A message that a closed window sent is the main one's now.
+            else { let _ = d.main.steer_answer(frame) }
             return true
         }
     }
@@ -316,7 +318,7 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
             dirty = true
         }
         if d.small[i].mode == .Thread && id != "" {
-            if d.main.chrome.gone.contains(id) { d.small[i].active = ""; dirty = true }
+            if d.main.chrome.gone.contains(id) { d.small[i].active = ""; d.small[i].keep_steers(); d.small[i].chat.again = .None; dirty = true }
             else if d.main.chat_at(id) is .Some(at) && d.small[i].title != d.main.chats[at].title { d.small[i].title = d.main.chats[at].title.clone(); dirty = true }
         }
         if !d.small[i].chrome.unseen { i += 1; continue }
@@ -326,11 +328,11 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
                 d.main.prompt = d.small[i].prompt.clone()
                 d.main.questions = d.small[i].questions.clone()
             }
-            let _ = d.small.try_remove(i)
+            d.drop_small(i)
             dirty = true
             continue
         }
-        if away || (!d.small[i].busy() && d.small[i].prompt.is_none()) { let _ = d.small.try_remove(i); continue }
+        if away || (!d.small[i].busy() && d.small[i].prompt.is_none()) { d.drop_small(i); continue }
         if d.small[i].prompt is .Some(q) && q.ticket != d.small[i].chrome.asked { d.small[i].chrome.unseen = false; dirty = true }
         i += 1
     }

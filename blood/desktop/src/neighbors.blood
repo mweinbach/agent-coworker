@@ -71,7 +71,10 @@ fn State.left_behind(mut s: State) -> State {
 /// Waits for a connection to the open project, while the server and the other projects stay as they are.
 fn State.join_project(mut s: State) {
     let kept: Vec<Effect> = [e.clone() for e in s.effects if !(e is .Send(_) | .File { .. } | .Page(_))]
+    // Others go on following the projects that were left.
+    let steers = std.mem.take(mut s.kept_steers)
     s.closed("")
+    s.kept_steers = move steers
     s.error = ""
     s.effects = move kept
     s.link = .Starting
@@ -125,6 +128,7 @@ fn AllWindows.forget_neighbors(mut d: AllWindows) {
     for j in d.near.joined { if !j.host { d.near.ended.push(j.root.clone()) } }
     d.near.joined.clear()
     d.near.held.clear()
+    d.main.kept_steers_cut(.None)
     d.near.asked = ""
     d.near.orders.clear()
     d.near.starts.clear()
@@ -160,6 +164,7 @@ fn AllWindows.parted(mut d: AllWindows, root: str, reason: str, now: u64) {
     d.near.ended.push(root.clone())
     let was = d.near.has(root)
     d.near.drop_link(root)
+    if was || d.near.place(root).is_some() { d.main.kept_steers_cut(.Some(root.clone())) }
     if d.near.asked == root { d.near.asked = "" }
     if d.near.place(root) is .Some(i) {
         let key = d.near.held[i].list_key()
@@ -234,6 +239,7 @@ priv fn AllWindows.make_room(mut d: AllWindows) {
         let at = d.near.place(j.root)
         if at is .Some(i) && d.near.held[i].still_needed() { continue }
         if at is .Some(i) { let _ = d.near.held.try_remove(i) }
+        d.main.kept_steers_cut(.Some(j.root.clone()))
         d.near.drop_link(j.root)
         d.near.ended.push(j.root.clone())
         d.near.orders.push(.Shut(j.root.clone()))
@@ -244,6 +250,7 @@ priv fn AllWindows.make_room(mut d: AllWindows) {
 /// Gives a frame to the one that follows the project in `root`: the main window, or the state that was left there.
 fn AllWindows.lead_takes(mut d: AllWindows, root: str, move frame: protocol.Incoming) {
     if d.main.root == root { d.main.take_frame(move frame); return }
+    d.main.hear_kept_frame(root,frame)
     let .Some(i) = d.near.place(root) else { return }
     d.near.held[i].take_frame(move frame)
     d.near.news = true

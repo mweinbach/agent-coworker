@@ -93,6 +93,8 @@ struct State {
     others_work: bool = false,
     /// What the chats out of view ask.
     away_asks: Vec<AwayAsk> = [],
+    /// Messages for running turns of chats out of view, in any project.
+    kept_steers: Vec<KeptSteers> = [],
     title: str = "New chat",
     chats: Vec<Chat> = [],
     extensions: Registry = Registry {},
@@ -674,11 +676,13 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
         s.effects.push(.Remember)
         return
     }
-    if s.lost_files() && !s.save_unsent() { return }
+    if !s.save_unsent() { return }
     if !s.remember_draft() { return }
+    s.keep_steers()
     s.reset_send()
     s.generation += 1
     if beside && path != s.root && s.link is .Open { let left = s.left_behind(); s.left.push(move left) }
+    else { s.kept_steers_cut(.Some(s.root.clone())) }
     s.keep_elsewhere()
     s.forget_whole()
     s.root = path.clone()
@@ -751,6 +755,7 @@ fn State.restore_draft(mut s: State) {
     s.set_draft(draft.text)
     s.attachments = move draft.files
     s.references = move draft.mentions
+    s.restore_steers()
 }
 
 fn State.select(mut s: State, id: str) {
@@ -783,17 +788,16 @@ fn State.select(mut s: State, id: str) {
         if !s.remember_draft() { return }
         s.close_helpers()
         s.leave_chat()
+        s.keep_steers()
         s.reset_send()
         s.active = id.clone()
         s.away = [x.clone() for x in s.away if x != id]
         s.starter_files.clear()
         s.restore_draft()
         s.feed = s.new_feed()
-    }
+    } else { for m in mut s.chat.steers { m.away = true } }
     s.generation += 1
-    s.chat.steers.clear()
     s.chat.picture = .None
-    s.chat.unsent = .None
     s.chat.send_next = false
     s.reading = .None
     s.usage.switch_chat(id)

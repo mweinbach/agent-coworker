@@ -238,3 +238,264 @@ test "closing the app asks about the files of a lost message, or keeps them" {
         assert next.draft_text() == "Lost" && next.attachments == ["/Project/a.txt"]
     }
 }
+
+/// Chat alpha works on turn t, and beta is next to it.
+priv fn kept_fixture() -> State {
+    let s = steer_fixture()
+    s.chats = [Chat { id: "alpha", title: "First" },Chat { id: "beta", title: "Second" }]
+    s.screen = .Chat
+    move s
+}
+
+/// Sends a message to the running turn and gives its request.
+priv fn State.steer_says(mut s: State, text: str) -> std.json.Value {
+    s.set_draft(text)
+    s.steer()
+    s.last_sent("turn/steer")
+}
+
+priv fn kept_item(sent: std.json.Value) -> str {
+    let params = get(sent,"params")
+    let turn = string(params,"turnId")
+    let tag = string(params,"clientMessageId")
+    "{\"type\":\"userMessage\",\"id\":\"userMessage:$turn:$tag\",\"clientMessageId\":\"$tag\",\"content\":[{\"type\":\"text\",\"text\":\"Taken\"}]}"
+}
+
+priv fn kept_arrival(sent: std.json.Value) -> str {
+    let params = get(sent,"params")
+    "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"${string(params,"threadId")}\",\"turnId\":\"${string(params,"turnId")}\",\"item\":${kept_item(sent)}}}"
+}
+
+priv fn kept_end(chat: str, turn: str) -> str { "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$chat\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\"}}}" }
+
+priv fn kept_refusal(sent: std.json.Value) -> str {
+    let id = string(sent,"id")
+    "{\"id\":\"$id\",\"error\":{\"code\":-32602,\"message\":\"No room\"}}"
+}
+
+priv fn kept_yes(sent: std.json.Value) -> str { client.answer(.Text(string(sent,"id")),loose.object([("turnId",loose.text("t")),("steerRequestId",loose.text("q"))])) }
+
+/// The server's answer with the transcript of the chat in view.
+priv fn State.read_back_as(mut s: State, turn: str, status: str, items: str) {
+    let id = string(s.last_sent("thread/read"),"id")
+    assert id != ""
+    let body = std.json.Value.parse("{\"thread\":{\"id\":\"${s.active}\",\"turns\":[{\"id\":\"$turn\",\"status\":\"$status\",\"items\":[$items]}]}}") ?? .Null
+    s.receive(client.answer(.Text(id),body))
+}
+
+priv fn State.lost_words(s: State) -> str { if s.chat.unsent is .Some(m) { m.text.clone() } else { "" } }
+
+test "a follow-up that the turn never took waits for the user who left the chat" {
+    let s = kept_fixture()
+    let taken = s.steer_says("Taken")
+    let left = s.steer_says("Left over")
+    s.act(.Select("beta"))
+    assert s.active == "beta" && s.chat.steers.is_empty() && s.kept_steers.len() == 1
+    s.receive(kept_yes(left))
+    assert s.kept_steers[0].steers[1].accepted
+    s.receive(kept_arrival(taken))
+    assert s.kept_steers[0].steers.len() == 1 && s.feed.rows.is_empty()
+    s.receive(kept_end("alpha","t"))
+    assert s.chat.unsent.is_none() && s.draft_text() == ""
+    s.act(.Select("alpha"))
+    assert s.kept_steers.is_empty() && s.chat.unsent is .Some(m) && m.text == "Left over" && m.reason == STEER_ENDED
+    s.read_back_as("t","completed",kept_item(taken))
+    s.act(.Chat(.Resend))
+    assert s.sending_text == "Left over" && s.chat.unsent.is_none()
+}
+
+test "coming back during the turn shows the follow-up again and takes its late answer" {
+    let s = kept_fixture()
+    let first = s.steer_says("First")
+    let second = s.steer_says("Second")
+    s.act(.Select("beta"))
+    s.act(.Select("alpha"))
+    assert s.chat.steers.len() == 2
+    s.receive(kept_yes(first))
+    assert s.chat.steers[0].accepted
+    s.receive(kept_refusal(second))
+    assert s.chat.steers.len() == 1 && s.chat.unsent is .Some(m) && m.text == "Second" && m.reason == "No room"
+    s.read_back_as("t","inProgress","")
+    assert s.running == "t" && s.chat.steers.len() == 1
+    s.receive(kept_arrival(first))
+    assert s.chat.steers.is_empty()
+}
+
+test "the transcript settles follow-ups whose news was missed" {
+    let s = kept_fixture()
+    let taken = s.steer_says("Taken")
+    let _ = s.steer_says("Missed")
+    s.act(.Select("beta"))
+    s.act(.Select("alpha"))
+    s.read_back_as("t","completed",kept_item(taken))
+    assert s.chat.steers.is_empty() && s.lost_words() == "Missed"
+    // The snapshot alone names a delivered message too.
+    let other = kept_fixture()
+    let sent = other.steer_says("Taken")
+    other.act(.Select("beta"))
+    other.act(.Select("alpha"))
+    let tag = string(get(sent,"params"),"clientMessageId")
+    let body = std.json.Value.parse("{\"thread\":{\"id\":\"alpha\",\"turns\":[]},\"coworkSnapshot\":{\"feed\":[{\"kind\":\"message\",\"role\":\"user\",\"id\":\"userMessage:t:$tag\",\"text\":\"Taken\"}]}}")?
+    other.receive(client.answer(.Text(string(other.last_sent("thread/read"),"id")),body))
+    assert other.chat.steers.is_empty() && other.chat.unsent.is_none()
+}
+
+test "files of a follow-up out of view stay, and a lost connection or refusal keeps them" {
+    let s = kept_fixture()
+    s.drop_in(.Held { name: "Pasted image.png", bytes: attachment_png() })
+    let held = s.attachments[0].clone()
+    s.act(.Send)
+    let sent = s.last_sent("turn/steer")
+    assert s.chat.steers.len() == 1
+    let cut = s.clone()
+    s.act(.Select("beta"))
+    s.drop_in(.Held { name: "other.txt", bytes: std.bytes.of_str("other") })
+    assert s.held_bytes(held).is_some()
+    s.receive(kept_refusal(sent))
+    assert s.chat.unsent.is_none() && s.loses_drafts()
+    s.act(.Select("alpha"))
+    assert s.chat.unsent is .Some(m) && m.files == [held.clone()] && m.reason == "No room"
+    cut.act(.Select("beta"))
+    cut.closed("Gone")
+    cut.act(.Select("alpha"))
+    assert cut.chat.unsent is .Some(m) && m.files == [held.clone()] && m.reason == STEER_CUT
+}
+
+test "opening the same chat again keeps its follow-ups" {
+    let s = kept_fixture()
+    let sent = s.steer_says("Still here")
+    s.screen = .Settings
+    s.select("alpha")
+    assert s.chat.steers.len() == 1
+    s.receive(kept_yes(sent))
+    assert s.chat.steers[0].accepted
+    s.read_back_as("t","inProgress","")
+    s.receive(kept_end("alpha","t"))
+    s.screen = .Settings
+    s.select("alpha")
+    assert s.lost_words() == "Still here"
+}
+
+test "a fork leaves the unsent follow-up with the chat it was written for" {
+    let s = kept_fixture()
+    s.running = ""
+    s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "Gone", files: ["/Project/a.txt"] })
+    s.fork_chat("alpha")
+    let copy = loose.object([("thread",loose.object([("id",loose.text("copy")),("title",loose.text("Copy"))]))])
+    s.receive(client.answer(.Text(string(s.last_sent("thread/fork"),"id")),copy))
+    assert s.active == "copy" && s.chat.unsent.is_none() && s.draft_text() == "" && s.attachments.is_empty()
+    s.act(.Select("alpha"))
+    assert s.draft_text() == "Lost" && s.attachments == ["/Project/a.txt"]
+    // What can't be kept stops the move.
+    s.attachments.clear()
+    s.set_draft("x".repeat(MAX_DRAFT_BYTES))
+    s.chat.unsent = .Some(Unsent { text: "More", refs: [], reason: "Gone" })
+    s.fork_chat("alpha")
+    s.receive(client.answer(.Text(string(s.last_sent("thread/fork"),"id")),copy))
+    assert s.active == "alpha" && s.lost_words() == "More" && s.error != ""
+}
+
+test "follow-ups of another project are followed while the main window is elsewhere" {
+    let d = at_work_in_notes()
+    let taken = d.main.steer_says("Taken")
+    let left = d.main.steer_says("Left over")
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    assert d.main.chat.steers.is_empty() && d.main.chat.unsent.is_none()
+    d.receive_from(NOTES_PROJECT,kept_yes(left))
+    assert d.main.kept_steers[0].steers[1].accepted
+    d.receive_from(NOTES_PROJECT,kept_arrival(taken))
+    d.receive_from(NOTES_PROJECT,kept_end("a","turn"))
+    d.main.act(.Chrome(.Elsewhere(NOTES_PROJECT,"a")))
+    let _ = d.tend_neighbors(1)
+    assert d.main.active == "a" && d.main.lost_words() == "Left over"
+    // Once lost, its words go into the draft of that chat.
+    d.main.act(.Workspace(PLANS))
+    assert d.main.root == PLANS && d.main.chat.unsent.is_none()
+    assert d.main.drafts.get_cloned("${NOTES_PROJECT.len()}:${NOTES_PROJECT}a") is .Some(kept) && kept.text == "Left over"
+}
+
+/// A small window for chat b, whose turn t runs.
+priv fn small_at_work() -> AllWindows {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.small[0].loading = false
+    d.small[0].running = "t"
+    d
+}
+
+test "closing a small window gives its unsent follow-up to the main one" {
+    let d = small_at_work()
+    d.small[0].drop_in(.Held { name: "Pasted image.png", bytes: attachment_png() })
+    let held = d.small[0].attachments[0].clone()
+    d.small[0].set_draft("See this")
+    d.small[0].steer()
+    assert d.small[0].chat.steers.len() == 1
+    d.receive(kept_end("b","t"))
+    assert d.small[0].chat.unsent.is_some()
+    d.close(0)
+    assert d.small.is_empty() && d.main.chat.unsent.is_none() && d.main.held_bytes(held).is_some()
+    d.main.act(.Select("b"))
+    assert d.main.chat.unsent is .Some(m) && m.text == "See this" && m.files == [held.clone()]
+}
+
+test "a follow-up in a window closed during the turn reaches the main window when the turn ends" {
+    let d = small_at_work()
+    let taken = d.small[0].steer_says("Taken")
+    let _ = d.small[0].steer_says("Left over")
+    d.close(0)
+    let _ = d.settle()
+    assert d.small.len() == 1
+    d.receive(kept_arrival(taken))
+    d.receive(kept_end("b","t"))
+    let _ = d.settle()
+    assert d.small.is_empty()
+    d.main.act(.Select("b"))
+    assert d.main.lost_words() == "Left over"
+}
+
+test "opening a working chat in the main window takes its follow-ups along" {
+    let d = small_at_work()
+    let first = d.small[0].steer_says("First")
+    let second = d.small[0].steer_says("Second")
+    d.to_main(0)
+    let _ = d.settle()
+    assert d.small.is_empty() && d.main.active == "b" && d.main.chat.steers.len() == 2
+    d.receive(kept_yes(first))
+    d.receive(kept_refusal(second))
+    assert d.main.chat.steers.len() == 1 && d.main.chat.steers[0].accepted && d.main.lost_words() == "Second"
+    d.main.read_back_as("t","inProgress","")
+    d.receive(kept_end("b","t"))
+    assert d.main.lost_words() == "Second\n\nFirst"
+}
+
+test "follow-ups of a deleted chat go with it" {
+    let d = small_at_work()
+    let _ = d.small[0].steer_says("Gone")
+    d.receive(kept_end("b","t"))
+    d.main.chrome.gone.push("b")
+    let _ = d.settle()
+    d.close(0)
+    assert d.main.kept_steers.is_empty() && d.main.chat.unsent.is_none() && d.main.drafts.is_empty()
+}
+
+test "lost follow-ups out of view are kept on disk, or asked about" {
+    let s = kept_fixture()
+    let _ = s.steer_says("Keep me")
+    s.act(.Select("beta"))
+    s.receive(kept_end("alpha","t"))
+    assert s.loses_drafts()
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        s.home = tmp.path().clone()
+        assert !s.loses_drafts()
+        let d = AllWindows { main: move s }
+        let _ = d.keep_drafts(1,true)
+        let next = relaunched(tmp.path())
+        next.root = "/Project"
+        next.active = "alpha"
+        next.restore_draft()
+        assert next.draft_text() == "Keep me"
+    }
+}

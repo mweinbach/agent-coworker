@@ -13,10 +13,13 @@ pub const MODELS_DEV_REFRESH_ENV: str = "COWORK_MODELS_DEV_REFRESH"
 pub const MODELS_DEV_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000
 
 pub const MAX_MODELS_DEV_CACHE_BYTES: u64 = 64 * 1024 * 1024
+/// The longest name of a model.
+priv const MAX_NAME_CHARS: u64 = 120
 /// What Bedrock puts in front of a model id to run it in a group of regions.
 priv const BEDROCK_REGION_PREFIXES: [str; 6] = ["us.", "eu.", "apac.", "au.", "jp.", "global."]
 
-/// One model, under models.dev's own field names.
+/// One model, under models.dev's own field names. A new field here or in the types below also belongs in
+/// `models_dev_reader.blood`.
 @derive(Eq, wire.Json)
 @wire.Json(open)
 pub struct ModelsDevModel {
@@ -217,7 +220,7 @@ pub struct ModelsDevSnapshot {
     priv built_in_count: u64,
 }
 
-/// The JSON of a catalog, in `config/models-dev.json` and in the cache.
+/// The JSON of a catalog, in `config/models-dev.json` and in the cache. `read_catalog` reads the same fields.
 @derive(wire.Json)
 @wire.Json(open)
 priv struct ModelsDevFile {
@@ -239,7 +242,7 @@ pub fn ModelsDevSnapshot.bundled() -> ModelsDevSnapshot fails { wire.Invalid, st
 }
 
 pub fn ModelsDevSnapshot.parse(text: str) -> ModelsDevSnapshot fails { wire.Invalid, std.json.Bad } {
-    clean_snapshot(wire.parse<ModelsDevFile>(text)?)
+    read_catalog(text) catch { Unusual {} => clean_snapshot(wire.parse<ModelsDevFile>(text)?) }
 }
 
 pub fn ModelsDevSnapshot.model_count(s: ModelsDevSnapshot) -> u64 {
@@ -295,6 +298,35 @@ pub fn ModelsDevSnapshot.refreshed(
     candidate: ModelsDevSnapshot,
     specs: ProviderSpecs,
 ) -> ModelsDevSnapshot fails { ModelsDevRejection } {
+    candidate.check_successor(active.fetched_at, active.built_in_count, specs)?
+    ModelsDevSnapshot { built_in_count: active.built_in_count, ..candidate.clone() }
+}
+
+/// What the built-in catalog's `refreshed(candidate, specs)` gives, or the built-in catalog itself if that refuses
+/// `candidate` or there is none. When `candidate` wins, only the date and size of the built-in catalog are read.
+pub fn ModelsDevSnapshot.newest(move candidate: Option<ModelsDevSnapshot>, specs: ProviderSpecs) -> ModelsDevSnapshot fails {
+    wire.Invalid, std.json.Bad
+} {
+    if move candidate is .Some(next) {
+        let (fetched_at, count) = read_measure(MODELS_DEV_JSON) catch {
+            Unusual {} => {
+                let bundled = clean_snapshot(wire.parse<ModelsDevFile>(MODELS_DEV_JSON)?)
+                (bundled.fetched_at.clone(), bundled.built_in_count)
+            }
+        }
+        let verdict = try next.check_successor(fetched_at, count, specs)
+        if verdict.is_ok() {
+            next.built_in_count = count
+            return next
+        }
+    }
+    ModelsDevSnapshot.bundled()?
+}
+
+/// Fails if `candidate` can't replace a catalog fetched at `current_time`.
+priv fn ModelsDevSnapshot.check_successor(
+    candidate: ModelsDevSnapshot, current_time: Option<str>, built_in_count: u64, specs: ProviderSpecs,
+) fails { ModelsDevRejection } {
     let .Some(fetched) = instant(candidate.fetched_at) else {
         fail ModelsDevRejection.Incomplete { why: "missing or invalid RFC 3339 fetchedAt" }
     }
@@ -303,11 +335,10 @@ pub fn ModelsDevSnapshot.refreshed(
         fail ModelsDevRejection.Incomplete { why: "missing models.dev providers ${std.text.join(missing, ", ")}" }
     }
     let count = candidate.model_count()
-    if count * 2 < active.built_in_count {
-        fail ModelsDevRejection.Incomplete { why: "${count} models, bundled snapshot has ${active.built_in_count}" }
+    if count * 2 < built_in_count {
+        fail ModelsDevRejection.Incomplete { why: "${count} models, bundled snapshot has ${built_in_count}" }
     }
-    if instant(active.fetched_at) is .Some(current) && fetched <= current { fail ModelsDevRejection.NotNewer }
-    ModelsDevSnapshot { built_in_count: active.built_in_count, ..candidate.clone() }
+    if instant(current_time) is .Some(current) && fetched <= current { fail ModelsDevRejection.NotNewer }
 }
 
 priv fn instant(time: Option<str>) -> Option<std.time.Timestamp> {
@@ -388,99 +419,146 @@ pub fn models_dev_refresh_disabled(env: std.sys.EnvMap) -> bool { env_flag(env, 
 
 // Cleaning.
 
-priv fn clean_snapshot(file: ModelsDevFile) -> ModelsDevSnapshot {
+priv fn clean_snapshot(move file: ModelsDevFile) -> ModelsDevSnapshot {
+    let ModelsDevFile { source, fetched_at, etag, providers: listed } = move file
     let providers: Map<str, ModelsDevProvider> = Map.new()
     let count: u64 = 0
-    file.providers.for_each { id, p =>
-        let clean = clean_provider(p.models)
+    for (id, p) in move listed.into_entries() {
+        let clean = clean_provider(move p.models)
         count += clean.models.len()
-        providers.insert(id.clone(), clean)
+        providers.insert(move id, move clean)
     }
-    let fetched_at = (file.fetched_at.clone() ?? "").trim()
+    snapshot_of(source, fetched_at, etag, move providers, count)
+}
+
+priv fn snapshot_of(
+    source: str, fetched: Option<str>, etag: Option<str>, move providers: Map<str, ModelsDevProvider>, count: u64,
+) -> ModelsDevSnapshot {
     ModelsDevSnapshot {
-        source: clipped(.Some(file.source.clone()), 300) ?? "",
-        fetched_at: if is_rfc3339(fetched_at) { .Some(fetched_at) } else { .None },
-        etag: clipped(file.etag, 200),
+        source: clipped(.Some(source.clone()), 300) ?? "",
+        fetched_at: clean_time(fetched),
+        etag: clipped(etag, 200),
         providers,
         built_in_count: count,
     }
 }
 
-priv fn clean_provider(listed: Map<str, ModelsDevModel>) -> ModelsDevProvider {
-    let entries = listed.entries()
+priv fn clean_time(fetched: Option<str>) -> Option<str> {
+    let fetched_at = (fetched.clone() ?? "").trim()
+    if is_rfc3339(fetched_at) { .Some(fetched_at) } else { .None }
+}
+
+priv fn clean_provider(move listed: Map<str, ModelsDevModel>) -> ModelsDevProvider {
+    let entries = listed.into_entries()
     entries.sort_by { a, b => a.0.cmp(b.0) }
     // Trimming can make two ids equal. The last one wins.
-    let by_id: Map<str, ModelsDevModel> = Map.new()
-    for (_, m) in entries {
-        if clean_model(m) is .Some(clean) { by_id.insert(clean.id.clone(), clean) }
+    let by_id: Map<str, ModelsDevModel> = Map.with_capacity<str, ModelsDevModel>(entries.len())
+    for (_, m) in move entries {
+        if cleaned(move m) is .Some(clean) { by_id.insert(clean.id.clone(), clean) }
     }
-    let models = by_id.values()
+    let models: Vec<ModelsDevModel> = Vec.with_capacity<ModelsDevModel>(by_id.len())
+    for (_, m) in move by_id.into_entries() { models.push(move m) }
     models.sort_by { a, b => a.id.cmp(b.id) }
-    let out = ModelsDevProvider { models, by_id: Map.new(), by_lower_id: Map.new() }
-    for i in 0..out.models.len() {
-        let id = out.models[i].id.clone()
-        let lower = std.text.ascii_lower_str(id)
-        if !out.by_lower_id.contains(lower) { out.by_lower_id.insert(lower, i) }
-        out.by_id.insert(id, i)
+    indexed(move models)
+}
+
+/// `models` must be sorted by id, each id once.
+priv fn indexed(move models: Vec<ModelsDevModel>) -> ModelsDevProvider {
+    let n = models.len()
+    let out = ModelsDevProvider {
+        models, by_id: Map.with_capacity<str, u64>(n), by_lower_id: Map.with_capacity<str, u64>(n),
+    }
+    for i in 0..n {
+        let lower = std.text.ascii_lower_str(out.models[i].id)
+        if !out.by_lower_id.contains(lower) { out.by_lower_id.insert(move lower, i) }
+        out.by_id.insert(out.models[i].id.clone(), i)
     }
     out
 }
 
 /// The model without values that make no sense, or none if it has no usable id or name.
-priv fn clean_model(m: ModelsDevModel) -> Option<ModelsDevModel> {
-    let id = m.id.trim()
-    if id.is_empty() || id.len() > 200 { return .None }
-    let .Some(name) = clipped(.Some(m.name.clone()), 120) else { return .None }
-    let options = [clean_option(o) for o in m.reasoning_options]
-    .Some(ModelsDevModel {
-        id,
-        name,
-        description: clipped(m.description, 300),
-        family: clipped(m.family, 80),
-        status: clipped(m.status, 40),
-        knowledge: clean_date(m.knowledge),
-        release_date: clean_date(m.release_date),
-        reasoning_options: options.filter { o => o != .Other },
-        modalities: clean_modalities(m.modalities),
-        limit: clean_limit(m.limit),
-        cost: clean_cost(m.cost),
-        ..m.clone()
-    })
+priv fn cleaned(move m: ModelsDevModel) -> Option<ModelsDevModel> {
+    if std.text.trim_view(m.id).len() != m.id.len() { m.id = m.id.trim() }
+    if !is_usable_id(m.id) { return .None }
+    let .Some(name) = clipped_text(std.mem.take(mut m.name), MAX_NAME_CHARS) else { return .None }
+    m.name = name
+    clip(mut m.description, 300)
+    clip(mut m.family, 80)
+    clip(mut m.status, 40)
+    tidy_date(mut m.knowledge)
+    tidy_date(mut m.release_date)
+    if !m.reasoning_options.is_empty() {
+        let kept: Vec<ReasoningOption> = Vec.with_capacity<ReasoningOption>(m.reasoning_options.len())
+        for o in move std.mem.take(mut m.reasoning_options) {
+            let option = clean_option(move o)
+            if option != .Other { kept.push(move option) }
+        }
+        m.reasoning_options = move kept
+    }
+    if m.modalities.take() is .Some(all) {
+        m.modalities = .Some(ModelsDevModalities { input: known_modalities(all.input), output: known_modalities(all.output) })
+    }
+    m.limit = clean_limit(m.limit)
+    m.cost = clean_cost(m.cost)
+    .Some(m)
 }
+
+priv fn is_usable_id(id: str) -> bool { !id.is_empty() && id.len() <= 200 }
 
 /// Trims and cuts a text to `max` characters. None if nothing is left.
 priv fn clipped(s: Option<str>, max: u64) -> Option<str> {
     let .Some(raw) = s else { return .None }
-    let .Some(text) = non_empty(raw) else { return .None }
-    if text.len() <= max { return .Some(text) }
-    let out = ""
-    let n: u64 = 0
-    for c in text.chars() {
-        if n == max { break }
-        out.push_scalar(c)
-        n += 1
-    }
-    .Some(out)
+    clipped_text(raw.clone(), max)
 }
 
-priv fn clean_date(s: Option<str>) -> Option<str> {
-    let date = (s ?? "").trim()
-    if is_iso_date(date) { .Some(date) } else { .None }
+priv fn clip(mut s: Option<str>, max: u64) {
+    if s is .Some(raw) && is_tidy(raw, max) { return }
+    if s.take() is .Some(raw) { s = clipped_text(raw, max) }
+}
+
+/// Whether `s` has text, no space around it and at most `max` characters.
+priv fn is_tidy(s: str, max: u64) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > max { return false }
+    let (first, last) = (b[0], b[b.len - 1])
+    // Every character with the White_Space property starts with a byte above 127 or is at most 32.
+    first > 32 && first < 128 && last > 32 && last < 128
+}
+
+priv fn clipped_text(move raw: str, max: u64) -> Option<str> {
+    if is_tidy(raw, max) { return .Some(raw) }
+    let .Some(text) = non_empty(raw) else { return .None }
+    if text.len() <= max { return .Some(text) }
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < max && at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        n += 1
+    }
+    if at >= text.len() { return .Some(text) }
+    .Some(text[0..at].clone())
+}
+
+priv fn tidy_date(mut s: Option<str>) {
+    let .Some(raw) = s else { return }
+    if is_iso_date(raw) { return }
+    let date = raw.trim()
+    s = if is_iso_date(date) { .Some(date) } else { .None }
 }
 
 /// Keeps the efforts we know, once each. An option left without any counts as unknown.
-priv fn clean_option(o: ReasoningOption) -> ReasoningOption {
-    let .Effort { values } = o else { return o.clone() }
-    let kept: Vec<str> = []
-    for v in values {
-        if is_reasoning_effort(v) && !kept.contains(v) { kept.push(v.clone()) }
+priv fn clean_option(move o: ReasoningOption) -> ReasoningOption {
+    match move o {
+        .Effort { values } => {
+            let kept: Vec<str> = Vec.with_capacity<str>(values.len())
+            for v in move values {
+                if is_reasoning_effort(v) && !kept.contains(v) { kept.push(move v) }
+            }
+            if kept.is_empty() { .Other } else { .Effort { values: kept } }
+        }
+        .Toggle => .Toggle,
+        .Other => .Other,
     }
-    if kept.is_empty() { .Other } else { .Effort { values: kept } }
-}
-
-priv fn clean_modalities(m: Option<ModelsDevModalities>) -> Option<ModelsDevModalities> {
-    let .Some(all) = m else { return .None }
-    .Some(ModelsDevModalities { input: known_modalities(all.input), output: known_modalities(all.output) })
 }
 
 priv fn known_modalities(kinds: Vec<str>) -> Vec<str> {

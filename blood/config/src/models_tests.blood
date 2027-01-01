@@ -295,3 +295,16 @@ test "the model files in this build are the ones in config/models" {
         assert opus.prompt_template == "system-models/claude-opus-4-8.md"
     }
 }
+
+test "one provider's registry answers as the whole one does" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let whole = ModelRegistry.bundled(specs, catalog)?
+    for spec in specs.all() {
+        let part = ModelRegistry.bundled_for(spec.id, specs, catalog)?
+        let models = whole.provider_models(spec.id)
+        assert part.provider_models(spec.id) == models && part.models.len() == models.len()
+        assert part.default_for(specs, spec.id) == whole.default_for(specs, spec.id)
+        for m in models { assert part.get(spec.id, m.id) is .Some(found) && found.to_owned() == m }
+    }
+}

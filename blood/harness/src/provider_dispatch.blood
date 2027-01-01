@@ -63,8 +63,8 @@ fn attach(turn: tools.Turn, ctx: tool_core.Context, mut request: inference.StepR
 }
 
 fn make_setup(
-    home: Home, auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, no_tools: bool,
-) -> tools.Setup needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, caps: InputCaps, no_tools: bool,
+) -> tools.Setup needs { std.sys.Clock } fails { protocol.Fault } {
     let .Some(h) = turn_history(data) else { fail invalid("Invalid turn history.") }
     let settings = h.tool_calling ?? default_calling()
     if no_tools { settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto } }
@@ -75,7 +75,7 @@ fn make_setup(
     let ctx = control.ctx.clone()
     ctx.model = model.clone()
     ctx.provider = spec.id.text().clone()
-    ctx.supports_images = input_caps(home,data).images
+    ctx.supports_images = caps.images
     ctx.provider_options = config_core.object_value(options_for(data)?)
     let features = control.features
     if no_tools {
@@ -96,7 +96,7 @@ fn setup_allowed(home: Home, j: Job) -> tools.Setup needs { Disk } fails { proto
     defer auth.wipe()
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(d.provider) else { fail invalid("No model transport for this provider.") }
-    make_setup(home,auth,d,tool_access(home,j)?,spec,d.model,j.no_tools)?
+    make_setup(auth,d,tool_access(home,j)?,spec,d.model,input_caps(home,d),j.no_tools)?
 }
 
 /// One call of a step. `call` has the id the provider gave it, which the UI knows it by.

@@ -192,21 +192,28 @@ pub fn with_catalog_models(
     catalog: config_core.ModelsDevSnapshot,
 ) -> Vec<SupportedModel> {
     let out = curated.clone()
-    for spec in specs.all() {
-        let .Some(listed) = catalog.provider(spec) else { continue }
-        let own = curated.filter { m => m.provider == spec.id }
-        let covered: Set<str> = Set.new()
-        for m in own {
-            covered.insert(std.text.ascii_lower_str(m.id))
-            if m.origin.models_dev_id is .Some(id) { covered.insert(std.text.ascii_lower_str(id)) }
-        }
-        for known in listed.all() {
-            if !known.is_listable(spec) || covered.contains(std.text.ascii_lower_str(known.id)) { continue }
-            if legacy_model_alias(spec.id, known.id) is .Some(_) { continue }
-            out.push(like_curated(catalog_model(known, spec), known.can_reason(), own))
-        }
-    }
+    for spec in specs.all() { add_catalog_models(mut out, curated, spec, catalog) }
     out
+}
+
+priv fn add_catalog_models(
+    mut out: Vec<SupportedModel>,
+    curated: Vec<SupportedModel>,
+    spec: config_core.ProviderSpec,
+    catalog: config_core.ModelsDevSnapshot,
+) {
+    let .Some(listed) = catalog.provider(spec) else { return }
+    let own = curated.filter { m => m.provider == spec.id }
+    let covered: Set<str> = Set.new()
+    for m in own {
+        covered.insert(std.text.ascii_lower_str(m.id))
+        if m.origin.models_dev_id is .Some(id) { covered.insert(std.text.ascii_lower_str(id)) }
+    }
+    for known in listed.all() {
+        if !known.is_listable(spec) || covered.contains(std.text.ascii_lower_str(known.id)) { continue }
+        if legacy_model_alias(spec.id, known.id) is .Some(_) { continue }
+        out.push(like_curated(catalog_model(known, spec), known.can_reason(), own))
+    }
 }
 
 /// Gives a models.dev model what only our own files have: the prompt of the newest model in its family
@@ -288,14 +295,27 @@ pub fn ModelRegistry.bundled(specs: config_core.ProviderSpecs, catalog: config_c
     ModelRegistry.of_overlays(ModelOverlays.bundled()?, specs, catalog)
 }
 
+/// Only `provider`'s part of [[ModelRegistry.bundled]], which is quicker to build. It answers for `provider` as the
+/// whole registry does.
+pub fn ModelRegistry.bundled_for(
+    provider: protocol.ProviderId, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot,
+) -> ModelRegistry fails { wire.Invalid, std.json.Bad } {
+    let spec = specs.of(provider)
+    let curated = [o.resolve(spec, catalog) for o in ModelOverlays.bundled()? if o.provider == provider]
+    if provider is .GrokBuild && curated.is_empty() { curated.push(grok_auto()) }
+    let models = curated.clone()
+    add_catalog_models(mut models, curated, spec, catalog)
+    ModelRegistry.of_models(models)
+}
+
 pub fn ModelRegistry.of_overlays(items: Vec<ModelOverlay>, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> ModelRegistry {
     let curated = [o.resolve(specs.of(o.provider), catalog) for o in items]
-    // Grok Build lists its models once someone signed in. Until then it picks one itself.
-    if !curated.any({ m => m.provider is .GrokBuild }) {
-        curated.push(SupportedModel { display_name: "Auto", ..unlisted_model(.GrokBuild, "auto") })
-    }
+    if !curated.any({ m => m.provider is .GrokBuild }) { curated.push(grok_auto()) }
     ModelRegistry.of_models(with_catalog_models(curated, specs, catalog))
 }
+
+/// Grok Build lists its models once someone signed in. Until then it picks one itself.
+priv fn grok_auto() -> SupportedModel { SupportedModel { display_name: "Auto", ..unlisted_model(.GrokBuild, "auto") } }
 
 /// Of two models with one id the first counts, and so does a provider's first default.
 pub fn ModelRegistry.of_models(models: Vec<SupportedModel>) -> ModelRegistry {

@@ -86,7 +86,7 @@ priv fn base_prompt(home: Home, data: storage.SessionData, p: PromptInput, skill
     if data.session_kind is .Agent {
         return if data.system_prompt.trim() == "" { prompts.role(!only_reads(role_of(data)?)) } else { data.system_prompt.trim() }
     }
-    let registry = config.ModelRegistry.bundled(p.specs, p.catalog) catch { _ => fail busy() }
+    let registry = config.ModelRegistry.bundled_for(data.provider, p.specs, p.catalog) catch { _ => fail busy() }
     let (date, year) = today()
     let facts = prompts.Facts {
         working_directory: p.ctx.cwd.clone(), date, year, model_name: data.model.clone(), skills: skills.clone(), sees_images: p.ctx.supports_images,

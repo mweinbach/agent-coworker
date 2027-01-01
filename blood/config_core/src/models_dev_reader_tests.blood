@@ -1,0 +1,127 @@
+namespace config_core
+
+/// The catalog as `wire.parse` alone reads it.
+priv fn slow_catalog(text: str) -> ModelsDevSnapshot fails { wire.Invalid, std.json.Bad } {
+    clean_snapshot(wire.parse<ModelsDevFile>(text)?)
+}
+
+priv fn same_catalog(a: ModelsDevSnapshot, b: ModelsDevSnapshot) -> bool {
+    if a.source != b.source || a.fetched_at != b.fetched_at || a.etag != b.etag { return false }
+    if a.built_in_count != b.built_in_count || a.providers.len() != b.providers.len() { return false }
+    for (id, p) in a.providers.entries() {
+        let .Some(q) = b.providers.get_view(id) else { return false }
+        if p.models != q.models || p.by_id != q.by_id || p.by_lower_id != q.by_lower_id { return false }
+    }
+    true
+}
+
+/// Whether `read_catalog` takes `text`. Either way `ModelsDevSnapshot.parse` must agree with `wire.parse`.
+priv fn reads_fast(text: str) -> bool needs { std.r#test.Asserts } {
+    let slow: Option<ModelsDevSnapshot> = try slow_catalog(text)
+    let got: Option<ModelsDevSnapshot> = try ModelsDevSnapshot.parse(text)
+    let agree = match (slow, got) {
+        (.Some(a), .Some(b)) => same_catalog(a, b),
+        (.None, .None) => true,
+        _ => false,
+    }
+    std.r#test.assert_msg(agree, "both readers agree on ${text}")
+    (try read_catalog(text)).is_ok()
+}
+
+priv fn around(models: str) -> str { "{\"providers\":{\"openai\":{\"models\":{${models}}}}}" }
+
+priv fn with_fields(fields: str) -> str { around("\"m\":{\"id\":\"m\",\"name\":\"M\",${fields}}") }
+
+test "the quick reader takes the built-in catalog and its cached copy" {
+    let bundled = ModelsDevSnapshot.bundled()?
+    assert reads_fast(MODELS_DEV_JSON)
+    assert reads_fast(snapshot_json(bundled))
+    let (fetched_at, count) = read_measure(MODELS_DEV_JSON)?
+    assert fetched_at == bundled.fetched_at && count == bundled.built_in_count
+}
+
+test "the quick reader reads every field" {
+    let full = with_fields(r#"
+        "description": "About", "family": "fam", "attachment": true, "reasoning": true, "tool_call": true,
+        "temperature": false, "knowledge": "2026-01", "release_date": "2026-02-03", "status": "beta",
+        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "high"]}],
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "limit": {"context": 200000, "output": 64000},
+        "cost": {"input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": 1.5e0,
+                 "context_over_200k": {"input": 2.5, "output": 15, "cache_read": 0.25}}
+    "#)
+    assert reads_fast(full)
+    // Nothing is left out, so a field added to the types has to be added here too.
+    let .Some(p) = read_catalog(full)?.providers.get_cloned("openai") else { fail wire.Invalid { expected: "a provider" } }
+    assert !wire.encode<ModelsDevModel>(p.models[0]).contains("null")
+    assert reads_fast(r#"{"source":" https://example.com ","fetchedAt":" 2026-01-01T00:00:00Z ","etag":"tag","providers":{}}"#)
+}
+
+test "the quick reader agrees with wire.parse on ordinary catalogs" {
+    let long = std.text.repeat("é", 130)
+    let wide = std.text.repeat("x", 201)
+    for text in [
+        "{}", r#"{"unknown": [1, {"a": null}], "fetchedAt": null, "etag": null}"#, r#"{"fetchedAt": "soon", "source": " "}"#,
+        r#"{"providers": {"b": {}, "a": {"models": {}, "extra": 1}}}"#,
+        around(""),
+        around(r#""b":{"id":"b","name":"B"},"a":{"id":"a","name":"A"},"A":{"id":"A","name":"Upper"},"aB":{"id":"aB","name":"x"}"#),
+        around(r#""a":{"id":"a","name":" "},"b":{"id":"b","name":"B"},"":{"id":"","name":"Empty"}"#),
+        around(r#""\u00e9\"q":{"id":"\u00e9\"q","name":"\u00a0 spaced \u2003"},"\ud800":{"id":"\ud800","name":"\u0000x"}"#),
+        around("\"${wide}\":{\"id\":\"${wide}\",\"name\":\"W\"},\"l\":{\"id\":\"l\",\"name\":\"${long}\",\"family\":\"${long}\"}"),
+        around("\"l\":{\"id\":\"l\",\"name\":\"${std.text.repeat("é", 100)}\",\"status\":\"${wide}\",\"description\":\"${wide}\"}"),
+        with_fields(r#""description":null,"family":null,"attachment":null,"reasoning":null,"tool_call":null,"temperature":null,
+            "knowledge":null,"release_date":null,"status":null,"modalities":null,"limit":null,"cost":null,"toolCall":"ignored""#),
+        with_fields(r#""description":" ","family":" f ","knowledge":" 2026-01 ","release_date":"later","reasoning_options":[]"#),
+        with_fields(r#""reasoning_options":[{"type":"effort"},{"type":"effort","values":["low","turbo","low"]},
+            {"type":"budget_tokens","values":3},{"type":"toggle","type":"effort","values":["high"]},{"type":"\u0074oggle"}]"#),
+        with_fields(r#""modalities":{"input":["text","smell"]},"limit":{"context":0,"output":1000000000}"#),
+        with_fields(r#""modalities":{},"limit":{"context":9007199254740991,"output":null}"#),
+        with_fields(r#""cost":{"input":-0,"output":0.30000000000000004,"cache_read":-1,"cache_write":null,"context_over_200k":{}}"#),
+        with_fields(r#""cost":{"input":10000,"output":1e-7,"context_over_200k":null}"#),
+        with_fields(r#""cost":{"input":123456789012345678901234,"output":1}"#),
+    ] {
+        std.r#test.assert_msg(reads_fast(text), "read quickly: ${text}")
+    }
+}
+
+test "unusual catalogs are left to wire.parse" {
+    for text in [
+        "", "{", "[]", "null", r#"{"source":null}"#, r#"{"fetchedAt":1}"#, r#"{"etag":"a","etag":"b"}"#, r#"{"providers":[]}"#,
+        r#"{"providers":{"a":{},"a":{"models":{}}}}"#, r#"{"providers":{"a":1}}"#, r#"{"providers":{"a":{"models":[]}}}"#,
+        r#"{"providers":{"a":{"models":{},"models":{}}}}"#,
+        around(r#""key":{"id":"m","name":"M"}"#), around(r#"" m":{"id":" m","name":"M"}"#), around(r#""m":null"#),
+        around(r#""m":{"id":"m"}"#), around(r#""m":{"name":"M"}"#), around(r#""m":{"id":"m","name":7}"#),
+        around(r#""m":{"id":"m","name":"A"},"m":{"id":"m","name":"B"}"#),
+        around(r#""z":{"id":"z","name":"A"},"m":{"id":"m","name":"A"},"z":{"id":"z","name":"B"}"#),
+        with_fields(r#""name":"Again""#), with_fields(r#""reasoning":"yes""#), with_fields(r#""reasoning_options":null"#),
+        with_fields(r#""reasoning_options":[{}]"#), with_fields(r#""reasoning_options":[{"type":1}]"#),
+        with_fields(r#""reasoning_options":[{"type":"effort","values":[1]}]"#),
+        with_fields(r#""modalities":{"input":"text"}"#), with_fields(r#""modalities":{"input":[],"input":["text"]}"#),
+        with_fields(r#""limit":{"context":10.0}"#), with_fields(r#""limit":{"context":1e3}"#), with_fields(r#""limit":{"context":-0}"#),
+        with_fields(r#""limit":{"context":-1}"#), with_fields(r#""limit":{"context":1.5}"#),
+        with_fields(r#""limit":{"output":9007199254740992}"#), with_fields(r#""limit":{"output":99999999999999999999}"#),
+        with_fields(r#""cost":{"input":1}"#), with_fields(r#""cost":{"input":null,"output":1}"#),
+        with_fields(r#""cost":{"input":1e400,"output":1}"#), with_fields(r#""cost":{"input":1,"output":1,"cache_read":"1"}"#),
+        with_fields(r#""cost":{"input":1,"output":1,"context_over_200k":{"input":[]}}"#),
+    ] {
+        std.r#test.assert_msg(!reads_fast(text), "left to wire.parse: ${text}")
+    }
+}
+
+test "the newest catalog is the one refreshed would pick" {
+    let specs = ProviderSpecs.bundled()?
+    let bundled = ModelsDevSnapshot.bundled()?
+    assert same_catalog(ModelsDevSnapshot.newest(.None, specs)?, bundled)
+    assert same_catalog(ModelsDevSnapshot.newest(.Some(bundled.clone()), specs)?, bundled)
+    let empty = ModelsDevSnapshot.parse(r#"{"fetchedAt":"2099-01-01T00:00:00Z","providers":{}}"#)?
+    assert same_catalog(ModelsDevSnapshot.newest(.Some(empty), specs)?, bundled)
+
+    // Drop some models, so that the candidate's own count differs from the built-in one.
+    let next = bundled.clone()
+    next.fetched_at = .Some("2099-01-01T00:00:00Z")
+    next.providers.insert("openai", indexed([]))
+    next.built_in_count = next.model_count()
+    assert next.built_in_count < bundled.built_in_count
+    let want = bundled.refreshed(next, specs)?
+    assert same_catalog(ModelsDevSnapshot.newest(.Some(next), specs)?, want)
+}

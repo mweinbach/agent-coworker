@@ -198,3 +198,43 @@ test "the composer offers to send files to a running turn" {
         assert d.press(mut s,"Cancel send") && !s.waiting && s.running == "turn"
     }
 }
+
+test "a lost message whose retry had already failed comes back with its files" {
+    let s = attachment_fixture()
+    s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "Gone", files: ["/Project/a.txt"] })
+    s.set_draft("Later")
+    s.act(.Chat(.Resend))
+    s.give_file(std.bytes.of_str("notes"))
+    let first = get(get(s.last_sent("turn/start"),"params"),"clientMessageId")
+    s.closed("Connection dropped")
+    assert s.chat.unsent.is_some()
+    s.link = .Open
+    s.act(.Chat(.Resend))
+    let sent = s.last_sent("turn/start")
+    assert get(get(sent,"params"),"clientMessageId") == first
+    let turn = loose.object([("id",loose.text("u")),("status",loose.text("failed"))])
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([("turn",turn),("replayed",loose.flag(true))])))
+    assert s.chat.again.is_none() && s.chat.unsent is .Some(m) && m.text == "Lost" && m.files == ["/Project/a.txt"]
+    assert s.draft_text() == "Later" && s.attachments.is_empty()
+}
+
+test "closing the app asks about the files of a lost message, or keeps them" {
+    let s = attachment_fixture()
+    assert !s.loses_drafts()
+    s.chat.unsent = .Some(Unsent { text: "", refs: [], reason: "Gone", files: ["held:/1/a.png"] })
+    assert s.loses_drafts()
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        s.home = tmp.path().clone()
+        s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "Gone", files: ["/Project/a.txt"] })
+        assert !s.loses_drafts()
+        let d = AllWindows { main: move s }
+        let _ = d.keep_drafts(1,true)
+        let next = relaunched(tmp.path())
+        next.root = "/Project"
+        next.active = "alpha"
+        next.restore_draft()
+        assert next.draft_text() == "Lost" && next.attachments == ["/Project/a.txt"]
+    }
+}

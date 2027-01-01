@@ -29,12 +29,15 @@ test "all that the user sent during a step goes into the next one" {
     }
 }
 
-priv fn steer_file(job: Job, id: str, file: protocol.SteerInput) -> Steering {
+priv fn steer_file(job: Job, id: str, file: protocol.SteerInput, words: str = "") -> Steering {
+    let parts: Vec<protocol.SteerInput> = []
+    if words != "" { parts.push(.Text(protocol.TextPart { text: words.clone() })) }
+    parts.push(file.clone())
     let payload = protocol.TurnSteerParams {
         thread_id: job.record.session_id.clone(), turn_id: .Some(job.id.clone()), client_message_id: .Some(id.clone()),
-        input: .List([file.clone()]), references: .None,
+        input: .List(parts), references: .None,
     }
-    Steering { id: id.clone(), message_id: .Some(id.clone()), text: "", payload: .Some(payload) }
+    Steering { id: id.clone(), message_id: .Some(id.clone()), text: words.clone(), payload: .Some(payload) }
 }
 
 test "files sent during a turn reach the model, and those that don't fit go along as their path" {
@@ -84,5 +87,53 @@ test "a recording that has no room in a running turn is not said to be over 25MB
         input.media_room = 2
         let said = provide { tool_core.NoHost } { materialize(ctx,input,InputCaps { images: true, google: true },"s")? }
         assert said.media == 0 && said.user.content.len() == 1 && input_text(said.user).starts_with("[Attached file saved to: ")
+    }
+}
+
+test "media leaves room for the words of its message and for what a program already got" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering-room")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = input_home(tmp.path())
+        h.endpoint = .Some("http://127.0.0.1:1")
+        std.sys.Fs.make_dir_all(h.cwd)?
+        let job = reserve(h,runtime_input(h)?)?
+        let (_,path) = write_upload(h,"plan.pdf",std.bytes.of_str("%PDF-1.4 ${"x".repeat(30_000)}"))?
+        let plan: protocol.SteerInput = .UploadedFile(protocol.UploadedFile { filename: "plan.pdf", path: path.clone(), mime_type: "application/pdf" })
+        let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([steer_file(job,"one",plan,"w".repeat(80_000))])
+        defer std.sync.Shared.release_mutex(move waiting)
+        let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
+        defer std.sync.Shared.release_mutex(move sink)
+        // The file alone would fit, and so would the words alone.
+        let budget: u64 = 100_000
+        let messages: Vec<inference.Message> = []
+        provide { Queued(waiting) } {
+            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert messages.len() == 1 && messages[0].content.len() == 1
+            waiting.with_mutex { mut all => all.push(steer_file(job,"two",plan)) }
+            waiting.with_mutex { mut all => all.push(steer_file(job,"three",plan)) }
+            waiting.with_mutex { mut all => all.push(steer_file(job,"four",plan)) }
+            budget = 140_000
+            provide { Steered(h,job,sink,heard,budget) } {
+                let .Some(two) = agent_program.RunningTurn.next_message() else { assert false; return }
+                assert two.content.len() == 2
+                agent_program.RunningTurn.took(two.id,true)
+                let .Some(three) = agent_program.RunningTurn.next_message() else { assert false; return }
+                assert three.content.len() == 2
+                agent_program.RunningTurn.took(three.id,false)
+                let .Some(four) = agent_program.RunningTurn.next_message() else { assert false; return }
+                assert four.content.len() == 1
+                agent_program.RunningTurn.took(four.id,true)
+            }
+            add_taken(mut budget,mut messages,heard)?
+            assert messages.len() == 3
+            // The program's answer took the room of the message that waits.
+            budget = 10_000
+            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert messages.len() == 4 && messages[3].id == "three" && messages[3].content.len() == 1
+            assert input_text(messages[3]).starts_with("[Attached uploaded file: $path")
+        }
     }
 }

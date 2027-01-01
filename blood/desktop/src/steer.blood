@@ -231,6 +231,9 @@ priv fn State.resend_files(mut s: State) {
     if lost.text.len() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
     if lost.files.any({ file => attached_name(s.root,file).is_none() }) { s.error = "Choose up to eight files from this project."; return }
     if s.asks_for_model() { return }
+    // One message waits for the open file at a time.
+    if s.save_first.waits { return }
+    if s.saves_open_file() { s.save_first.again = true; return }
     // Several lost messages can have more files than one turn takes. The rest waits for the next try.
     let now = lost.clone()
     s.chat.unsent = .None
@@ -242,6 +245,15 @@ priv fn State.resend_files(mut s: State) {
     s.chat.again = .Some(now.clone())
     s.screen = .Chat
     s.send_out(now.text,now.files,now.refs)
+    s.settle_again()
+}
+
+/// The turn that a lost message started had failed before this window heard of it.
+fn State.again_failed(mut s: State, lost: Unsent) {
+    let back = lost.clone()
+    back.reason = "The turn failed."
+    s.chat.again = .Some(move back)
+    s.error = ""
     s.settle_again()
 }
 

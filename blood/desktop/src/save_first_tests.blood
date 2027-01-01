@@ -67,3 +67,25 @@ test "text is saved before a message, unless someone else changed the file" {
         assert s.settle_save_first() && s.has_asked("Check the notes")
     }
 }
+
+test "a lost message with files waits for the open document too" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_action(.Type("By hand"))
+        let _ = s.word_turn(WORD_NOW)
+        s.active = "a"
+        s.running = ""
+        s.tools = true
+        s.set_draft("A later idea")
+        s.effects.clear()
+        s.chat.unsent = .Some(Unsent { text: "Check the plan", refs: [], reason: "Gone", files: [host_path.join(s.root,"notes.txt")] })
+        s.resend()
+        assert s.save_first.waits && !s.waiting && s.chat.unsent.is_some()
+        let _ = s.word_turn(WORD_NOW)
+        s.word.file.saving = .None
+        assert s.settle_save_first() && s.waiting && s.sending_text == "Check the plan"
+        let id = s.upload.request.clone()
+        s.got_file(id,200,std.bytes.of_str("notes"))
+        assert s.has_asked("Check the plan") && !s.has_asked("A later idea") && s.draft_text() == "A later idea"
+    }
+}

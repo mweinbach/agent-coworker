@@ -319,7 +319,7 @@ priv fn converse(
         }
         let provider = spec.display_name.clone()
         left = .None
-        let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard) } {
+        let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard,budget) } {
             try providers.step(spec, request, plan.catalog, home.proxies(), mut aws, auth.programs)
         }
         add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }

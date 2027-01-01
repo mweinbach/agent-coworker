@@ -542,8 +542,8 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 return
             }
             s.upload.turn = id.clone()
-            let again = std.mem.take(mut s.chat.again).is_some()
-            if !again && s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
+            let again = std.mem.take(mut s.chat.again)
+            if again.is_none() && s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
                 s.set_draft("")
                 s.attachments.clear()
                 s.references.clear()
@@ -553,7 +553,9 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.retry_payload = ""
             if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
                 s.running = ""
-                if string(turn,"status") == "failed" { s.restore_failed_attachments() }
+                if string(turn,"status") == "failed" {
+                    if again is .Some(lost) { s.again_failed(lost) } else { s.restore_failed_attachments() }
+                }
                 else { s.upload = Attachments {} }
                 s.load(p.thread)
             } else {

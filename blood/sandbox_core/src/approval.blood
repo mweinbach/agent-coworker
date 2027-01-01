@@ -18,59 +18,72 @@ pub struct Classified {
 
 priv const DENIED_CODE: str = "sandbox_denied_escalation"
 
-priv struct Pattern { regex: str, label: str }
+/// A pattern that ignores case. Compiling it costs far more than looking for plain words, so that waits until the text
+/// holds what every match of it holds, in lowercase ASCII.
+priv struct Pattern {
+    regex: str,
+    label: str = "",
+    /// Each of these.
+    all: Vec<str> = [],
+    /// And one of these, if there are any.
+    any: Vec<str> = [],
+}
 
 priv const DANGEROUS: [Pattern; 26] = [
-    Pattern { regex: r"\bsudo\b", label: "sudo" },
-    Pattern { regex: r"(^|[\s;&|])su(\s|$)", label: "su" },
-    Pattern { regex: r"\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+|.*--force)", label: "rm -f" },
-    Pattern { regex: r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/", label: "rm -r /" },
-    Pattern { regex: r"\bchmod\s+777\b", label: "chmod 777" },
-    Pattern { regex: r"\bchown\b", label: "chown" },
-    Pattern { regex: r"\bmkfs\b", label: "mkfs" },
-    Pattern { regex: r"\bdd\s+if=", label: "dd if=" },
-    Pattern { regex: r">\s*/dev/sd", label: "> /dev/sd" },
-    Pattern { regex: r"\bcurl\b.*\|\s*(ba)?sh", label: "curl | sh" },
-    Pattern { regex: r"\bwget\b.*\|\s*(ba)?sh", label: "wget | sh" },
-    Pattern { regex: r"\bgit\s+push\s+.*--force", label: "git push --force" },
-    Pattern { regex: r"\bgit\s+reset\s+--hard", label: "git reset --hard" },
-    Pattern { regex: r"\bgit\s+clean\s+-[a-zA-Z]*f", label: "git clean -f" },
-    Pattern { regex: r"\bkill\s+-9\b", label: "kill -9" },
-    Pattern { regex: r"\bkillall\b", label: "killall" },
-    Pattern { regex: r"\bpkill\b", label: "pkill" },
-    Pattern { regex: r"\bshutdown\b", label: "shutdown" },
-    Pattern { regex: r"\breboot\b", label: "reboot" },
-    Pattern { regex: r"\bsystemctl\s+(stop|disable|mask)\b", label: "systemctl stop/disable/mask" },
-    Pattern { regex: r"\blaunchctl\s+unload\b", label: "launchctl unload" },
-    Pattern { regex: r"\bnpm\s+publish\b", label: "npm publish" },
-    Pattern { regex: r"\bdocker\s+rm\b", label: "docker rm" },
-    Pattern { regex: r"\bdocker\s+system\s+prune\b", label: "docker system prune" },
-    Pattern { regex: r"\bDROP\s+(TABLE|DATABASE)\b", label: "DROP TABLE/DATABASE" },
-    Pattern { regex: r"\bTRUNCATE\s+TABLE\b", label: "TRUNCATE TABLE" },
+    Pattern { regex: r"\bsudo\b", label: "sudo", all: ["sudo"] },
+    Pattern { regex: r"(^|[\s;&|])su(\s|$)", label: "su", all: ["su"] },
+    Pattern { regex: r"\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+|.*--force)", label: "rm -f", all: ["rm", "-"] },
+    Pattern { regex: r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+/", label: "rm -r /", all: ["rm", "-", "/"] },
+    Pattern { regex: r"\bchmod\s+777\b", label: "chmod 777", all: ["chmod", "777"] },
+    Pattern { regex: r"\bchown\b", label: "chown", all: ["chown"] },
+    Pattern { regex: r"\bmkfs\b", label: "mkfs", all: ["mkfs"] },
+    Pattern { regex: r"\bdd\s+if=", label: "dd if=", all: ["dd", "if="] },
+    Pattern { regex: r">\s*/dev/sd", label: "> /dev/sd", all: ["/dev/sd", ">"] },
+    Pattern { regex: r"\bcurl\b.*\|\s*(ba)?sh", label: "curl | sh", all: ["curl", "|", "sh"] },
+    Pattern { regex: r"\bwget\b.*\|\s*(ba)?sh", label: "wget | sh", all: ["wget", "|", "sh"] },
+    Pattern { regex: r"\bgit\s+push\s+.*--force", label: "git push --force", all: ["--force", "push", "git"] },
+    Pattern { regex: r"\bgit\s+reset\s+--hard", label: "git reset --hard", all: ["--hard", "reset", "git"] },
+    Pattern { regex: r"\bgit\s+clean\s+-[a-zA-Z]*f", label: "git clean -f", all: ["clean", "git", "-"] },
+    Pattern { regex: r"\bkill\s+-9\b", label: "kill -9", all: ["kill", "-9"] },
+    Pattern { regex: r"\bkillall\b", label: "killall", all: ["killall"] },
+    Pattern { regex: r"\bpkill\b", label: "pkill", all: ["pkill"] },
+    Pattern { regex: r"\bshutdown\b", label: "shutdown", all: ["shutdown"] },
+    Pattern { regex: r"\breboot\b", label: "reboot", all: ["reboot"] },
+    Pattern { regex: r"\bsystemctl\s+(stop|disable|mask)\b", label: "systemctl stop/disable/mask", all: ["systemctl"], any: ["stop", "disable", "mask"] },
+    Pattern { regex: r"\blaunchctl\s+unload\b", label: "launchctl unload", all: ["launchctl", "unload"] },
+    Pattern { regex: r"\bnpm\s+publish\b", label: "npm publish", all: ["publish", "npm"] },
+    Pattern { regex: r"\bdocker\s+rm\b", label: "docker rm", all: ["docker", "rm"] },
+    Pattern { regex: r"\bdocker\s+system\s+prune\b", label: "docker system prune", all: ["prune", "docker", "system"] },
+    Pattern { regex: r"\bDROP\s+(TABLE|DATABASE)\b", label: "DROP TABLE/DATABASE", all: ["drop"], any: ["table", "database"] },
+    Pattern { regex: r"\bTRUNCATE\s+TABLE\b", label: "TRUNCATE TABLE", all: ["truncate", "table"] },
 ]
 
 priv const DANGEROUS_ON_WINDOWS: [Pattern; 18] = [
-    Pattern { regex: r"\bRemove-Item\b[^\r\n;|]*\s-(Recurse|Force)\b", label: "Remove-Item -Recurse/-Force" },
-    Pattern { regex: r"\b(rd|rmdir)\b[^\r\n;|]*\s/s\b", label: "rmdir /s" },
-    Pattern { regex: r"\bdel\b[^\r\n;|]*\s/[fqs]\b", label: "del /f|/q|/s" },
-    Pattern { regex: r"\bFormat-Volume\b", label: "Format-Volume" },
-    Pattern { regex: r"\bClear-Disk\b", label: "Clear-Disk" },
-    Pattern { regex: r"\bStop-Computer\b", label: "Stop-Computer" },
-    Pattern { regex: r"\bRestart-Computer\b", label: "Restart-Computer" },
-    Pattern { regex: r"\bStop-Process\b[^\r\n;|]*\s-Force\b", label: "Stop-Process -Force" },
-    Pattern { regex: r"\btaskkill\b[^\r\n;|]*\s/f\b", label: "taskkill /f" },
-    Pattern { regex: r"\breg\s+delete\b", label: "reg delete" },
-    Pattern { regex: r"\bsc(\.exe)?\s+(stop|delete|config)\b", label: "sc stop/delete/config" },
-    Pattern { regex: r"\bStop-Service\b", label: "Stop-Service" },
-    Pattern { regex: r"\bSet-Service\b[^\r\n;|]*Disabled", label: "Set-Service Disabled" },
-    Pattern { regex: r"\b(Invoke-Expression|iex)\b", label: "Invoke-Expression" },
-    Pattern {
-        regex: r"\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\r\n]*\|\s*(Invoke-Expression|iex|pwsh|powershell)\b",
-        label: "iwr | iex",
-    },
-    Pattern { regex: r"\bStart-Process\b[^\r\n;|]*-Verb\s+RunAs\b", label: "Start-Process -Verb RunAs" },
-    Pattern { regex: r"\brunas\b", label: "runas" },
-    Pattern { regex: r"\bicacls\b[^\r\n;|]*/grant\b", label: "icacls /grant" },
+    Pattern { regex: r"\bRemove-Item\b[^\r\n;|]*\s-(Recurse|Force)\b", label: "Remove-Item -Recurse/-Force", all: ["remove-item"], any: ["-recurse", "-force"] },
+    Pattern { regex: r"\b(rd|rmdir)\b[^\r\n;|]*\s/s\b", label: "rmdir /s", all: ["/s"], any: ["rd", "rmdir"] },
+    Pattern { regex: r"\bdel\b[^\r\n;|]*\s/[fqs]\b", label: "del /f|/q|/s", all: ["del"], any: ["/f", "/q", "/s"] },
+    Pattern { regex: r"\bFormat-Volume\b", label: "Format-Volume", all: ["format-volume"] },
+    Pattern { regex: r"\bClear-Disk\b", label: "Clear-Disk", all: ["clear-disk"] },
+    Pattern { regex: r"\bStop-Computer\b", label: "Stop-Computer", all: ["stop-computer"] },
+    Pattern { regex: r"\bRestart-Computer\b", label: "Restart-Computer", all: ["restart-computer"] },
+    Pattern { regex: r"\bStop-Process\b[^\r\n;|]*\s-Force\b", label: "Stop-Process -Force", all: ["stop-process", "-force"] },
+    Pattern { regex: r"\btaskkill\b[^\r\n;|]*\s/f\b", label: "taskkill /f", all: ["taskkill", "/f"] },
+    Pattern { regex: r"\breg\s+delete\b", label: "reg delete", all: ["delete", "reg"] },
+    Pattern { regex: r"\bsc(\.exe)?\s+(stop|delete|config)\b", label: "sc stop/delete/config", all: ["sc"], any: ["stop", "delete", "config"] },
+    Pattern { regex: r"\bStop-Service\b", label: "Stop-Service", all: ["stop-service"] },
+    Pattern { regex: r"\bSet-Service\b[^\r\n;|]*Disabled", label: "Set-Service Disabled", all: ["set-service", "disabled"] },
+    Pattern { regex: r"\b(Invoke-Expression|iex)\b", label: "Invoke-Expression", any: ["iex", "invoke-expression"] },
+    Pattern { regex: r"\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\r\n]*\|\s*(Invoke-Expression|iex|pwsh|powershell)\b", label: "iwr | iex", all: ["|"], any: ["iwr", "irm", "invoke-webrequest", "invoke-restmethod"] },
+    Pattern { regex: r"\bStart-Process\b[^\r\n;|]*-Verb\s+RunAs\b", label: "Start-Process -Verb RunAs", all: ["start-process", "-verb", "runas"] },
+    Pattern { regex: r"\brunas\b", label: "runas", all: ["runas"] },
+    Pattern { regex: r"\bicacls\b[^\r\n;|]*/grant\b", label: "icacls /grant", all: ["icacls", "/grant"] },
+]
+
+/// From the review table shared with the old desktop app, which `shell_tools` keeps the rest of.
+priv const STRUCTURAL: [Pattern; 3] = [
+    Pattern { regex: r"\b(curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(sudo\s+)?((ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b", all: ["|"], any: ["curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"] },
+    Pattern { regex: r"\b(iex|invoke-expression)\s*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b", all: ["("], any: ["iex", "invoke-expression"] },
+    Pattern { regex: r">\s*/dev/(sd|nvme|disk|hd|mapper)", all: ["/dev/", ">"] },
 ]
 
 /// `reason` is [[SANDBOX_DENIED]] if the sandbox stopped the command and it's about to run without one.
@@ -87,16 +100,47 @@ pub fn classify(command: str, reason: Option<str>, os: std.os.Os) -> Classified 
 /// Looks at the command as written and in its plain form, which can only find more.
 priv fn dangerous_pattern(text: str, os: std.os.Os) -> Option<str> {
     let stripped = strip_inert_heredocs(text, os)
-    let plain = plain_command(stripped, os)
-    for p in DANGEROUS { if matches(p, stripped, plain) { return .Some(p.label.clone()) } }
+    let forms = forms_of(stripped, plain_command(stripped, os))
+    if first_match(DANGEROUS, forms) is .Some(label) { return .Some(label.clone()) }
     if !(os is .Windows) { return .None }
-    for p in DANGEROUS_ON_WINDOWS { if matches(p, stripped, plain) { return .Some(p.label.clone()) } }
-    .None
+    first_match(DANGEROUS_ON_WINDOWS, forms)
 }
 
-priv fn matches(p: Pattern, text: str, plain: str) -> bool {
-    let m = regex.Matcher.compile("(?i)".concat(p.regex), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return true }
-    regex.is_match(m, text) || regex.is_match(m, plain)
+/// Whether `text`, or its plain form `plain`, downloads something to run it or writes over a disk.
+pub fn matches_structural_pattern(text: str, plain: str) -> bool {
+    first_match(STRUCTURAL, forms_of(text, plain)).is_some()
+}
+
+/// One form of a command, and the same with the letters that `(?i)` takes for ASCII ones written as lowercase ASCII.
+priv struct Form { text: str, folded: str }
+
+priv fn forms_of(text: str, plain: str) -> Vec<Form> {
+    let forms: Vec<Form> = [Form { text: text.clone(), folded: fold(text) }]
+    if plain != text { forms.push(Form { text: plain.clone(), folded: fold(plain) }) }
+    forms
+}
+
+/// `(?i)` folds one letter at a time. Only two letters outside ASCII stand for one inside it: `ſ` for `s` and the
+/// Kelvin sign for `k`.
+priv fn fold(text: str) -> str {
+    let low = std.text.ascii_lower_str(text)
+    if std.text.is_ascii(low) { return low }
+    low.replace("\u{17f}", "s").replace("\u{212a}", "k")
+}
+
+priv fn may_match(p: Pattern, folded: str) -> bool {
+    for word in p.all { if !folded.contains(word) { return false } }
+    p.any.is_empty() || p.any.any { word => folded.contains(word) }
+}
+
+/// The label of the first of `patterns` that any of `forms` matches.
+priv fn first_match(patterns: [Pattern], forms: [Form]) -> Option<str> {
+    for p in patterns {
+        if !forms.any({ f => may_match(p, f.folded) }) { continue }
+        let m = regex.Matcher.compile("(?i)".concat(p.regex), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return .Some(p.label.clone()) }
+        for f in forms { if may_match(p, f.folded) && regex.is_match(m, f.text) { return .Some(p.label.clone()) } }
+    }
+    .None
 }
 
 /// Normalized command segments (`words` per simple command), with inert heredoc bodies stripped.

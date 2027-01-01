@@ -1,12 +1,6 @@
 /// The review table shared with the old desktop app. Like Rust, it only adds prompts to the sandbox's dangerous patterns.
 namespace shell_tools
 
-priv const STRUCTURAL: [str; 3] = [
-    r"\b(curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(sudo\s+)?((ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
-    r"\b(iex|invoke-expression)\s*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
-    r">\s*/dev/(sd|nvme|disk|hd|mapper)",
-]
-
 priv const SIMPLE_REVIEW: [str; 3] = ["rm", "shred", "truncate"]
 priv const WRAPPED: [str; 4] = ["sudo", "doas", "time", "timeout"]
 priv const POSIX_SHELLS: [str; 9] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]
@@ -16,14 +10,6 @@ priv const PS_REVIEW: [str; 13] = [
     "remove-partition", "stop-computer", "restart-computer", "clear-content", "set-executionpolicy",
 ]
 priv const PS_READERS: [str; 4] = ["get-content", "gc", "type", "cat"]
-
-priv fn matches(patterns: [str], text: str, plain: str) -> bool {
-    for p in patterns {
-        let m = regex.Matcher.compile("(?i)".concat(p), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return true }
-        if regex.is_match(m, text) || regex.is_match(m, plain) { return true }
-    }
-    false
-}
 
 priv fn in_list(needle: str, items: [str]) -> bool {
     for x in items { if x == needle { return true } }
@@ -143,7 +129,7 @@ priv fn check_depth(command: str, os: std.os.Os, depth: u64) -> bool {
     if text == "" || depth >= 4 { return false }
     let stripped = sandbox_core.strip_inert_heredocs(text, os)
     let plain = sandbox_core.plain_command(stripped, os)
-    if matches(STRUCTURAL, stripped, plain) { return true }
+    if sandbox_core.matches_structural_pattern(stripped, plain) { return true }
     for seg in sandbox_core.plain_segments(stripped, os) {
         if segment_matches(seg, os, depth) { return true }
     }

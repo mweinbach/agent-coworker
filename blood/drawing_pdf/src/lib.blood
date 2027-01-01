@@ -94,7 +94,7 @@ pub trait Shadows {
 @derive(Copy)
 pub struct NoShadows {}
 
-pub impl Shadows for NoShadows {
+impl Shadows for NoShadows {
     fn shadow(mut s: NoShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture> { .None }
 }
 

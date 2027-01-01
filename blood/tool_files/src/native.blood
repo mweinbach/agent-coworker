@@ -1,11 +1,14 @@
 /// System interfaces not on std.sys.Fs. A program provides [[FileSys]] like std.sys.Host.
-/// The only descriptors we pass are live while the call runs, and issued by SystemFs.
+/// The only descriptors we pass are live while the call runs, and issued by SystemFs or by [[NativeFiles]].
 namespace tool_files
 
 @repr(C)
 priv struct PathBuffer { bytes: [u8; 1024] }
 
-pub shareable extern service FileSys {
+/// What programs provide. Only `std.os.Libc` may turn the number that `openat` returns into a `std.os.Fd`.
+pub bundle FileSys = { NativeFiles, std.os.Libc }
+
+pub shareable extern service NativeFiles {
     @target(os: "macos")
     priv fn get_path(fd: i32, command: i32, ...mut out: PathBuffer) -> i32 fails { std.os.Errno } = "fcntl";
     @target(os: "macos")
@@ -76,7 +79,7 @@ fn real_name(fd: std.os.Fd) -> str needs { FileSys, std.sys.Fs } fails { tool_co
     let n = raw(fd)?
     if std.os.target() is .MacOs {
         let out = PathBuffer { bytes: [0; 1024] }
-        let _ = FileSys.get_path(n, 50, mut out) catch { std.os.Errno { .. } => fail unverified }
+        let _ = NativeFiles.get_path(n, 50, mut out) catch { std.os.Errno { .. } => fail unverified }
         let end = std.bytes.find_byte(out.bytes, 0, 1024, 0)
         if end == 0 || end == 1024 { fail unverified }
         return std.bytes.to_str(out.bytes[0..end]) catch { std.Malformed { .. } => fail unverified }
@@ -95,9 +98,9 @@ fn names_block(fd: std.os.Fd, mut out: [u8], mut base: std.sys.DirSeek) -> u64 n
     let n = raw(fd)?
     let count: i64 = 0
     if std.os.target() is .MacOs {
-        count = FileSys.entries(n, mut out, mut base) catch { e => fail tool_core.error(e.message()) }
+        count = NativeFiles.entries(n, mut out, mut base) catch { e => fail tool_core.error(e.message()) }
     } else if std.os.target() is .Linux {
-        count = FileSys.dents(n, mut out) catch { e => fail tool_core.error(e.message()) }
+        count = NativeFiles.dents(n, mut out) catch { e => fail tool_core.error(e.message()) }
     } else { fail tool_core.error("Cannot list a folder safely on this platform.") }
     if count < 0 || count.to_u64() > out.len { fail tool_core.error("Malformed folder listing.") }
     count.to_u64()

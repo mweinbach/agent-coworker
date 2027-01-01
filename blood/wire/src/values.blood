@@ -1,7 +1,7 @@
 /// `wire.Json` for the types a wire value is built from.
 namespace wire
 
-pub impl Json for str {
+impl Json for str {
     fn schema(rules: Rules) -> std.json.Value {
         let o = std.json.object()
         o.push("type", text("string"))
@@ -21,7 +21,7 @@ pub impl Json for str {
     fn encode(x: str, mut w: std.json.Writer) { w.str(x) }
 }
 
-pub impl Json for bool {
+impl Json for bool {
     fn schema(rules: Rules) -> std.json.Value { typed("boolean") }
     fn decode(v: std.json.Value, rules: Rules) -> bool fails { Invalid } {
         v.as_bool() ?? { fail Invalid { expected: "true or false" } }
@@ -30,7 +30,7 @@ pub impl Json for bool {
 }
 
 /// A whole number from 0 to [[MAX_SAFE]].
-pub impl Json for u64 {
+impl Json for u64 {
     fn schema(rules: Rules) -> std.json.Value { integer(rules, 0) }
     fn decode(v: std.json.Value, rules: Rules) -> u64 fails { Invalid } {
         let n = whole(v, rules)?
@@ -41,13 +41,13 @@ pub impl Json for u64 {
 }
 
 /// A whole number from -[[MAX_SAFE]] to [[MAX_SAFE]].
-pub impl Json for i64 {
+impl Json for i64 {
     fn schema(rules: Rules) -> std.json.Value { integer(rules, -MAX_SAFE) }
     fn decode(v: std.json.Value, rules: Rules) -> i64 fails { Invalid } { whole(v, rules)? }
     fn encode(x: i64, mut w: std.json.Writer) { w.i64(x) }
 }
 
-pub impl Json for f64 {
+impl Json for f64 {
     fn schema(rules: Rules) -> std.json.Value {
         let o = std.json.object()
         o.push("type", text("number"))
@@ -64,13 +64,13 @@ pub impl Json for f64 {
 }
 
 /// Any JSON at all, passed through.
-pub impl Json for std.json.Value {
+impl Json for std.json.Value {
     fn schema(rules: Rules) -> std.json.Value { std.json.object().finish() }
     fn decode(v: std.json.Value, rules: Rules) -> std.json.Value fails { Invalid } { v.clone() }
     fn encode(x: std.json.Value, mut w: std.json.Writer) { w.value<std.json.Value>(x) }
 }
 
-pub impl<T: Json> Json for Option<T> {
+impl<T: Json> Json for Option<T> {
     fn schema(rules: Rules) -> std.json.Value { union([T.schema(rules), typed("null")]) }
     fn decode(v: std.json.Value, rules: Rules) -> Option<T> fails { Invalid } {
         if v.is_null() { .None } else { .Some(T.decode(v, rules)?) }
@@ -83,7 +83,7 @@ pub impl<T: Json> Json for Option<T> {
     }
 }
 
-pub impl<T: Json> Json for Vec<T> {
+impl<T: Json> Json for Vec<T> {
     fn schema(rules: Rules) -> std.json.Value {
         let o = std.json.object()
         o.push("type", text("array"))
@@ -114,7 +114,7 @@ pub impl<T: Json> Json for Vec<T> {
 }
 
 /// An object with keys the type doesn't know.
-pub impl<T: Json> Json for Map<str, T> {
+impl<T: Json> Json for Map<str, T> {
     fn schema(rules: Rules) -> std.json.Value {
         let o = std.json.object()
         o.push("type", text("object"))

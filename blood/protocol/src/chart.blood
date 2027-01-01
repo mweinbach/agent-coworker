@@ -23,7 +23,7 @@ pub fn Kind.wire_name(k: Kind) -> str {
     }
 }
 
-pub impl wire.Json for Kind {
+impl wire.Json for Kind {
     fn schema(rules: wire.Rules) -> std.json.Value {
         wire.choice(["line", "bar", "horizontal", "area", "stacked"])
     }

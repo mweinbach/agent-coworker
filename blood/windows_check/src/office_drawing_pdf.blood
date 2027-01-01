@@ -3,7 +3,7 @@ namespace windows_check
 @derive(Copy)
 struct NoPdfFonts {}
 
-pub impl drawing_pdf.Fonts for NoPdfFonts {
+impl drawing_pdf.Fonts for NoPdfFonts {
     fn face(f: NoPdfFonts, id: drawing.FaceId) -> Option<drawing_pdf.Face> { .None }
 
     fn file(f: NoPdfFonts, id: drawing.FaceId) -> [u8] { [] }

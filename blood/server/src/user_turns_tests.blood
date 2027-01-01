@@ -17,7 +17,7 @@ fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
 }
 
 test "one socket starts turns in two threads, and neither needs the socket" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-turns")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
@@ -53,7 +53,7 @@ test "one socket starts turns in two threads, and neither needs the socket" {
 }
 
 test "tools that ask at the same time get one answer each, and stopping the turn ends the wait" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-asks")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
@@ -112,7 +112,7 @@ priv fn reply_to(home: harness.Home, clients: std.sync.Shared<std.sync.Mutex<Cli
 }
 
 test "a list of chats shows which run and which wait for the user" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-waits")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
@@ -176,7 +176,7 @@ test "a queue full of people's turns leaves workers for subagents" {
 }
 
 test "a person's turn runs on the real harness without any socket" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-runs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
@@ -217,7 +217,7 @@ test "a person's turn runs on the real harness without any socket" {
 }
 
 test "a client without a socket starts a turn, adds to it and stops it" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("posted-turns")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
@@ -237,7 +237,7 @@ test "a client without a socket starts a turn, adds to it and stops it" {
 }
 
 test "a new HTTP client takes the place of the one that was silent longest" {
-    provide { std.sys.Host,std.os.Libc,tool_files.FileSys } {
+    provide { std.sys.Host,tool_files.FileSys } {
         let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
         let clients = Clients {}
         let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
@@ -276,7 +276,7 @@ test "the first idle workers take the jobs, and the others help when there are m
 }
 
 test "a question waits until the words before it are saved" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-notes")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())

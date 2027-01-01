@@ -3,7 +3,7 @@ namespace drawing_pdf
 /// Fonts that are one file. Each letter is a triangle for the parts that don't read the file.
 struct TestFonts { bytes: Vec<u8> = [], varied: bool = false, pictures: bool = false, bold: bool = false }
 
-pub impl Fonts for TestFonts {
+impl Fonts for TestFonts {
     fn face(f: TestFonts, id: drawing.FaceId) -> Option<Face> {
         if id.at > 1 { return .None }
         .Some(Face { file: 1, units_per_em: 1000.0, varied: f.varied, fake_bold: f.bold, fake_italic: id.at == 1 })

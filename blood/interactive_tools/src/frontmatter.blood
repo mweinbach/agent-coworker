@@ -44,7 +44,7 @@ pub struct ParsedSkillFrontmatter {
 /// Both agent manifests and SKILL.md files are untrusted. Bound the source, then also the
 /// expanded tree, including the *bytes* copied through aliases of large scalars.
 fn yaml_document(text: str) -> yaml.Doc fails { tool_core.Error } {
-    yaml.parse_with(text, yaml.Options {
+    yaml.Doc.parse(text, yaml.Options {
         max_depth: 32, max_nodes: 16_384, max_decoded_bytes: MAX_SKILL_TEXT, max_input_bytes: MAX_SKILL_TEXT,
         max_alias_expansions: 128, allow_duplicate_keys: false, validate_aliases: true,
     }) catch { e => fail tool_core.error("Invalid YAML at line ${e.line}, column ${e.col}.") }

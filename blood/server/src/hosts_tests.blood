@@ -111,7 +111,7 @@ priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Deliver
 }
 
 test "the turn host observes nested TODO calls without enabling a missing shell or search grant" {
-    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
+    provide { model_http.AppleTlsSys, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("host-programs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let frames = std.sync.Shared.new_mutex<Vec<str>>([])
@@ -244,7 +244,7 @@ priv fn check_host_shell(ctx: tool_core.Context, lease: Option<runtime_core.Runt
 
 test "shell review ignores argument overrides and an enforcing backend receives the active lease" {
     if std.os.target() is .Windows { return }
-    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, sandbox.SandboxSys } {
+    provide { model_http.AppleTlsSys, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("leased-shell")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = config.canonicalize(tmp.path())

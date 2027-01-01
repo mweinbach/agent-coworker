@@ -21,7 +21,7 @@ priv fn last_call(items: Vec<protocol.TurnItem>) -> protocol.TurnItem fails { pr
 }
 
 test "a loopback model must actually call the tool and a retry consults the current host again before writing" {
-    provide { std.sys.Host,std.os.Libc,model_http.AppleTlsSys,std.tasks.PoolTasks,tool_files.FileSys,sandbox.SandboxSys } {
+    provide { std.sys.Host,model_http.AppleTlsSys,std.tasks.PoolTasks,tool_files.FileSys,sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-retry-execution")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?

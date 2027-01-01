@@ -82,7 +82,7 @@ priv fn http_answer(id: str) -> str {
 }
 
 test "Responses resumes after reconnect and discards the continuation on a model change" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-provider")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "gpt-5.4" }
@@ -165,7 +165,7 @@ priv fn chat_tool_call() -> str {
 }
 
 test "a model behind Chat Completions gets the results of its tools" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-chat-tools")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?
@@ -181,7 +181,7 @@ test "a model behind Chat Completions gets the results of its tools" {
 }
 
 test "Anthropic tools receive native results and model switching keeps compatible history for chat completions" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-loop-tools")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?
@@ -223,7 +223,7 @@ test "Anthropic tools receive native results and model switching keeps compatibl
 test "the approved Claude Code program owns its runtime and continuation without a provider secret" {
     // The stand-in is a shell script.
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-agent-runtime")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let script = r#"
@@ -257,7 +257,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 
 test "a program keeps the chat's conversation after a failure, with another model and other settings" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-agent-goes-on")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         // It answers with the session it goes on with. The second turn fails because the provider is busy.

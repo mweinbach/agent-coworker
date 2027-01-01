@@ -29,7 +29,7 @@ pub struct CredentialCache {
     priv entries: Vec<CacheEntry>,
 }
 
-pub impl std.Show for CredentialCache {
+impl std.Show for CredentialCache {
     fn show(c: CredentialCache, mut s: str) {
         s.push("CredentialCache { len: ")
         std.text.push_u64(mut s, c.entries.len())
@@ -501,7 +501,7 @@ pub struct ResolveSession {
     priv warnings: Vec<str>,
 }
 
-pub impl std.Show for ResolveSession {
+impl std.Show for ResolveSession {
     fn show(s: ResolveSession, mut out: str) {
         out.push("ResolveSession { step: ")
         std.Show.show(s.step, mut out)

@@ -60,7 +60,7 @@ priv struct EffortOption {
     @wire.Json(default_json: "[]") values: Vec<str>,
 }
 
-pub impl wire.Json for ReasoningOption {
+impl wire.Json for ReasoningOption {
     fn schema(_rules: wire.Rules) -> std.json.Value { wire.schema<ReasoningKind>() }
     fn decode(v: std.json.Value, _rules: wire.Rules) -> ReasoningOption fails { wire.Invalid } {
         match wire.decode<ReasoningKind>(v)?.kind {

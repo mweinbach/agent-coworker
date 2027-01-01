@@ -3,6 +3,7 @@ Package {
     name: "office_tools"
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "doc_edit" }
         Dep { name: "doc_older" }

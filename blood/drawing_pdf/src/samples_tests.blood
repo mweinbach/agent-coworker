@@ -158,7 +158,7 @@ fn read_sample(all: std.json.Value) -> Sample fails { std.NotFound, std.Malforme
 
 const TAG_SBIX: u32 = 0x73626978
 
-pub impl Fonts for SampleFonts {
+impl Fonts for SampleFonts {
     fn face(f: SampleFonts, id: drawing.FaceId) -> Option<Face> { f.faces.get_cloned(id.at) }
 
     fn file(f: SampleFonts, id: drawing.FaceId) -> [u8] { f.files[f.faces[id.at].file] }
@@ -265,7 +265,7 @@ fn sample_deltas(d: [u8], mut at: u64, flags: Vec<u8>, short: u8, same: u8) -> V
 @derive(Copy)
 struct SampleShadows {}
 
-pub impl Shadows for SampleShadows {
+impl Shadows for SampleShadows {
     fn shadow(mut s: SampleShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture> {
         let .Some(first) = op.ops.get_view(0) else { return .None }
         let .Path(one) = first else { return .None }

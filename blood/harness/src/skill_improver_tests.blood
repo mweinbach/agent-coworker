@@ -76,7 +76,7 @@ priv fn asked_for_tool(n: u64, name: str, args: str) -> str {
 }
 
 test "a model reads, edits and finishes, and gets only the improver's tools" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-improver")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?

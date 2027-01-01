@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shows a page in a real window, moves the buttons of a window, and reads a photo of a phone, which `blood test` can't do: WebKit needs the main thread of its process.
-# Usage: ./smoke.sh, on a Mac with someone logged in or on a CI runner
+# Usage: ./smoke.sh, on a Mac with someone logged in or on a CI runner. It moves the mouse for a few seconds, so leave it alone.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 

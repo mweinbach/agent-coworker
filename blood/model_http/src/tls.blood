@@ -54,7 +54,7 @@ pub layer BloodTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.N
     fn close(move link: TlsLink) { link_close(move link) }
 }
 
-fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let TlsLink { side } = move link
     match move side {
         .Blood { stream } => {
@@ -80,7 +80,7 @@ fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -
     }
 }
 
-fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
     let TlsLink { side } = move link
     match move side {
         .Blood { stream } => {

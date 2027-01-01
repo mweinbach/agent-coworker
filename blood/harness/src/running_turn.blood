@@ -2,6 +2,8 @@
 ///
 /// Between two answers of a model the message simply comes next. A program such as Codex runs a whole turn in one step,
 /// so it gets the message in the middle of it. What the program doesn't take waits until its step has ended.
+///
+/// Skills and plugins that the message names go to the model with it, as they do when a turn starts.
 namespace harness
 
 /// A message whose files are in place.
@@ -9,6 +11,8 @@ priv struct Said {
     input: PreparedInput, item: protocol.TurnItem,
     /// What a message with media was made from, in case the media doesn't fit any more.
     origin: Option<Origin> = .None,
+    /// The context of the skills and plugins that the message names. It is the last block, while there is room for it.
+    references: str = "",
 }
 
 priv struct Origin { source: protocol.TurnSteerParams, request: str }
@@ -45,8 +49,8 @@ fn drop_heard(move heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { std.sy
 }
 
 /// The next message of the user's, bound to this session and turn.
-/// `budget` is what the turn can still take.
-priv fn next_said(home: Home, job: Job, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
+/// `ctx` is that of the turn's tools, which decides which skills it may see. `budget` is what the turn can still take.
+priv fn next_said(home: Home, job: Job, ctx: tool_core.Context, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
     let .Some(s) = SteeringInput.steering() else { return .None }
     if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
     let source = s.payload ?? protocol.TurnSteerParams {
@@ -58,13 +62,16 @@ priv fn next_said(home: Home, job: Job, heard: std.sync.Shared<std.sync.Mutex<He
     }
     let input = decode_steer(source.input)?.with_references(source.references)?.with_viewing(source.viewing)
     let id = s.message_id ?? s.id
+    let references = steer_reference_prompt(input,ctx,budget.saturating_sub(input.words_size()))
+    // The whole block, and the comma before it.
+    let taken = if references.is_empty() { 0 } else { wire.encode<inference.ContentBlock>(.Text { text: references.clone() }).len() + 1 }
     if !input.files.is_empty() {
         let used: u64 = heard.with_mutex { mut h => h.media }
         // A third of what the words leave becomes less than half as base64, so the turn can go on.
-        input.media_room = std.num.min(budget.saturating_sub(input.words_size()) / 3,if used < STEER_MEDIA { STEER_MEDIA - used } else { 0 })
+        input.media_room = std.num.min(budget.saturating_sub(input.words_size() + taken) / 3,if used < STEER_MEDIA { STEER_MEDIA - used } else { 0 })
     }
     let prepared = prepare_input_at(home,job.record.data,input,id)?
-    if prepared.media > 0 && wire.encode<inference.Message>(prepared.user).len() > budget {
+    if prepared.media > 0 && wire.encode<inference.Message>(prepared.user).len() + taken > budget {
         prepared.discard()
         input.media_room = 0
         prepared = prepare_input_at(home,job.record.data,input,id)?
@@ -73,7 +80,23 @@ priv fn next_said(home: Home, job: Job, heard: std.sync.Shared<std.sync.Mutex<He
     heard.with_mutex { mut h => h.media += carried }
     let item = steer_item(source,prepared.user,job.id,s.id)
     let origin: Option<Origin> = if carried > 0 { .Some(Origin { source: source.clone(), request: s.id.clone() }) } else { .None }
-    .Some(Said { input: prepared, item, origin })
+    let said = Said { input: prepared, item, origin }
+    said.refer(references,budget)
+    .Some(said)
+}
+
+/// Adds the context of references behind the user's words, if there is room for it.
+priv fn Said.refer(mut s: Said, references: str, budget: u64) {
+    if references.is_empty() { return }
+    s.input.user.content.push(.Text { text: references.clone() })
+    s.references = references.clone()
+    if s.size() > budget { s.drop_references() }
+}
+
+priv fn Said.drop_references(mut s: Said) {
+    if s.references.is_empty() { return }
+    let _ = s.input.user.content.pop() ?? return
+    s.references = ""
 }
 
 /// About what a message takes without its media: its words, the note on what was open, and two notes for each file.
@@ -88,25 +111,27 @@ priv fn TurnInput.words_size(t: TurnInput) -> u64 {
 }
 
 /// The same message with only the paths of its files.
-priv fn Said.without_media(s: Said, home: Home, job: Job) -> Said needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+priv fn Said.without_media(s: Said, home: Home, job: Job, budget: u64) -> Said needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     let .Some(o) = s.origin else { return s.clone() }
     let input = decode_steer(o.source.input)?.with_references(o.source.references)?.with_viewing(o.source.viewing)
     input.media_room = 0
     s.input.discard()
     let prepared = prepare_input_at(home,job.record.data,input,s.input.user.id)?
     let item = steer_item(o.source,prepared.user,job.id,o.request)
-    Said { input: prepared, item }
+    let out = Said { input: prepared, item }
+    out.refer(s.references,budget)
+    out
 }
 
 fn Said.size(s: Said) -> u64 { wire.encode<inference.Message>(s.input.user).len() }
 
 /// Gives Codex what the user says, and shows its plan as the turn's checklist. `budget` is what the turn could take
 /// when the step began.
-layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64): agent_program.RunningTurn
+layer Steered(home: Home, job: Job, ctx: tool_core.Context, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64): agent_program.RunningTurn
     needs { Disk, tool_files.FileSys, Delivery, SteeringInput, tool_core.Host } {
     fn next_message() -> Option<inference.Message> {
         let spent: u64 = heard.with_mutex { mut h => h.spent }
-        match (try next_said(home,job,heard,budget.saturating_sub(spent))) {
+        match (try next_said(home,job,ctx,heard,budget.saturating_sub(spent))) {
             .Ok(.Some(said)) => {
                 let message = said.input.user.clone()
                 let size = said.size()
@@ -169,18 +194,22 @@ fn add_taken(mut budget: u64, mut messages: Vec<inference.Message>, heard: std.s
 /// Adds all that the user has sent, and tells whether there was anything. Only between two steps. The model then
 /// answers it together, as it would if the user had waited.
 fn accept_steering(
-    home: Home, job: Job, mut budget: u64, mut messages: Vec<inference.Message>,
+    home: Home, job: Job, ctx: tool_core.Context, mut budget: u64, mut messages: Vec<inference.Message>,
     sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>,
 ) -> bool needs { Disk, tool_files.FileSys, Delivery, SteeringInput } fails { protocol.Fault } {
     let any = false
     loop {
         let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
-        let .Some(next) = (if waited.is_some() { waited } else { next_said(home,job,heard,budget)? }) else { return any }
+        let .Some(next) = (if waited.is_some() { waited } else { next_said(home,job,ctx,heard,budget)? }) else { return any }
         let said = next
         let size = said.size()
         // The answer of a program that left this message waiting may have taken the room.
         if size > budget && said.origin.is_some() {
-            said = said.without_media(home,job)?
+            said = said.without_media(home,job,budget)?
+            size = said.size()
+        }
+        if size > budget && !said.references.is_empty() {
+            said.drop_references()
             size = said.size()
         }
         if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }

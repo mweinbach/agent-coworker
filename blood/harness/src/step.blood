@@ -319,7 +319,7 @@ priv fn converse(
         }
         let provider = spec.display_name.clone()
         left = .None
-        let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard,budget) } {
+        let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,ctx,sink,heard,budget) } {
             try providers.step(spec, request, plan.catalog, home.proxies(), mut aws, auth.programs)
         }
         add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
@@ -361,7 +361,7 @@ priv fn converse(
         let more = step.message.provider_meta.extra.get_cloned(inference.GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true })
         if calls.is_empty() && !more && !turn.pending() {
             if round == rounds { success = true; break }
-            let more_input = accept_steering(home,j,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
+            let more_input = accept_steering(home,j,ctx,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
             if !more_input { success = true; break }
             continue
         }
@@ -414,7 +414,7 @@ priv fn converse(
                 } else { .None }
                 if compact.collect(through,generated) { state.continuation = .None }
             }
-            let _ = accept_steering(home,j,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
+            let _ = accept_steering(home,j,ctx,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
         }
     }
     if stop is .Some(why) && !tool_core.Host.cancelled() { sink.with_mutex { mut s => s.last_words(why) } }

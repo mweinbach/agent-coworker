@@ -22,9 +22,9 @@ test "all that the user sent during a step goes into the next one" {
         let budget: u64 = 1_000_000
         let messages: Vec<inference.Message> = []
         provide { Queued(waiting) } {
-            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)?
             assert messages.len() == 2 && messages[0].role is .User && messages[1].role is .User
-            assert !accept_steering(h,job,mut budget,mut messages,sink,heard)? && messages.len() == 2
+            assert !accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)? && messages.len() == 2
         }
     }
 }
@@ -61,7 +61,7 @@ test "files sent during a turn reach the model, and those that don't fit go alon
         let budget: u64 = 100_000
         let messages: Vec<inference.Message> = []
         provide { Queued(waiting) } {
-            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)?
             assert messages.len() == 2
             assert messages[0].content.len() == 2 && messages[0].content[1] is .Media { kind: .Document, .. }
             // The second one would have left too little for the rest of the turn.
@@ -70,7 +70,7 @@ test "files sent during a turn reach the model, and those that don't fit go alon
             heard.with_mutex { mut all => all.media = STEER_MEDIA }
             waiting.with_mutex { mut all => all.push(steer_file(job,"three",small)) }
             budget = 16_777_216
-            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)?
             assert messages.len() == 3 && messages[2].content.len() == 1 && input_text(messages[2]).starts_with("[Attached file saved to: ")
         }
     }
@@ -110,13 +110,13 @@ test "media leaves room for the words of its message and for what a program alre
         let budget: u64 = 100_000
         let messages: Vec<inference.Message> = []
         provide { Queued(waiting) } {
-            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)?
             assert messages.len() == 1 && messages[0].content.len() == 1
             waiting.with_mutex { mut all => all.push(steer_file(job,"two",plan)) }
             waiting.with_mutex { mut all => all.push(steer_file(job,"three",plan)) }
             waiting.with_mutex { mut all => all.push(steer_file(job,"four",plan)) }
             budget = 140_000
-            provide { Steered(h,job,sink,heard,budget) } {
+            provide { Steered(h,job,resolved_ctx(h),sink,heard,budget) } {
                 let .Some(two) = agent_program.RunningTurn.next_message() else { assert false; return }
                 assert two.content.len() == 2
                 agent_program.RunningTurn.took(two.id,true)
@@ -131,9 +131,208 @@ test "media leaves room for the words of its message and for what a program alre
             assert messages.len() == 3
             // The program's answer took the room of the message that waits.
             budget = 10_000
-            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert accept_steering(h,job,resolved_ctx(h),mut budget,mut messages,sink,heard)?
             assert messages.len() == 4 && messages[3].id == "three" && messages[3].content.len() == 1
             assert input_text(messages[3]).starts_with("[Attached uploaded file: $path")
+        }
+    }
+}
+
+priv fn steer_skill(home: Home, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = config.join(home.cwd,".cowork/skills/$name")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(config.join(folder,"SKILL.md"),"---\nname: $name\ndescription: About $name\n---\n$body\n")?
+}
+
+priv fn steer_words(job: Job, id: str, words: str, refs: Vec<protocol.TurnReference> = []) -> Steering {
+    let payload = protocol.TurnSteerParams {
+        thread_id: job.record.session_id.clone(), turn_id: .Some(job.id.clone()), client_message_id: .Some(id.clone()),
+        input: .Text(words.clone()), references: .Some(refs.clone()),
+    }
+    Steering { id: id.clone(), message_id: .Some(id.clone()), text: words.clone(), payload: .Some(payload) }
+}
+
+/// What the model gets behind the words of a message.
+priv fn behind_words(m: inference.Message) -> str {
+    let out = ""
+    for i in 1..m.content.len() { if m.content[i] is .Text { text, .. } { out.push(text) } }
+    out
+}
+
+test "mentions and references sent during a turn reach the model as they do at its start" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = input_home(tmp.path())
+        h.endpoint = .Some("http://127.0.0.1:1")
+        steer_skill(h,"chart","draw-the-chart")?
+        steer_skill(h,"tidy","tidy-the-table")?
+        let job = reserve(h,runtime_input(h)?)?
+        let ctx = resolved_ctx(h)
+        let tidy: Vec<protocol.TurnReference> = [protocol.TurnReference { kind: .Skill, name: "tidy" }]
+        let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([
+            Steering { id: "one", message_id: .None, text: "Now use @Chart." },
+            steer_words(job,"two","And this.",tidy),
+            steer_words(job,"three","Ask me@chart or @nobody."),
+        ])
+        defer std.sync.Shared.release_mutex(move waiting)
+        let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
+        defer std.sync.Shared.release_mutex(move sink)
+        let budget: u64 = 1_000_000
+        let messages: Vec<inference.Message> = []
+        provide { Queued(waiting) } {
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert messages.len() == 3
+            assert input_text(messages[0]) == "Now use @Chart." && behind_words(messages[0]).contains("draw-the-chart")
+            assert behind_words(messages[0]) == reference_prompt("Now use @Chart.",[],ctx)?
+            assert input_text(messages[1]) == "And this." && behind_words(messages[1]).contains("tidy-the-table")
+            assert messages[2].content.len() == 1
+            let spent: u64 = 0
+            for m in messages { spent += wire.encode<inference.Message>(m).len() }
+            assert budget == 1_000_000 - spent
+            let shown: Vec<protocol.TurnItem> = sink.with_mutex { mut all => all.items.clone() }
+            assert shown.len() == 3
+            for item in shown {
+                let seen = wire.encode<protocol.TurnItem>(item)
+                assert !seen.contains("skill_context") && !seen.contains("draw-the-chart")
+            }
+            assert raw_user_words(std.json.Value.parse(wire.encode<inference.Message>(messages[0]))?) == .Some("Now use @Chart.")
+            // Only what this turn may see.
+            ctx.allowed_skills = .Some(["tidy"])
+            waiting.with_mutex { mut all => all.push(steer_words(job,"four","Use @chart.",tidy)) }
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert behind_words(messages[3]).contains("tidy-the-table") && !behind_words(messages[3]).contains("draw-the-chart")
+        }
+    }
+}
+
+test "references stay with a message that a program gets, and when its media has to go" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering-refs-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = input_home(tmp.path())
+        h.endpoint = .Some("http://127.0.0.1:1")
+        steer_skill(h,"chart","draw-the-chart")?
+        let job = reserve(h,runtime_input(h)?)?
+        let ctx = resolved_ctx(h)
+        let (_,path) = write_upload(h,"plan.pdf",std.bytes.of_str("%PDF-1.4 ${"x".repeat(30_000)}"))?
+        let plan: protocol.SteerInput = .UploadedFile(protocol.UploadedFile { filename: "plan.pdf", path: path.clone(), mime_type: "application/pdf" })
+        let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([
+            steer_words(job,"one","Use @chart."), steer_file(job,"two",plan,"Use @chart."), steer_file(job,"three",plan,"Use @chart."),
+        ])
+        defer std.sync.Shared.release_mutex(move waiting)
+        let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
+        defer std.sync.Shared.release_mutex(move sink)
+        let budget: u64 = 1_000_000
+        let messages: Vec<inference.Message> = []
+        provide { Queued(waiting) } {
+            provide { Steered(h,job,ctx,sink,heard,budget) } {
+                let .Some(one) = agent_program.RunningTurn.next_message() else { assert false; return }
+                assert behind_words(one).contains("draw-the-chart")
+                agent_program.RunningTurn.took(one.id,true)
+                let .Some(two) = agent_program.RunningTurn.next_message() else { assert false; return }
+                assert two.content.len() == 3 && two.content[1] is .Media { .. } && behind_words(two).contains("draw-the-chart")
+                agent_program.RunningTurn.took(two.id,false)
+                let .Some(three) = agent_program.RunningTurn.next_message() else { assert false; return }
+                agent_program.RunningTurn.took(three.id,false)
+            }
+            add_taken(mut budget,mut messages,heard)?
+            assert messages.len() == 1 && behind_words(messages[0]).contains("draw-the-chart")
+            let held: Vec<Said> = heard.with_mutex { mut all => std.mem.replace(mut all.waiting,[]) }
+            heard.with_mutex { mut all => all.waiting.push(held[0].clone()) }
+            budget = 10_000
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert messages[1].content.len() == 2 && behind_words(messages[1]).contains("draw-the-chart")
+            // Without room for the skill the message still arrives.
+            heard.with_mutex { mut all => all.waiting.push(held[1].clone()) }
+            budget = wire.encode<inference.Message>(messages[1]).len() - 100
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert messages[2].content.len() == 1 && input_text(messages[2]).starts_with("Use @chart.")
+            // The same holds for a message that never had media.
+            let note: protocol.SteerInput = .File(protocol.FileContent { filename: "note.txt", mime_type: "text/plain", content_base64: "YWJj" })
+            for plain in [steer_words(job,"four","Use @chart."),steer_file(job,"five",note,"Use @chart.")] {
+                let i = messages.len()
+                waiting.with_mutex { mut all => all.push(plain.clone()) }
+                let full: u64 = 0
+                provide { Steered(h,job,ctx,sink,heard,1_000_000) } {
+                    let .Some(left) = agent_program.RunningTurn.next_message() else { assert false; return }
+                    assert left.content.len() == 2 && behind_words(left).contains("draw-the-chart")
+                    full = wire.encode<inference.Message>(left).len()
+                    agent_program.RunningTurn.took(left.id,false)
+                }
+                budget = full - 1
+                assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+                assert messages.len() == i+1 && messages[i].content.len() == 1 && input_text(messages[i]).starts_with("Use @chart.")
+            }
+        }
+    }
+}
+
+test "references beyond the limits stay out of a message sent during a turn, and the turn goes on" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering-refs-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = input_home(tmp.path())
+        h.endpoint = .Some("http://127.0.0.1:1")
+        steer_skill(h,"huge","h".repeat(300_000))?
+        steer_skill(h,"chart","draw-the-chart")?
+        let job = reserve(h,runtime_input(h)?)?
+        let ctx = resolved_ctx(h)
+        assert (try reference_prompt("@huge @chart",[],ctx)).is_err()
+        let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([steer_words(job,"one","@huge @chart")])
+        defer std.sync.Shared.release_mutex(move waiting)
+        let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
+        defer std.sync.Shared.release_mutex(move sink)
+        let budget: u64 = 1_000_000
+        let messages: Vec<inference.Message> = []
+        provide { Queued(waiting) } {
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert behind_words(messages[0]).contains("draw-the-chart") && behind_words(messages[0]).len() < 10_000
+            waiting.with_mutex { mut all => all.push(steer_words(job,"two","@chart")) }
+            budget = 1_100
+            assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+            assert messages[1].content.len() == 1 && input_text(messages[1]) == "@chart"
+        }
+        let many = ""
+        for i in 0..40 {
+            steer_skill(h,"s$i","body-$i.")?
+            many.push("@s$i ")
+        }
+        let kept = steer_reference_prompt(TurnInput { text: many },ctx,1_000_000)
+        assert kept.contains("body-31.") && !kept.contains("body-32.")
+    }
+}
+
+test "a running turn sends the skill that a later message names to the model" {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys, KeptFrames } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering-refs-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = scripted_home(tmp.path(),server)
+        steer_skill(h,"chart","draw-the-chart")?
+        steer_skill(h,"tidy","tidy-the-table")?
+        std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"proof")?
+        // After the model's last answer, and after a tool call.
+        for first in [false,true] {
+            let job = reserve(h,runtime_input(h)?)?
+            let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([
+                steer_words(job,"later","Now use @chart.",[protocol.TurnReference { kind: .Skill, name: "tidy" }]),
+            ])
+            defer std.sync.Shared.release_mutex(move waiting)
+            let (completion,posted) = provide { Queued(waiting) } { steered_step(h,job,[anthropic_response(first),anthropic_response(false)],server) }
+            let .Ok(done) = completion else { assert false; return }
+            assert done.result.success && done.result.messages.len() == (if first { 5 } else { 4 })
+            let said = done.result.messages[done.result.messages.len()-2]
+            assert said.id == "later" && behind_words(said).contains("draw-the-chart") && behind_words(said).contains("tidy-the-table")
+            if !first { assert posted.contains("draw-the-chart") && posted.contains("tidy-the-table") }
+            save(h,job,done.result)?
         }
     }
 }

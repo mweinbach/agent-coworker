@@ -1,0 +1,26 @@
+/// What a finished turn tells about the skills it used.
+namespace server
+
+test "a skill named during a turn counts as used, and the transcript keeps the turn's first message" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("skill-steer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        home.endpoint = .Some("http://127.0.0.1:1")
+        harness.check(home)?
+        let .ThreadStart(made) = harness.route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let job = harness.reserve(home,protocol.TurnStartParams {
+            thread_id: made.thread.id.clone(), input: .Text("Start here"), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        })?
+        let later = inference.Message { id: "later", role: .User, created_at: "", content: [
+            .Text { text: "Now @tidy" }, .Text { text: "<skill_context name=\"tidy\">\nBody\n</skill_context>" },
+        ] }
+        let done = harness.Finished { messages: [later.clone()], text: "Done", success: true,
+            items: [harness.accepted_item(later,job.id,.Some("later"),.Some("request"),[])] }
+        let .Some(note) = skill_note(job,done) else { assert false; return }
+        assert note.uses.len() == 1 && note.uses[0].0 == "tidy" && note.uses[0].1 is .AtMention
+        assert note.talk.transcript == "[user] Start here\n[user] Now @tidy"
+    }
+}

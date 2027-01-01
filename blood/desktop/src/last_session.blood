@@ -199,8 +199,9 @@ fn State.go_back_to(mut s: State, place: LastPlace) {
 }
 
 priv fn State.reopen_chat(mut s: State, id: str, title: str) {
-    if s.chat_at(id) is .Some(at) { if s.chats[at].archived { return } }
-    else { s.chats.push(Chat { id: id.clone(), title: if title == "" { "Chat" } else { title.clone() } }) }
+    if s.chat_at(id) is .Some(at) {
+        if s.chats[at].archived { s.take_over_draft("${s.root.len()}:${s.root}$id"); return }
+    } else { s.chats.push(Chat { id: id.clone(), title: if title == "" { "Chat" } else { title.clone() } }) }
     s.switch_quietly(id)
     if s.active == id { s.session.chat = id.clone() }
 }
@@ -272,8 +273,12 @@ priv fn State.leave_old_chat(mut s: State, why: LeftChat, message: str) {
         s.error = "“${shorten(title,80)}” couldn't be opened again. ${shorten(message,300)}"
         return
     }
-    if s.drafts.remove(key) is .Some(old) { s.show_draft(drafts_joined(s.draft_now(),old)) }
+    s.take_over_draft(key)
     if why == .Gone { s.chats.retain({ c => c.id != id }); s.forget_chat(id) }
+}
+
+priv fn State.take_over_draft(mut s: State, key: str) {
+    if s.drafts.remove(key) is .Some(old) { s.show_draft(drafts_joined(s.draft_now(),old)) }
 }
 
 /// Reads the file that comes back, and gives up on it when the user went elsewhere meanwhile. True if the screen changed.
@@ -288,6 +293,7 @@ fn State.session_turn(mut s: State) -> bool {
         // Who opened the settings meanwhile finds the file on the way back.
         if s.screen != .Chat || s.link != .Open || s.reconnect { return false }
         s.session.file = ""
+        // A deck takes its place at once and fills it in there, so nothing has to be called off later.
         if is_slides_path(path) { s.open_slides(move path); return true }
         s.fetch_file(path)
         if s.browser.busy { s.session.file = move path; s.session.stamp = s.browser.stamp }
@@ -303,6 +309,15 @@ fn State.session_turn(mut s: State) -> bool {
 
 /// Whether this file opens by itself, so that the keyboard stays in the message box.
 fn State.comes_back_alone(s: State, path: str) -> bool { s.session.file != "" && s.session.file == path }
+
+/// Looks once more for the file that is about to come back, as the server may have taken a while.
+fn State.recheck_session_file(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.session.file == "" || s.session.stamp != 0 || s.root != s.session.root || s.link != .Open || s.reconnect || s.screen != .Chat || s.browser.busy { return false }
+    let path = s.session.file.clone()
+    if s.chrome.tab != .File(path.clone()) || !s.files_open { return false }
+    let .Err(e) = try std.sys.Fs.stat(path) else { return false }
+    e.kind == .NotFound && s.file_stayed_away(path,0)
+}
 
 /// The file that was to come back is gone. True if that was dealt with quietly.
 fn State.file_stayed_away(mut s: State, path: str, stamp: u64) -> bool {

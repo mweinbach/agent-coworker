@@ -389,7 +389,8 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
 }
 
 priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, drawing_fonts.FontFiles } {
-    let dirty = s.look_around(now)
+    let dirty = s.recheck_session_file()
+    if s.look_around(now) { dirty = true }
     if r.find_slot(id) is .Some(i) && r.take_slot(i) is .Some(slot) {
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }

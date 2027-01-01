@@ -285,3 +285,35 @@ test "a damaged or foreign record is ignored or trimmed" {
     s.files_open = false
     assert s.place_now().open
 }
+
+test "a chat that is already known as archived hands over its draft at once" {
+    let s = State { root: "/work", chats: [Chat { id: "one", title: "One", archived: true }] }
+    s.set_draft("New")
+    s.drafts.insert("5:/workone",Draft { text: "Old", files: [] })
+    s.go_back_to(LastPlace { folder: "/work", chat: "one" })
+    assert s.active == "" && s.draft_text() == "New\n\nOld" && s.drafts.is_empty()
+}
+
+test "a workbook or deck that went away while the server started is dropped quietly" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        for name in ["gone.xlsx","gone.pptx","later.xlsx"] {
+            let path = host_path.join(root,name)
+            let tab = RailTab.File(path.clone())
+            let s = State { root: root.clone() }
+            s.go_back_to(LastPlace { folder: root.clone(), open: true, tabs: [.Files,tab.clone()], tab: tab.clone() })
+            s.session_connects()
+            if name == "later.xlsx" {
+                let _ = s.session_turn()
+                assert s.browser.busy
+                s.read_sheet(path,s.browser.stamp)
+            } else {
+                assert s.recheck_session_file()
+                let _ = s.session_turn()
+            }
+            assert s.error == "" && !s.browser.busy && s.chrome.rail == [RailTab.Files] && s.chrome.tab == .Files && s.open_path() == ""
+        }
+    }
+}

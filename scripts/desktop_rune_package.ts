@@ -39,24 +39,6 @@ const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const EXPECTED_MAC_EXECUTABLE_NAME = "Cowork";
 const EXPECTED_PRODUCT_NAME = "Cowork";
 
-function resolveMacDmgName(arch: string, version: string): string {
-  const normVersion = normalizeSemverVersion(version);
-  const macArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x64";
-  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.dmg`;
-}
-
-function resolveMacUpdaterPayloadName(arch: string, version: string): string {
-  const normVersion = normalizeSemverVersion(version);
-  const macArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x64";
-  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.app.tar.zst`;
-}
-
-function resolveLegacyMacZipName(arch: string, version: string): string {
-  const normVersion = normalizeSemverVersion(version);
-  const normArch = normalizeArchName(arch);
-  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${normArch}-mac.zip`;
-}
-
 function resolveWindowsUpdaterPayloadName(arch: string, version: string): string {
   const normVersion = normalizeSemverVersion(version);
   const winArch = normalizeArchName(arch) === "arm64" ? "arm64" : "x64";
@@ -198,11 +180,17 @@ export function normalizeArchName(raw: string): "arm64" | "x64" {
   }
 }
 
+/** macOS packages are built for Apple silicon only. */
+function assertMacArch(arch: string): void {
+  resolveRustCompileTarget("darwin", normalizeArchName(arch));
+}
+
 export function resolvePlatformKey(platform: NodeJS.Platform, arch: string): UpdaterPlatformKey {
   const normArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x86_64";
   switch (platform) {
     case "darwin":
-      return `macos-${normArch}` as UpdaterPlatformKey;
+      assertMacArch(arch);
+      return "macos-aarch64";
     case "win32":
       return `windows-${normArch}` as UpdaterPlatformKey;
     case "linux":
@@ -249,11 +237,12 @@ export function resolveUpdaterTargets(
   const normArch = normalizeArchName(arch);
   const keyArch = normArch === "arm64" ? "aarch64" : "x86_64";
   if (platform === "darwin") {
+    const { updaterPayloadName } = resolveMacArchiveNames(normArch, normVersion);
     if (!formats.includes("app")) return [];
     return [
       {
-        targetKey: `darwin-${keyArch}`,
-        fileName: resolveMacUpdaterPayloadName(normArch, normVersion),
+        targetKey: "darwin-aarch64",
+        fileName: updaterPayloadName,
         source: "pack-app",
       },
     ];
@@ -295,12 +284,12 @@ function resolveLinuxAppImageName(arch: string, version: string): string {
 }
 
 export function resolveMacArchiveNames(arch: string, version: string) {
-  const normVersion = normalizeSemverVersion(version);
-  const normArch = normalizeArchName(arch);
+  assertMacArch(arch);
+  const prefix = `${EXPECTED_PRODUCT_NAME}_${normalizeSemverVersion(version)}`;
   return {
-    dmgName: resolveMacDmgName(normArch, normVersion),
-    updaterPayloadName: resolveMacUpdaterPayloadName(normArch, normVersion),
-    legacyZipName: resolveLegacyMacZipName(normArch, normVersion),
+    dmgName: `${prefix}_aarch64.dmg`,
+    updaterPayloadName: `${prefix}_aarch64.app.tar.zst`,
+    legacyZipName: `${prefix}_arm64-mac.zip`,
   };
 }
 
@@ -1569,9 +1558,8 @@ async function packageMacPostArtifacts(params: {
     updaterTargets,
     coworkRelease,
   } = params;
-  const normArch = normalizeArchName(arch);
   const appPath = path.join(outDir, "Cowork.app");
-  const names = resolveMacArchiveNames(normArch, version);
+  const names = resolveMacArchiveNames(arch, version);
   const dmgPath = path.join(outDir, names.dmgName);
   const payloadPath = path.join(outDir, names.updaterPayloadName);
   const zipPath = path.join(outDir, names.legacyZipName);
@@ -1951,7 +1939,7 @@ if (import.meta.main) {
         "Options:",
         "  --target <os-arch|triple>   Target platform (default: host OS/arch)",
         "  --platform <darwin|win32|linux>",
-        "  --arch <arm64|x64>",
+        "  --arch <arm64|x64>          Target architecture (macOS: arm64 only)",
         "  --formats <a,b>             Comma-separated cargo-packager formats",
         "  --version <semver>          Override package version",
         "  --print-version             Print resolved package version and exit",

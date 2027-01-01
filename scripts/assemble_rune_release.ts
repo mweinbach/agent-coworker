@@ -161,7 +161,6 @@ function resolveLegacyPayloadNames(version: string) {
   const norm = normalizeSemverVersion(version);
   return {
     macArm64: `Cowork_${norm}_arm64-mac.zip`,
-    macX64: `Cowork_${norm}_x64-mac.zip`,
     winX64: `Cowork_${norm}_x64-setup.exe`,
     winArm64: `Cowork_${norm}_arm64-setup.exe`,
   };
@@ -310,22 +309,6 @@ function selectPresentFiles(entries: ReadonlyArray<readonly [boolean, string]>):
   return entries.filter(([present]) => present).map(([, name]) => name);
 }
 
-function resolveExpectedMacFiles(
-  requireComplete: boolean,
-  hasMacArm64: boolean,
-  hasMacX64: boolean,
-  names: { macArm64: string; macX64: string },
-): string[] {
-  if (requireComplete) {
-    return [names.macArm64, names.macX64];
-  }
-  const present = selectPresentFiles([
-    [hasMacArm64, names.macArm64],
-    [hasMacX64, names.macX64],
-  ]);
-  return present.length > 0 ? present : [names.macArm64];
-}
-
 async function writeLegacyElectronFeeds(params: {
   outDir: string;
   version: string;
@@ -334,9 +317,8 @@ async function writeLegacyElectronFeeds(params: {
 }): Promise<string[]> {
   const { outDir, version, pubDate, requireComplete } = params;
   const names = resolveLegacyPayloadNames(version);
-  const [hasMacArm64, hasMacX64, hasWinX64, hasWinArm64] = await Promise.all([
+  const [hasMacArm64, hasWinX64, hasWinArm64] = await Promise.all([
     fileExistsAsRegularFile(path.join(outDir, names.macArm64)),
-    fileExistsAsRegularFile(path.join(outDir, names.macX64)),
     fileExistsAsRegularFile(path.join(outDir, names.winX64)),
     fileExistsAsRegularFile(path.join(outDir, names.winArm64)),
   ]);
@@ -344,7 +326,6 @@ async function writeLegacyElectronFeeds(params: {
   if (requireComplete) {
     const missing = selectPresentFiles([
       [!hasMacArm64, names.macArm64],
-      [!hasMacX64, names.macX64],
       [!hasWinX64, names.winX64],
       [!hasWinArm64, names.winArm64],
     ]);
@@ -356,13 +337,9 @@ async function writeLegacyElectronFeeds(params: {
   }
 
   const written: string[] = [];
-  const macFiles = selectPresentFiles([
-    [hasMacArm64, names.macArm64],
-    [hasMacX64, names.macX64],
-  ]);
   const feedSpecs: Array<{ feedName: string; fileNames: string[] }> = [];
-  if (macFiles.length > 0) {
-    feedSpecs.push({ feedName: LEGACY_MAC_FEED_NAME, fileNames: macFiles });
+  if (hasMacArm64) {
+    feedSpecs.push({ feedName: LEGACY_MAC_FEED_NAME, fileNames: [names.macArm64] });
   }
   if (hasWinX64) {
     feedSpecs.push({ feedName: LEGACY_WINDOWS_X64_FEED_NAME, fileNames: [names.winX64] });
@@ -452,10 +429,9 @@ async function verifyLegacyElectronFeeds(params: {
 }): Promise<string[]> {
   const { dir, version, requireComplete } = params;
   const names = resolveLegacyPayloadNames(version);
-  const [hasMacArm64, hasMacX64, hasWinX64, hasWinArm64, hasMacFeed, hasWinX64Feed, hasWinArmFeed] =
+  const [hasMacArm64, hasWinX64, hasWinArm64, hasMacFeed, hasWinX64Feed, hasWinArmFeed] =
     await Promise.all([
       fileExistsAsRegularFile(path.join(dir, names.macArm64)),
-      fileExistsAsRegularFile(path.join(dir, names.macX64)),
       fileExistsAsRegularFile(path.join(dir, names.winX64)),
       fileExistsAsRegularFile(path.join(dir, names.winArm64)),
       fileExistsAsRegularFile(path.join(dir, LEGACY_MAC_FEED_NAME)),
@@ -464,13 +440,13 @@ async function verifyLegacyElectronFeeds(params: {
     ]);
 
   const checks: Array<Promise<string>> = [];
-  if (requireComplete || hasMacArm64 || hasMacX64 || hasMacFeed) {
+  if (requireComplete || hasMacArm64 || hasMacFeed) {
     checks.push(
       verifySingleLegacyElectronFeed({
         dir,
         feedName: LEGACY_MAC_FEED_NAME,
         version,
-        expectedFiles: resolveExpectedMacFiles(requireComplete, hasMacArm64, hasMacX64, names),
+        expectedFiles: [names.macArm64],
       }).then(() => LEGACY_MAC_FEED_NAME),
     );
   }

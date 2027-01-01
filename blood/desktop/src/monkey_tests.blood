@@ -2,7 +2,7 @@
 namespace desktop
 
 /// The first thing that random input breaks in a scene, or nothing.
-priv fn played(scene: str, seed: u64, steps: u64) -> str needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn played(scene: str, seed: u64, steps: u64) -> str needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     provide { ui_desktop.Host.Memory, native_shell.System.Nothing, drawing_fonts.FontFiles.Nothing, std.sys.MemFs } {
         let m = Monkey.new(scene,seed,false)
         for _ in 0..steps {

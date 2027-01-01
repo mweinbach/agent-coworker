@@ -47,9 +47,9 @@ struct Samples {
 }
 
 /// What a step needs from outside.
-bundle PerfHost = { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host, drawing_fonts.FontFiles }
+bundle PerfHost = { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host, drawing_fonts.FontFiles }
 
-fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host } {
+fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host } {
     let cases = PERF_CASES.split("\n")
     let o = PerfOptions {}
     let i: u64 = 1

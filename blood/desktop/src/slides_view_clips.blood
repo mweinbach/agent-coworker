@@ -112,7 +112,7 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
 }
 
 /// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
-fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host } {
+fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Process } {
     if !s.slides.wants_window() { return false }
     let changed = s.slides.textures(mut win)
     if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
@@ -137,7 +137,7 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
         changed = true
         let title = match goal { .Picture => "Add a picture", .Media => "Add a video or sound", .Sound(_) => "Choose a WAV sound", .Captions(_) => "Choose captions (.vtt)" }
         let options = ui_desktop.OpenFileOptions { title: .Some(title), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
-        let .Ok(chosen) = try ui_desktop.open_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        let .Ok(chosen) = try pick_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
         if chosen is .Some(paths) && !paths.is_empty() { if goal is .Picture { s.slides.act(.PastedFiles(paths)) } else { s.slides.read_file(paths[0],goal) } }
     }
     if std.mem.take(mut s.slides.file.choose_target) {
@@ -148,7 +148,7 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
             title: .Some("Save a copy in this project"), directory: .Some(host_path.parent(path) ?? s.root.clone()),
             default_name: .Some(last_name(slides_beside(path,1,false))), allowed_extensions: [ext],
         }
-        let .Ok(chosen) = try ui_desktop.save_file(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        let .Ok(chosen) = try pick_save(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
         let .Some(target) = chosen else { return true }
         if !allowed(s.root,target) { s.slides.error = "Choose a place in this project." } else { s.save_slides(.Some(target)) }
     }

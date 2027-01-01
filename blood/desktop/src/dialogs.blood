@@ -1,0 +1,193 @@
+/// File and folder pickers. `ui_desktop` has them on macOS and Windows. On Linux it does not, so
+/// zenity, kdialog or yad is used instead, the same way `xdg-open` and `notify-send` already are.
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum DialogKind { Zenity, Kdialog }
+
+priv enum Chooser {
+    Missing
+    Cancel
+    Done { text: str }
+}
+
+/// Opens a file or folder picker. On Linux, when the window library has no panel, zenity, kdialog
+/// or yad is used.
+fn pick_files(opts: ui_desktop.OpenFileOptions) -> Option<Vec<str>> needs { ui_desktop.Host, std.sys.Process } fails { ui_desktop.Error } {
+    try { return ui_desktop.open_files(opts)? } catch {
+        ui_desktop.Error.Unsupported => {
+            if std.os.target() is .Linux { return linux_open(opts)? }
+            fail .Unsupported
+        }
+        ui_desktop.Error.InvalidUrl { message } => fail .InvalidUrl { message }
+        ui_desktop.Error.InvalidInput { message } => fail .InvalidInput { message }
+        ui_desktop.Error.Failed { message } => fail .Failed { message }
+    }
+}
+
+/// Opens a save-file dialog. On Linux, when the window library has no panel, zenity, kdialog or
+/// yad is used.
+fn pick_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { ui_desktop.Host, std.sys.Process } fails { ui_desktop.Error } {
+    try { return ui_desktop.save_file(opts)? } catch {
+        ui_desktop.Error.Unsupported => {
+            if std.os.target() is .Linux { return linux_save(opts)? }
+            fail .Unsupported
+        }
+        ui_desktop.Error.InvalidUrl { message } => fail .InvalidUrl { message }
+        ui_desktop.Error.InvalidInput { message } => fail .InvalidInput { message }
+        ui_desktop.Error.Failed { message } => fail .Failed { message }
+    }
+}
+
+priv fn linux_open(opts: ui_desktop.OpenFileOptions) -> Option<Vec<str>> needs { std.sys.Process } fails { ui_desktop.Error } {
+    ui_desktop.validate_open_options(opts)?
+    if take_open("zenity",.Zenity,opts)? is .Some(paths) { return paths }
+    if take_open("kdialog",.Kdialog,opts)? is .Some(paths) { return paths }
+    if take_open("yad",.Zenity,opts)? is .Some(paths) { return paths }
+    fail .Failed { message: "Install zenity or kdialog to choose files." }
+}
+
+priv fn linux_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { std.sys.Process } fails { ui_desktop.Error } {
+    ui_desktop.validate_save_options(opts)?
+    if take_save("zenity",.Zenity,opts)? is .Some(path) { return path }
+    if take_save("kdialog",.Kdialog,opts)? is .Some(path) { return path }
+    if take_save("yad",.Zenity,opts)? is .Some(path) { return path }
+    fail .Failed { message: "Install zenity or kdialog to choose a file." }
+}
+
+/// `.None` means the program was not there. `.Some(.None)` is a cancel. `.Some(.Some(paths))` is a choice.
+priv fn take_open(program: str, kind: DialogKind, opts: ui_desktop.OpenFileOptions) -> Option<Option<Vec<str>>> needs { std.sys.Process } fails { ui_desktop.Error } {
+    match run_dialog(program,dialog_open_args(kind,opts)) {
+        .Missing => .None
+        .Cancel => .Some(.None)
+        .Done { text } => .Some(.Some(read_open(kind,text,opts)?))
+    }
+}
+
+priv fn take_save(program: str, kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Option<Option<str>> needs { std.sys.Process } fails { ui_desktop.Error } {
+    match run_dialog(program,dialog_save_args(kind,opts)) {
+        .Missing => .None
+        .Cancel => .Some(.None)
+        .Done { text } => .Some(.Some(dialog_path(text)?))
+    }
+}
+
+/// Runs `program` with these arguments, for tests that supply a script in place of zenity.
+fn run_dialog(program: str, args: [str]) -> Chooser needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd,a) }
+    cmd.stderr = .Null
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .Missing }
+    if out.status is .Code { code: 0 } { .Done { text: out.stdout.clone() } } else { .Cancel }
+}
+
+fn dialog_open_args(kind: DialogKind, opts: ui_desktop.OpenFileOptions) -> Vec<str> {
+    match kind {
+        .Zenity => zenity_open_args(opts)
+        .Kdialog => kdialog_open_args(opts)
+    }
+}
+
+fn dialog_save_args(kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+    match kind {
+        .Zenity => zenity_save_args(opts)
+        .Kdialog => kdialog_save_args(opts)
+    }
+}
+
+priv fn zenity_open_args(opts: ui_desktop.OpenFileOptions) -> Vec<str> {
+    let args: Vec<str> = ["--file-selection"]
+    if opts.title is .Some(t) { args.push("--title=$t") }
+    if opts.prompt is .Some(p) { args.push("--ok-label=$p") }
+    if opts.can_choose_directories && !opts.can_choose_files { args.push("--directory") }
+    if opts.allows_multiple {
+        args.push("--multiple")
+        args.push("--separator=|")
+    }
+    if opts.directory is .Some(dir) { args.push("--filename=${folder_start(dir)}") }
+    for ext in opts.allowed_extensions { args.push("--file-filter=$ext | *.$ext") }
+    args
+}
+
+priv fn zenity_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+    let args: Vec<str> = ["--file-selection","--save","--confirm-overwrite"]
+    if opts.title is .Some(t) { args.push("--title=$t") }
+    if opts.prompt is .Some(p) { args.push("--ok-label=$p") }
+    if save_start(opts) is .Some(start) { args.push("--filename=$start") }
+    for ext in opts.allowed_extensions { args.push("--file-filter=$ext | *.$ext") }
+    args
+}
+
+priv fn kdialog_open_args(opts: ui_desktop.OpenFileOptions) -> Vec<str> {
+    let args: Vec<str> = []
+    if opts.title is .Some(t) {
+        args.push("--title")
+        args.push(t.clone())
+    }
+    if opts.allows_multiple {
+        args.push("--multiple")
+        args.push("--separate-output")
+    }
+    if opts.can_choose_directories && !opts.can_choose_files {
+        args.push("--getexistingdirectory")
+        args.push((opts.directory ?? ".").clone())
+    } else {
+        args.push("--getopenfilename")
+        args.push((opts.directory ?? ".").clone())
+        if !opts.allowed_extensions.is_empty() { args.push(kdialog_filter(opts.allowed_extensions)) }
+    }
+    args
+}
+
+priv fn kdialog_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+    let args: Vec<str> = []
+    if opts.title is .Some(t) {
+        args.push("--title")
+        args.push(t.clone())
+    }
+    args.push("--getsavefilename")
+    args.push((save_start(opts) ?? ".").clone())
+    if !opts.allowed_extensions.is_empty() { args.push(kdialog_filter(opts.allowed_extensions)) }
+    args
+}
+
+priv fn kdialog_filter(exts: [str]) -> str {
+    let parts: Vec<str> = []
+    for ext in exts { parts.push("*.$ext") }
+    std.text.join(parts," ")
+}
+
+priv fn folder_start(path: str) -> str {
+    if path.ends_with("/") || path.ends_with("\\") { path.clone() } else { "$path/" }
+}
+
+priv fn save_start(opts: ui_desktop.SaveFileOptions) -> Option<str> {
+    match (opts.directory,opts.default_name) {
+        (.Some(dir),.Some(name)) => .Some(host_path.join(dir,name))
+        (.Some(dir),.None) => .Some(folder_start(dir))
+        (.None,.Some(name)) => .Some(name.clone())
+        (.None,.None) => .None
+    }
+}
+
+priv fn read_open(kind: DialogKind, text: str, opts: ui_desktop.OpenFileOptions) -> Vec<str> fails { ui_desktop.Error } {
+    if opts.allows_multiple { dialog_paths(text,if kind is .Kdialog { "\n" } else { "|" })? } else { [dialog_path(text)?] }
+}
+
+fn dialog_path(text: str) -> str fails { ui_desktop.Error } {
+    let path = text.trim()
+    ui_desktop.validate_reveal_path(path)?
+    path.clone()
+}
+
+fn dialog_paths(text: str, sep: str) -> Vec<str> fails { ui_desktop.Error } {
+    let out: Vec<str> = []
+    for part in text.split(sep) {
+        let path = part.trim()
+        if path.is_empty() { continue }
+        ui_desktop.validate_reveal_path(path)?
+        out.push(path.clone())
+    }
+    if out.is_empty() { fail .Failed { message: "desktop dialog returned no path" } }
+    out
+}

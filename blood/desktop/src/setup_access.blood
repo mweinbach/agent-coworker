@@ -74,14 +74,14 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     s.restart_when_quiet()
 }
 
-fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui_desktop.Host } {
+fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui_desktop.Host, std.sys.Process } {
     if s.setup_models.requested != .Some(id) || client_name(id) == "" || !s.can_grant_provider(id) { return }
     let title = "Choose the installed ${client_name(id)} executable"
     let opts = ui_desktop.OpenFileOptions {
         title: .Some(title)
         can_choose_directories: false, can_choose_files: true, allows_multiple: false,
     }
-    let .Ok(chosen) = try ui_desktop.open_files(opts) else {
+    let .Ok(chosen) = try pick_files(opts) else {
         s.error = "The program picker is unavailable. You can also launch Cowork with an explicit provider program."
         return
     }

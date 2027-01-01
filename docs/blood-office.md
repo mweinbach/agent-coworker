@@ -155,7 +155,7 @@ A worktree has none of the files that Git ignores. Run `blood/bootstrap-worktree
 blood/bootstrap-worktree.sh
 ```
 
-Never share Rust `target/` across concurrent checkouts. Blood 0.0.29 stores its workspace cache under `~/.cache/blood` rather than a per-checkout `blood/.blood` directory (if an older `blood/.blood` remains, do not copy it with `cp -Rc` into every worktree).
+Never share Rust `target/` across concurrent checkouts. Blood 0.0.30 stores its workspace cache under `~/.cache/blood` rather than a per-checkout `blood/.blood` directory (if an older `blood/.blood` remains, do not copy it with `cp -Rc` into every worktree).
 
 ## Compare with Rust
 

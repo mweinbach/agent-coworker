@@ -110,8 +110,8 @@ sync_blood_skill() {
 }
 
 install_blood() {
-  echo "[remote-setup] updating Blood 0.0.29 in $BLOOD_ROOT and the port's dependencies..."
-  BLOOD_HOME="$BLOOD_ROOT" BLOOD_VERSION=0.0.29 "$REPO_ROOT/blood/update.sh"
+  echo "[remote-setup] updating Blood 0.0.30 in $BLOOD_ROOT and the port's dependencies..."
+  BLOOD_HOME="$BLOOD_ROOT" BLOOD_VERSION=0.0.30 "$REPO_ROOT/blood/update.sh"
 
   run_privileged ln -sfn "$BLOOD_ROOT/bin/blood" /usr/local/bin/blood || true
   if [ -e "$BLOOD_ROOT/bin/blood-dev" ]; then

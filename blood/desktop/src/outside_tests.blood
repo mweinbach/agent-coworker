@@ -14,10 +14,10 @@ priv fn State.reads(mut s: State) -> Vec<str> {
     out
 }
 
-priv fn State.answer_read(mut s: State, text: str) { let id = "desktop-file-${s.serial}"; s.got_file(id,200,std.bytes.of_str(text)) }
+fn State.answer_read(mut s: State, text: str) { let id = "desktop-file-${s.serial}"; s.got_file(id,200,std.bytes.of_str(text)) }
 
 /// What the worker does with a text file.
-priv fn State.finish_reading(mut s: State) {
+fn State.finish_reading(mut s: State) {
     for job in std.mem.take(mut s.work) {
         if job is .Inspect { stamp, path, bytes } { s.accept_job(.Document { stamp, result: try document(path,bytes.clone()) }) }
     }

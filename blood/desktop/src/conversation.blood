@@ -154,7 +154,7 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
 
 /// What stands in a chat without messages.
 priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let (picture,title,about) = if s.loading { ("circle-dashed","Loading chat","Getting your messages back.") }
+    let (picture,title,about) = if s.loading || s.awaits_chat() { ("circle-dashed","Loading chat","Getting your messages back.") }
         else if s.link is .Starting || s.comes_back() { ("circle-dashed","Reconnecting","Reconnecting automatically. Your draft is safe.") }
         else if s.link is .Offline { ("message-square","Disconnected","Send a message or use Reconnect to continue.") }
         else { ("message-square","No messages yet","Send a message to start.") }

@@ -1,0 +1,364 @@
+/// Where the main window was left: the open chat, the right column with its tabs and files, and the folders that were
+/// unfolded in the tree. The next launch goes back there. A file of its own in the desktop home keeps names and paths only.
+///
+/// The chat shows at once, so that nobody starts to type in another one. The server then says whether it is still there.
+/// Files are read through the server like any other, and only the one on the screen is read before a click.
+namespace desktop
+
+const SESSION_BASENAME: str = "desktop-session.json"
+priv const SESSION_FORMAT: str = "desktop-session-1"
+priv const MAX_SESSION_FILE: u64 = 1_048_576
+priv const MOST_SESSION_TABS: u64 = 24
+priv const MOST_SESSION_FOLDERS: u64 = 24
+
+/// What the file holds. `folder` is "" for the chats without a project.
+struct LastPlace {
+    folder: str = "",
+    chat: str = "",
+    /// For a chat that the list of known chats doesn't have.
+    title: str = "",
+    open: bool = false,
+    tabs: Vec<RailTab> = [.Files],
+    tab: RailTab = .Files,
+    folders: Vec<str> = [],
+}
+
+struct LastSession {
+    /// This is the main window of a running app, which keeps its place.
+    keeps: bool = false,
+    stored: str = "",
+    /// The folder of what is stored, or "" for the chats without a project.
+    stored_in: str = "",
+    /// What the last run left, until the window is back there.
+    found: Option<LastPlace> = .None,
+    /// The folder that the window went back to.
+    root: str = "",
+    /// The chat that came back, until the server has confirmed it.
+    chat: str = "",
+    /// The file that comes back, and the number of its reading once that began.
+    file: str = "",
+    stamp: u64 = 0,
+}
+
+/// Whether this window's place is kept and comes back.
+fn State.wants_session(s: State) -> bool { s.pages.options.reopen && s.auto_start && s.persist_projects }
+
+priv fn tab_name(tab: RailTab) -> str {
+    match tab { .Files => "files", .Context => "context", .Sources => "sources", .Agent { .. } => "context", .File(path) => path.clone() }
+}
+
+priv fn tab_named(name: str, folder: str) -> Option<RailTab> {
+    match name {
+        "files" => .Some(.Files)
+        "context" => .Some(.Context)
+        "sources" => .Some(.Sources)
+        _ => if folder != "" && name != folder && allowed(folder,name) { .Some(.File(name.clone())) } else { .None }
+    }
+}
+
+/// The tab that stands for `tab` among those that are kept. A subagent gives way to the list of them.
+priv fn kept_tab(tab: RailTab, tabs: Vec<RailTab>) -> RailTab {
+    let want = if tab is .Agent { .. } { RailTab.Context } else { tab.clone() }
+    if tabs.contains(want) { return want }
+    for other in tabs { if !(other is .File(_)) { return other.clone() } }
+    if tabs.is_empty() { .Files } else { tabs[0].clone() }
+}
+
+fn LastPlace.body(p: LastPlace) -> str {
+    loose.object([
+        ("format",loose.text(SESSION_FORMAT)),("folder",loose.text(p.folder)),("chat",loose.text(p.chat)),("title",loose.text(p.title)),
+        ("open",loose.flag(p.open)),("tabs",loose.list([loose.text(tab_name(t)) for t in p.tabs])),("tab",loose.text(tab_name(p.tab))),
+        ("folders",loose.list([loose.text(f) for f in p.folders])),
+    ]).encode()
+}
+
+fn LastPlace.read(body: str) -> Option<LastPlace> {
+    let .Ok(data) = try std.json.Value.parse(body) else { return .None }
+    if string(data,"format") != SESSION_FORMAT { return .None }
+    let folder = string(data,"folder")
+    let chat = string(data,"chat")
+    if (folder != "" && !project_path(folder)) || chat.len() > 1024 { return .None }
+    let tabs: Vec<RailTab> = []
+    if data.get_view("tabs") is .Some(.List { items }) {
+        for i in 0..std.num.min(items.len(),MOST_SESSION_TABS) {
+            if tab_named(items[i].as_str() ?? "",folder) is .Some(t) && !tabs.contains(t) { tabs.push(t.clone()) }
+        }
+    }
+    let folders: Vec<str> = []
+    if folder != "" && data.get_view("folders") is .Some(.List { items }) {
+        for i in 0..std.num.min(items.len(),MOST_SESSION_FOLDERS) {
+            let path = items[i].as_str() ?? ""
+            if path != folder && allowed(folder,path) && !folders.contains(path) { folders.push(path.clone()) }
+        }
+    }
+    let open = (get(data,"open").as_bool() ?? false) && !tabs.is_empty()
+    if tabs.is_empty() { tabs.push(.Files) }
+    let tab = kept_tab(tab_named(string(data,"tab"),folder) ?? RailTab.Files,tabs)
+    .Some(LastPlace { folder, chat, title: shorten(string(data,"title"),320), open, tabs, tab, folders })
+}
+
+/// Where the window is now.
+fn State.place_now(s: State) -> LastPlace {
+    let folder = if s.one_off { "" } else { s.root.clone() }
+    let tabs: Vec<RailTab> = []
+    for tab in s.chrome.rail {
+        if tab is .Agent { .. } { continue }
+        if tab is .File(path) && (folder == "" || !allowed(folder,path)) { continue }
+        if tabs.len() < MOST_SESSION_TABS || tab == s.chrome.tab { tabs.push(tab.clone()) }
+    }
+    // The one on the screen always stays.
+    if tabs.len() > MOST_SESSION_TABS { let _ = tabs.try_remove(0) }
+    let folders: Vec<str> = []
+    if folder != "" {
+        for path in s.browser.open.keys_cloned() { if folders.len() < MOST_SESSION_FOLDERS { folders.push(path.clone()) } }
+    }
+    let archived = s.chat_at(s.active) is .Some(at) && s.chats[at].archived
+    let chat = if archived { "" } else { s.active.clone() }
+    // A maximized file comes back beside the chat.
+    let open = !tabs.is_empty() && (s.files_open || (s.screen == .Preview && s.chrome.tab is .File(_)))
+    let tab = kept_tab(s.chrome.tab,tabs)
+    if tabs.is_empty() { tabs.push(.Files) }
+    LastPlace { folder, title: if chat == "" { "" } else { shorten(s.title,320) }, chat, open, tabs, tab, folders }
+}
+
+/// Reads where the last run was left, before a folder is chosen.
+fn State.recall_session(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" || s.mode != .Main { return }
+    s.session.keeps = true
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(host_path.join(s.home,SESSION_BASENAME),MAX_SESSION_FILE)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    }
+    let .Some(kept) = move body else { return }
+    if LastPlace.read(kept) is .Some(place) {
+        s.session.stored_in = place.folder.clone()
+        if s.may_go_back() { s.session.found = .Some(place.clone()) }
+    }
+    s.session.stored = move kept
+}
+
+priv fn State.may_go_back(s: State) -> bool { s.mode == .Main && s.profile_loaded && s.setup.status != .Pending && s.wants_session() }
+
+/// The project to open at launch from the folder `here`. Nothing if the last run was left in a chat without a project.
+fn State.session_folder(s: State, here: str) -> str needs { std.sys.Fs } {
+    if s.session.found is .Some(place) && place.folder == "" && place.chat != "" && s.chat_space_id != "" && !s.projects.contains(here) { return "" }
+    s.launch_folder(here)
+}
+
+/// Opens the chats without a project if that is where the last run was left.
+fn State.connect_for_session(mut s: State) needs { std.sys.Fs, std.sys.Random } {
+    if s.choosing_first_project && s.chat_space_id != "" && s.session.found is .Some(place) && place.folder == "" && place.chat != "" {
+        s.open_quick_home()
+        if s.one_off { return }
+        s.error = ""
+    }
+    s.connect_at_launch()
+}
+
+/// Goes back to where the last run was left, if its folder is the one that opened. Comes after the drafts were recalled.
+fn State.resume_session(mut s: State) needs { std.sys.Fs } {
+    let .Some(found) = std.mem.take(mut s.session.found) else { return }
+    if s.root == "" || s.choosing_first_project || s.screen != .Chat || s.active != "" { return }
+    if found.folder != (if s.one_off { "" } else { s.root.clone() }) { return }
+    let place = found.clone()
+    let tabs: Vec<RailTab> = []
+    for t in found.tabs {
+        if t is .File(path) { if is_there(path,.File) { tabs.push(t.clone()) } } else { tabs.push(t.clone()) }
+    }
+    let folders: Vec<str> = []
+    for f in found.folders { if is_there(f,.Dir) { folders.push(f.clone()) } }
+    place.tabs = move tabs
+    place.folders = move folders
+    s.go_back_to(place)
+}
+
+priv fn is_there(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
+    info.kind == kind
+}
+
+/// Puts the window in this place. The server fills it in once it is there.
+fn State.go_back_to(mut s: State, place: LastPlace) {
+    s.session.root = s.root.clone()
+    if place.chat != "" { s.reopen_chat(place.chat,place.title) }
+    let files = s.project_folder() && s.flag("canvas")
+    let tabs = [t.clone() for t in place.tabs if files || !(t is .File(_))]
+    if s.project_folder() { for f in place.folders { s.browser.open.insert(f.clone(),true) } }
+    if tabs.is_empty() { return }
+    let tab = kept_tab(place.tab,tabs)
+    let open = place.open
+    // A file that may have ended the app waits for a click.
+    if s.previous_exit_unclean && tab is .File(_) {
+        tab = kept_tab(.Files,tabs)
+        if tab is .File(_) { open = false }
+    }
+    if open && tab is .File(path) { s.session.file = path.clone() }
+    s.chrome.rail = move tabs
+    s.chrome.tab = move tab
+    s.files_open = open
+}
+
+priv fn State.reopen_chat(mut s: State, id: str, title: str) {
+    if s.chat_at(id) is .Some(at) {
+        if s.chats[at].archived { s.take_over_draft("${s.root.len()}:${s.root}$id"); return }
+    } else { s.chats.push(Chat { id: id.clone(), title: if title == "" { "Chat" } else { title.clone() } }) }
+    s.switch_quietly(id)
+    if s.active == id { s.session.chat = id.clone() }
+}
+
+/// Changes the chat without a step back in the history, and leaves the page and its notices as they are.
+priv fn State.switch_quietly(mut s: State, id: str) {
+    let (error,info,screen) = (s.error.clone(),s.info.clone(),s.screen)
+    s.project_nav.replay = true
+    s.select(id)
+    s.project_nav.replay = false
+    if s.error == "" { s.error = move error }
+    if s.info == "" { s.info = move info }
+    s.screen = screen
+}
+
+/// Whether the chat that came back still waits for the server's first connection.
+fn State.awaits_chat(s: State) -> bool { s.session.chat != "" && s.session.chat == s.active && !s.ready_once && s.link != .Open && (s.reconnect || s.link == .Starting) }
+
+fn State.awaits_file(s: State) -> bool { s.session.file != "" && s.session.stamp == 0 && s.session.root == s.root && (s.reconnect || s.link != .Offline) }
+
+/// Whether this answer is the first one about the chat that came back.
+priv fn State.confirms_chat(mut s: State, id: str) -> bool {
+    if s.session.chat == "" { return false }
+    let was = std.mem.take(mut s.session.chat)
+    was == id && s.active == id && s.root == s.session.root
+}
+
+/// The server has the chat that came back. False if it was archived meanwhile and the window left it.
+fn State.chat_came_back(mut s: State, t: std.json.Value) -> bool {
+    let .Some(row) = parse_chat(t) else { return true }
+    if !s.confirms_chat(row.id) { return true }
+    if row.archived { s.store_chat(row); s.leave_old_chat(.Archived,""); return false }
+    s.title = row.title.clone()
+    s.rename.set(row.title)
+    s.provider = row.provider.clone()
+    s.model = row.model.clone()
+    s.model_input.set(s.model)
+    if s.chat_at(row.id).is_none() { s.chats.push(row.clone()) } else { s.store_chat(row); s.keep_changes() }
+    if row.unread { s.act(.Chrome(.Change(row.id.clone(),.Unread,"false"))) }
+    true
+}
+
+/// The server couldn't read the chat that came back. True if the window left it for a new one.
+fn State.chat_stayed_away(mut s: State, id: str, message: str) -> bool {
+    if !s.confirms_chat(id) { return false }
+    let said = message.lower()
+    // The chat was in the list until the server sent its own.
+    let unlisted = s.chat_at(id).is_none()
+    if unlisted || said.contains("not found") || said.starts_with("unknown thread") || said.starts_with("unknown session") {
+        s.leave_old_chat(.Gone,"")
+        return s.active == ""
+    }
+    s.leave_old_chat(.Unreadable,message)
+    s.active == ""
+}
+
+@derive(Copy,Eq)
+priv enum LeftChat { Gone, Archived, Unreadable }
+
+/// Shows a new chat in place of one that can't come back. What was written for a chat that is gone or archived moves along.
+priv fn State.leave_old_chat(mut s: State, why: LeftChat, message: str) {
+    let id = s.active.clone()
+    let key = s.draft_key()
+    let title = s.title.clone()
+    s.loading = false
+    s.switch_quietly("")
+    if s.active != "" { return }
+    if why == .Unreadable {
+        s.error = "“${shorten(title,80)}” couldn't be opened again. ${shorten(message,300)}"
+        return
+    }
+    s.take_over_draft(key)
+    if why == .Gone { s.chats.retain({ c => c.id != id }); s.forget_chat(id) }
+}
+
+priv fn State.take_over_draft(mut s: State, key: str) {
+    if s.drafts.remove(key) is .Some(old) { s.show_draft(drafts_joined(s.draft_now(),old)) }
+}
+
+/// Reads the file that comes back, and gives up on it when the user went elsewhere meanwhile. True if the screen changed.
+fn State.session_turn(mut s: State) -> bool {
+    if s.session.chat != "" && (s.session.chat != s.active || s.session.root != s.root) { s.session.chat = "" }
+    if s.session.file == "" { return false }
+    let path = s.session.file.clone()
+    let tab = RailTab.File(path.clone())
+    let wanted = s.root == s.session.root && s.files_open && s.chrome.tab == tab && s.chrome.rail.contains(tab) && s.flag("canvas")
+    if s.session.stamp == 0 {
+        if !wanted || s.browser.busy || s.open_path() != "" || s.shows_soon() { s.session.file = ""; return true }
+        // Who opened the settings meanwhile finds the file on the way back.
+        if s.screen != .Chat || s.link != .Open || s.reconnect { return false }
+        s.session.file = ""
+        // A deck takes its place at once and fills it in there, so nothing has to be called off later.
+        if is_slides_path(path) { s.open_slides(move path); return true }
+        s.fetch_file(path)
+        if s.browser.busy { s.session.file = move path; s.session.stamp = s.browser.stamp }
+        return true
+    }
+    let ours = s.browser.busy && s.browser.stamp == s.session.stamp
+    if ours && wanted && s.screen == .Chat { return false }
+    s.session.file = ""
+    s.session.stamp = 0
+    if ours { s.stop_opening() }
+    ours
+}
+
+/// Whether this file opens by itself, so that the keyboard stays in the message box.
+fn State.comes_back_alone(s: State, path: str) -> bool { s.session.file != "" && s.session.file == path }
+
+/// Looks once more for the file that is about to come back, as the server may have taken a while.
+fn State.recheck_session_file(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.session.file == "" || s.session.stamp != 0 || s.root != s.session.root || s.link != .Open || s.reconnect || s.screen != .Chat || s.browser.busy { return false }
+    let path = s.session.file.clone()
+    if s.chrome.tab != .File(path.clone()) || !s.files_open { return false }
+    let .Err(e) = try std.sys.Fs.stat(path) else { return false }
+    e.kind == .NotFound && s.file_stayed_away(path,0)
+}
+
+/// The file that was to come back is gone. True if that was dealt with quietly.
+fn State.file_stayed_away(mut s: State, path: str, stamp: u64) -> bool {
+    if s.session.stamp != stamp || s.session.file != path { return false }
+    s.session.file = ""
+    s.session.stamp = 0
+    let tab = RailTab.File(path.clone())
+    s.chrome.rail.retain({ t => t != tab })
+    if s.chrome.rail.is_empty() { s.chrome.rail = [.Files]; s.chrome.tab = .Files; s.files_open = false; return true }
+    if s.chrome.tab == tab {
+        s.chrome.tab = kept_tab(.Files,s.chrome.rail)
+        if s.chrome.tab is .File(_) { s.files_open = false } else { s.show_tab_contents() }
+    }
+    true
+}
+
+/// Lists the folders that were unfolded before the tree was there.
+fn State.list_unfolded(mut s: State) {
+    for path in s.browser.open.keys_cloned() {
+        if s.pending.len() >= 40 { return }
+        if !s.browser.inside.contains(path) { s.list_folder(path,true) }
+    }
+}
+
+/// Writes where the window is, if that changed. Without an open folder the place from before stays.
+fn State.keep_session(mut s: State) needs { std.sys.Fs } {
+    if !s.session.keeps || s.home == "" { return }
+    let body = ""
+    let folder = ""
+    if s.wants_session() {
+        if s.root == "" || s.choosing_first_project {
+            if s.session.stored_in == "" || s.projects.contains(s.session.stored_in) { return }
+        } else if s.one_off || s.projects.contains(s.root) {
+            let place = s.place_now()
+            body = place.body()
+            folder = place.folder.clone()
+        }
+    }
+    if body == s.session.stored || body.len() > MAX_SESSION_FILE { return }
+    let file = host_path.join(s.home,SESSION_BASENAME)
+    let wrote = if body == "" { (try std.sys.Fs.remove(file)).is_ok() || !(std.sys.Fs.exists(file) ?? true) } else { (try write_private(file,body)).is_ok() }
+    // Nothing is lost without it, so a full disk is left to the drafts to report.
+    if wrote { s.session.stored = move body; s.session.stored_in = move folder }
+}

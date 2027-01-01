@@ -235,7 +235,7 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     s.sheet.read_field()
     s.sheet.refocus = true
     // Whoever opens a workbook wants to type in it. Whoever is shown one stays where they are.
-    if !again && s.is_shown(path) { s.sheet.stay_away() }
+    if !again && (s.is_shown(path) || s.comes_back_alone(path)) { s.sheet.stay_away() }
     s.sheet.read_macros()
     if again { s.keep_macros(move old.macros) }
     if s.macros.code_to_open == path {

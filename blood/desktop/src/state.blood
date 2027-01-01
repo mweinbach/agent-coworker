@@ -78,6 +78,7 @@ struct State {
     /// Copies of unsaved changes, for a crash.
     rescue: Rescue = Rescue {},
     kept: KeptDrafts = KeptDrafts {},
+    session: LastSession = LastSession {},
     reconnect: bool = false,
     ready_once: bool = false,
     /// Why the last connection ended.

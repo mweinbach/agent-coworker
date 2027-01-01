@@ -383,6 +383,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         if p.stamp != s.generation { return }
         s.loading = false
         s.steers_unread()
+        if s.chat_stayed_away(p.thread,message) { return }
         s.usage.unavailable()
     }
     if p.method == "thread/resume" { s.feed.follow() }
@@ -519,6 +520,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.chat_unreadable()
                 return
             }
+            if !s.chat_came_back(t) { return }
             s.usage_snapshot(v,p.value)
             let next = s.new_feed()
             s.running = if v.get_view("coworkSnapshot") is .Some(snapshot) { next.load(t,snapshot) } else { next.load(t) }

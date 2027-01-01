@@ -113,7 +113,7 @@ priv fn State.show_tab(mut s: State, tab: RailTab) {
     s.show_tab_contents()
 }
 
-priv fn State.show_tab_contents(mut s: State) {
+fn State.show_tab_contents(mut s: State) {
     match s.chrome.tab { .Files => s.ensure_files(), .Context => s.ask_agents(), .Agent { id, .. } => s.need_helper(id), _ => {} }
 }
 
@@ -371,7 +371,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("file",ui.Box { h: .Fill }) { mut v =>
         if path == "" || !s.file_shown() {
             v.col("wait",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                if s.browser.busy { caption(mut v,"words","Loading preview…",p.dim,14.0,0,false) }
+                if s.browser.busy || s.awaits_file() { caption(mut v,"words","Loading preview…",p.dim,14.0,0,false) }
                 else if s.chrome.tab is .File(path) { empty_state(mut v,p,"gone","file",("This file is not loaded.","")) { mut v => action(mut v,p,"again","Open it again",.Soft,.ViewFile(path.clone())) } }
             }
             return

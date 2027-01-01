@@ -109,7 +109,7 @@ fn State.recall_drafts(mut s: State) needs { std.sys.Fs } {
     }
 }
 
-priv fn State.show_draft(mut s: State, draft: Draft) {
+fn State.show_draft(mut s: State, draft: Draft) {
     s.set_draft(draft.text)
     s.attachments = draft.files.clone()
     s.references = draft.mentions.clone()
@@ -123,7 +123,7 @@ fn State.meet_draft(mut s: State) {
 }
 
 /// Only the owner may read it, as nobody has sent these words to anyone.
-priv fn write_private(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_private(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.AtomicFile.create(path,0o600)?
     if (try file.write_all(std.bytes.of_str(body).view_of())) is .Err(e) { file.abort(); fail e }
     file.commit_durable(.Ordered)?
@@ -133,6 +133,7 @@ priv fn write_private(path: str, body: str) needs { std.sys.Fs } fails { std.sys
 fn AllWindows.keep_drafts(mut d: AllWindows, second: u64, now: bool) -> bool needs { std.sys.Fs } {
     if d.main.home == "" || (!now && d.main.kept.at == second) { return false }
     d.main.kept.at = second
+    d.main.keep_session()
     let all: std.BTreeMap<str,Draft> = std.BTreeMap.new()
     if d.main.persist_projects {
         d.main.gather_drafts(mut all)

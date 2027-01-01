@@ -40,7 +40,7 @@ Blood server (`server.main`) instead of the Rust app (`bun run dev:rust`, or `bu
 keeps the Rust Rune loop):
 
 - **Backend-only edits** rebuild `server.main` (one Blood build at a time) and signal the running window over `instance.activate` (`action: "restart-server"`) to call `restart_when_quiet()`. Sidecars restart in place once chats are quiet; the window stays open and unsent drafts stay in memory.
-- **Desktop or shared-package edits** rebuild `desktop.main` and send `action: "restart"`, which stores preferences and goes through `.Quit` (unsaved work still gets its confirmation prompt). When the old window closes, the dev runner opens the new binary with the same `--home`, so drafts and preferences return.
+- **Desktop or shared-package edits** rebuild `desktop.main` and send `action: "restart"`, which stores preferences and goes through `.Quit` (unsaved work still gets its confirmation prompt). When the old window closes, the dev runner opens the new binary with the same `--home`, so drafts, preferences, the open chat and the open files return.
 - **Asset edits** (`config/`, `prompts/`, `skills/`, `workflows/`, `blood/desktop_kit/fonts/`) re-run the matching `embed.sh` before rebuilding, and manifest edits recompute the package dependency graph.
 - **Scene and headless runs** pass Blood desktop arguments straight through and re-run after every rebuild:
 
@@ -177,6 +177,15 @@ to change startup, clear recent folders, stop recording folder paths, control
 turn alerts or save a local diagnostics report. These actions leave project files and chats alone.
 The report contains activity counts. It omits provider replies, file paths,
 secrets and message content.
+
+The next launch goes back to where the main window was left: the open chat, also
+one without a project, the right column with its tabs and files, and the folders
+unfolded in the tree. The file that was on the screen opens beside the chat, and
+the others load when you click their tab. A chat that was deleted or archived in
+the meantime gives way to New chat, which takes over its draft. Missing files are
+left out. After a crash the tabs return, but no file opens before you click it.
+`desktop-session.json` in the desktop home holds only IDs, a title and paths. Turn
+this off with **Reopen the last chat and files** in **Settings → Desktop**.
 
 Files and the open document follow changes made outside Cowork, by another
 program or by an agent's command. A document with unsaved changes is only

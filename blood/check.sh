@@ -9,9 +9,10 @@
 #                     back to all first-party packages when workspace-wide files change.
 #   --direct          With --changed, skip transitive reverse-deps (fast inner loop).
 #   --shard I/N       Run the I-th of N LPT-packed test parts (1 <= I <= N).
+#   --no-batch        Keep each package in its own test invocation.
 #   --dry-run         Print the selected commands without running `blood`.
 #
-# Tests run one package at a time. A single `blood test` over all of them needs more than 40 GB of
+# Tests run sequentially in small batches. A single `blood test` over all of them needs more than 40 GB of
 # memory, and running multiple `blood test` processes concurrently is slower on Blood 0.0.26 because
 # `blood test` already uses `BLOOD_JOBS` internally and contends on `~/.cache/blood/v1` (measured on
 # a 32-core M3 Ultra across four ~32s-CI packages: 53.4s sequential vs 71.0s with 4 `--slot`s and
@@ -61,6 +62,7 @@ use_changed=0
 changed_base="HEAD"
 direct_only=0
 dry_run=0
+batch_size=4
 selected_pkgs=()
 extra_args=()
 
@@ -113,12 +115,16 @@ while [ $# -gt 0 ]; do
       direct_only=1
       shift
       ;;
+    --no-batch)
+      batch_size=1
+      shift
+      ;;
     --dry-run)
       dry_run=1
       shift
       ;;
     -h|--help)
-      sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     --)
@@ -280,6 +286,23 @@ else
   target_pkgs=("${pkgs[@]}")
 fi
 
+# run_tests owns the current batch and failure list. Keep a single compiler alive
+# for several small suites, without changing shard assignment or file order.
+flush_tests() {
+  [ "${#files[@]}" -gt 0 ] || return 0
+  echo "== ${batch[*]}"
+  if [ "$dry_run" -eq 1 ]; then
+    printf 'blood test'
+    printf ' %s' "${files[@]}" --timeout 120 ${extra_args[@]+"${extra_args[@]}"}
+    printf '\n'
+  else
+    # Some tests change files thousands of times, which takes longer than the default 30 seconds.
+    blood test "${files[@]}" --timeout 120 ${extra_args[@]+"${extra_args[@]}"} </dev/null || failed+=("${batch[*]}")
+  fi
+  files=()
+  batch=()
+}
+
 run_tests() {
   if [ "${#target_pkgs[@]}" -eq 0 ]; then
     echo "No Blood packages selected for test."
@@ -319,7 +342,7 @@ run_tests() {
     END {
       for (d in has_tests) {
         if (cost[d] > 0) {
-          printf "%d %s\n", cost[d], d
+          printf "%d %s %d\n", cost[d], d, (cost[d] <= 15)
         } else {
           n = split(files[d], arr, "\n")
           lines = 0
@@ -327,7 +350,7 @@ run_tests() {
             while ((getline _ < arr[i]) > 0) lines++
             close(arr[i])
           }
-          printf "%d %s\n", int(lines / 50) + 8, d
+          printf "%d %s 0\n", int(lines / 50) + 8, d
         }
       }
     }
@@ -351,10 +374,12 @@ run_tests() {
     }
   ' "$tmp_files"
 
-  local weight dir part i key file load=() failed=()
+  local weight dir small part i key file load=() failed=() files=() batch=()
+  # Preserve per-package semantics for filters, --failed, -x and other custom runs.
+  if [ "${#extra_args[@]}" -gt 0 ]; then batch_size=1; fi
   # Heavy compiles first, each to the part with the least so far. `test_costs.txt` is wall-clock on
   # GitHub ubuntu-24.04; line count is only a stand-in for packages not listed there.
-  while read -r weight dir; do
+  while read -r weight dir small; do
     part=0
     for ((i = 1; i < shards; i++)); do
       if [ "${load[i]:-0}" -lt "${load[part]:-0}" ]; then part=$i; fi
@@ -362,24 +387,17 @@ run_tests() {
     load[part]=$((${load[part]:-0} + weight))
     [ $((part + 1)) -eq "$shard" ] || continue
     key="${dir%/}"
-    local files=()
+    if [ "$small" -eq 0 ]; then flush_tests; fi
+    batch+=("$dir")
     while IFS= read -r file; do
       [ -n "$file" ] && files+=("$file")
     done <"$tmp_dir/pkg_${key}.txt"
-    [ "${#files[@]}" -gt 0 ] || continue
-    echo "== $dir"
-    if [ "$dry_run" -eq 1 ]; then
-      printf 'blood test'
-      printf ' %s' "${files[@]}" --timeout 120 ${extra_args[@]+"${extra_args[@]}"}
-      printf '\n'
-    else
-      # Some tests change files thousands of times, which takes a small machine longer than the usual 30 seconds.
-      blood test "${files[@]}" --timeout 120 ${extra_args[@]+"${extra_args[@]}"} </dev/null || failed+=("$dir")
-    fi
+    if [ "$small" -eq 0 ] || [ "${#batch[@]}" -ge "$batch_size" ]; then flush_tests; fi
   done <"$tmp_list"
+  flush_tests
 
   if [ "${#failed[@]}" -gt 0 ]; then
-    echo "Tests failed in: ${failed[*]}" >&2
+    echo "Failed test batches (use --no-batch to isolate): ${failed[*]}" >&2
     return 1
   fi
 }

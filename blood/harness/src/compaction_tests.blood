@@ -109,3 +109,31 @@ test "No compact context, user steer or continuation reset at a provider-only bo
     assert !c.recover(rows)
     assert !continuation_only([])
 }
+
+priv fn written_size(rows: [inference.Message]) -> u64 {
+    let size: u64 = 0
+    for row in rows { size += wire.encode<inference.Message>(row).len() }
+    size
+}
+
+test "The history cap holds to the byte, with and without a handoff" {
+    let rows: Vec<inference.Message> = [
+        history_line("1",.User,"remember \"this\"\n"), history_line("2",.Assistant,"t".repeat(4096)),
+        history_line("3",.User,"more work"), history_line("4",.Assistant,"\u{1}".repeat(100)),
+    ]
+    let c = Compaction {}
+    let size = written_size(rows)
+    assert c.fits(rows, MAX_HISTORY_BYTES - size)
+    assert !c.fits(rows, MAX_HISTORY_BYTES - size + 1)
+    assert c.fits([], MAX_HISTORY_BYTES)
+    assert c.fit(rows, MAX_HISTORY_BYTES - size) && !c.active()
+    assert c.fit(rows, MAX_HISTORY_BYTES - size + 1) && c.active()
+    let shorter = written_size(c.view(rows))
+    assert shorter < size
+    assert c.fits(rows, MAX_HISTORY_BYTES - shorter)
+    assert !c.fits(rows, MAX_HISTORY_BYTES - shorter + 1)
+    // A handoff that reaches past the end counts nothing.
+    let early = written_size(rows[0..1])
+    assert c.fits(rows[0..1], MAX_HISTORY_BYTES - early)
+    assert !c.fits(rows[0..1], MAX_HISTORY_BYTES - early + 1)
+}

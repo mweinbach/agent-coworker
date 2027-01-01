@@ -15,17 +15,23 @@ namespace harness
 struct InputCaps { images: bool, google: bool, native_pdf: bool = false }
 
 fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
-    let google = data.provider is .Google
-    let accepts_pdf = false
-    let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild
     // Never consult the ambient environment, logins or the network during reservation.
     let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
-    if specs is .Some(specs) && (try known_models(home,specs)) is .Ok(catalog) {
-        if catalog.model(specs.of(data.provider), data.model) is .Some(known) {
-            images = known.takes_input("image")
-            accepts_pdf = known.takes_input("pdf")
-        }
-    }
+    if specs is .Some(specs) && (try known_models(home,specs)) is .Ok(catalog) { return known_input_caps(home,data,specs,catalog) }
+    caps_with(home,data,.None)
+}
+
+/// `input_caps` for a caller that has already read the catalog with `known_models`.
+fn known_input_caps(home: Home, data: storage.SessionData, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> InputCaps needs { std.sys.Fs } {
+    let listed: Option<(bool, bool)> = .None
+    if catalog.model(specs.of(data.provider), data.model) is .Some(known) { listed = .Some((known.takes_input("image"), known.takes_input("pdf"))) }
+    caps_with(home,data,listed)
+}
+
+/// `listed` is whether the catalog says the model takes images and PDFs.
+priv fn caps_with(home: Home, data: storage.SessionData, listed: Option<(bool, bool)>) -> InputCaps needs { std.sys.Fs } {
+    let google = data.provider is .Google
+    let (images, accepts_pdf) = listed ?? (data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp | .GrokBuild, false)
     // A server-selected model can be known only to its own API. Read just
     // that explicit development cache, and never resolve a local URL or a key.
     if home.profile is .Some(profile) && profile.paths is .Some(paths) {

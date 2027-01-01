@@ -1,0 +1,262 @@
+/// Reads a models.dev catalog straight from a `std.json.Doc`, without building a `std.json.Value` tree first.
+///
+/// It only takes what ordinary catalogs hold. Anything unusual, such as a value of the wrong type, a repeated key or
+/// a model filed under another key than its id, fails with [[Unusual]]. The caller then reads the text again with
+/// `wire.parse`, which decides what it means and words the error.
+namespace config_core
+
+@derive(Copy)
+priv struct Unusual {}
+
+/// The catalog in `text`, the same one that `clean_snapshot(wire.parse<ModelsDevFile>(text))` gives.
+priv fn read_catalog(text: str) -> ModelsDevSnapshot fails { Unusual } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unusual {} }
+    let root = doc.root()
+    expect_object(root)?
+    let source = ""
+    let fetched_at: Option<str> = .None
+    let etag: Option<str> = .None
+    let providers: Map<str, ModelsDevProvider> = Map.new()
+    let count: u64 = 0
+    let seen: u64 = 0
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let v = f.value
+        match f.key_str() {
+            "source" => { once(mut seen, 0)?; source = read_text(v)? }
+            "fetchedAt" => { once(mut seen, 1)?; fetched_at = read_opt_text(v)? }
+            "etag" => { once(mut seen, 2)?; etag = read_opt_text(v)? }
+            "providers" => {
+                once(mut seen, 3)?
+                expect_object(v)?
+                let listed = v.fields()
+                while listed.next(v) is .Some(p) {
+                    let id = p.key_str()
+                    if providers.contains(id) { fail Unusual {} }
+                    let clean = read_provider(p.value)?
+                    count += clean.models.len()
+                    providers.insert(move id, move clean)
+                }
+            }
+            _ => {}
+        }
+    }
+    snapshot_of(source, fetched_at, etag, move providers, count)
+}
+
+priv fn read_provider(node: std.json.DocNode) -> ModelsDevProvider fails { Unusual } {
+    expect_object(node)?
+    let models: Vec<ModelsDevModel> = []
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if !f.key_eq("models") { continue }
+        once(mut seen, 0)?
+        let listed = f.value
+        expect_object(listed)?
+        models.reserve(listed.len())
+        let sorted = true
+        let entries = listed.fields()
+        while entries.next(listed) is .Some(e) {
+            let m = read_model(e.value)?
+            // With every model under its own id, no two can end up with the same one.
+            if !e.key_eq(m.id) || std.text.trim_view(m.id).len() != m.id.len() { fail Unusual {} }
+            let n = models.len()
+            if n > 0 && models[n - 1].id >= m.id { sorted = false }
+            models.push(move m)
+        }
+        if !sorted {
+            models.sort_by { a, b => a.id.cmp(b.id) }
+            for i in 1..models.len() {
+                if models[i - 1].id == models[i].id { fail Unusual {} }
+            }
+        }
+    }
+    let kept: Vec<ModelsDevModel> = Vec.with_capacity<ModelsDevModel>(models.len())
+    for m in move models {
+        if cleaned(move m) is .Some(clean) { kept.push(clean) }
+    }
+    indexed(move kept)
+}
+
+priv fn read_model(node: std.json.DocNode) -> ModelsDevModel fails { Unusual } {
+    expect_object(node)?
+    let m = ModelsDevModel {
+        id: "", name: "", description: .None, family: .None, attachment: .None, reasoning: .None, reasoning_options: [],
+        tool_call: .None, temperature: .None, knowledge: .None, release_date: .None, status: .None, modalities: .None,
+        limit: .None, cost: .None,
+    }
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let v = f.value
+        match f.key_str() {
+            "id" => { once(mut seen, 0)?; m.id = read_text(v)? }
+            "name" => { once(mut seen, 1)?; m.name = read_text(v)? }
+            "description" => { once(mut seen, 2)?; m.description = read_opt_text(v)? }
+            "family" => { once(mut seen, 3)?; m.family = read_opt_text(v)? }
+            "attachment" => { once(mut seen, 4)?; m.attachment = read_opt_bool(v)? }
+            "reasoning" => { once(mut seen, 5)?; m.reasoning = read_opt_bool(v)? }
+            "reasoning_options" => {
+                once(mut seen, 6)?
+                expect_array(v)?
+                m.reasoning_options.reserve(v.len())
+                let items = v.elems()
+                while items.next(v) is .Some(item) { m.reasoning_options.push(read_option(item)?) }
+            }
+            "tool_call" => { once(mut seen, 7)?; m.tool_call = read_opt_bool(v)? }
+            "temperature" => { once(mut seen, 8)?; m.temperature = read_opt_bool(v)? }
+            "knowledge" => { once(mut seen, 9)?; m.knowledge = read_opt_text(v)? }
+            "release_date" => { once(mut seen, 10)?; m.release_date = read_opt_text(v)? }
+            "status" => { once(mut seen, 11)?; m.status = read_opt_text(v)? }
+            "modalities" => { once(mut seen, 12)?; if !v.is_null() { m.modalities = .Some(read_modalities(v)?) } }
+            "limit" => { once(mut seen, 13)?; if !v.is_null() { m.limit = .Some(read_limit(v)?) } }
+            "cost" => { once(mut seen, 14)?; if !v.is_null() { m.cost = .Some(read_cost(v)?) } }
+            _ => {}
+        }
+    }
+    if seen & 3 != 3 { fail Unusual {} }
+    m
+}
+
+priv fn read_option(node: std.json.DocNode) -> ReasoningOption fails { Unusual } {
+    expect_object(node)?
+    let .Some(kind) = node.get("type") else { fail Unusual {} }
+    let .Some(word) = kind.as_str_bytes() else { fail Unusual {} }
+    if std.bytes.eq(word, "toggle") { return .Toggle }
+    if !std.bytes.eq(word, "effort") { return .Other }
+    let .Some(values) = node.get("values") else { return .Effort { values: [] } }
+    .Effort { values: read_texts(values)? }
+}
+
+priv fn read_modalities(node: std.json.DocNode) -> ModelsDevModalities fails { Unusual } {
+    expect_object(node)?
+    let out = ModelsDevModalities { input: [], output: [] }
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if f.key_eq("input") { once(mut seen, 0)?; out.input = read_texts(f.value)? }
+        else if f.key_eq("output") { once(mut seen, 1)?; out.output = read_texts(f.value)? }
+    }
+    out
+}
+
+priv fn read_limit(node: std.json.DocNode) -> ModelsDevLimit fails { Unusual } {
+    expect_object(node)?
+    let out = ModelsDevLimit { context: .None, output: .None }
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if f.key_eq("context") { once(mut seen, 0)?; out.context = read_opt_count(f.value)? }
+        else if f.key_eq("output") { once(mut seen, 1)?; out.output = read_opt_count(f.value)? }
+    }
+    out
+}
+
+priv fn read_cost(node: std.json.DocNode) -> ModelsDevCost fails { Unusual } {
+    expect_object(node)?
+    let out = ModelsDevCost { input: 0.0, output: 0.0, cache_read: .None, cache_write: .None, context_over_200k: .None }
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let v = f.value
+        match f.key_str() {
+            "input" => { once(mut seen, 0)?; out.input = read_number(v)? }
+            "output" => { once(mut seen, 1)?; out.output = read_number(v)? }
+            "cache_read" => { once(mut seen, 2)?; out.cache_read = read_opt_number(v)? }
+            "cache_write" => { once(mut seen, 3)?; out.cache_write = read_opt_number(v)? }
+            "context_over_200k" => { once(mut seen, 4)?; if !v.is_null() { out.context_over_200k = .Some(read_long_cost(v)?) } }
+            _ => {}
+        }
+    }
+    if seen & 3 != 3 { fail Unusual {} }
+    out
+}
+
+priv fn read_long_cost(node: std.json.DocNode) -> ModelsDevLongContextCost fails { Unusual } {
+    expect_object(node)?
+    let out = ModelsDevLongContextCost { input: .None, output: .None, cache_read: .None }
+    let seen: u64 = 0
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if f.key_eq("input") { once(mut seen, 0)?; out.input = read_opt_number(f.value)? }
+        else if f.key_eq("output") { once(mut seen, 1)?; out.output = read_opt_number(f.value)? }
+        else if f.key_eq("cache_read") { once(mut seen, 2)?; out.cache_read = read_opt_number(f.value)? }
+    }
+    out
+}
+
+/// Notes that field `bit` of an object was there.
+priv fn once(mut seen: u64, bit: u64) fails { Unusual } {
+    let mask: u64 = 1u64 << bit
+    if seen & mask != 0 { fail Unusual {} }
+    seen |= mask
+}
+
+priv fn expect_object(node: std.json.DocNode) fails { Unusual } { if !node.is_object() { fail Unusual {} } }
+priv fn expect_array(node: std.json.DocNode) fails { Unusual } { if !node.is_array() { fail Unusual {} } }
+
+priv fn read_text(node: std.json.DocNode) -> str fails { Unusual } { node.as_str() ?? fail Unusual {} }
+
+priv fn read_opt_text(node: std.json.DocNode) -> Option<str> fails { Unusual } {
+    if node.is_null() { .None } else { .Some(read_text(node)?) }
+}
+
+priv fn read_texts(node: std.json.DocNode) -> Vec<str> fails { Unusual } {
+    expect_array(node)?
+    let out = Vec.with_capacity<str>(node.len())
+    let items = node.elems()
+    while items.next(node) is .Some(item) { out.push(read_text(item)?) }
+    out
+}
+
+priv fn read_opt_bool(node: std.json.DocNode) -> Option<bool> fails { Unusual } {
+    if node.is_null() { return .None }
+    .Some(node.as_bool() ?? fail Unusual {})
+}
+
+/// `wire` also takes `10.0` and `1e3`. Those go the long way.
+priv fn read_opt_count(node: std.json.DocNode) -> Option<u64> fails { Unusual } {
+    if node.is_null() { return .None }
+    let .Some(n) = node.as_u64() else { fail Unusual {} }
+    if n > wire.MAX_SAFE.to_u64() { fail Unusual {} }
+    .Some(n)
+}
+
+priv fn read_number(node: std.json.DocNode) -> f64 fails { Unusual } {
+    let .Some(n) = node.as_f64() else { fail Unusual {} }
+    if !std.f64.is_finite(n) { fail Unusual {} }
+    n
+}
+
+priv fn read_opt_number(node: std.json.DocNode) -> Option<f64> fails { Unusual } {
+    if node.is_null() { .None } else { .Some(read_number(node)?) }
+}
+
+/// When the catalog in `text` was fetched and how many models it keeps. Only for the built-in catalog, whose other
+/// values a test knows to be sound.
+priv fn read_measure(text: str) -> (Option<str>, u64) fails { Unusual } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unusual {} }
+    let root = doc.root()
+    expect_object(root)?
+    let fetched_at: Option<str> = if root.get("fetchedAt") is .Some(v) { clean_time(read_opt_text(v)?) } else { .None }
+    let count: u64 = 0
+    let .Some(providers) = root.get("providers") else { return (fetched_at, count) }
+    expect_object(providers)?
+    let listed = providers.fields()
+    while listed.next(providers) is .Some(p) {
+        expect_object(p.value)?
+        let .Some(models) = p.value.get("models") else { continue }
+        expect_object(models)?
+        let entries = models.fields()
+        while entries.next(models) is .Some(e) {
+            let .Some(id_node) = e.value.get("id") else { fail Unusual {} }
+            let .Some(name_node) = e.value.get("name") else { fail Unusual {} }
+            let id = read_text(id_node)?
+            if !e.key_eq(id) || std.text.trim_view(id).len() != id.len() { fail Unusual {} }
+            let name = read_text(name_node)?
+            if is_usable_id(id) && (is_tidy(name, MAX_NAME_CHARS) || non_empty(name).is_some()) { count += 1 }
+        }
+    }
+    (fetched_at, count)
+}

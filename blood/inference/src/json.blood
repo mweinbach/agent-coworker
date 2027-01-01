@@ -38,7 +38,7 @@ fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() 
 
 fn list_value(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
 
-priv const MAX_SORT_DEPTH: u64 = 128
+const MAX_SORT_DEPTH: u64 = 128
 
 /// `v` with the keys of every object in order, up to [[MAX_SORT_DEPTH]].
 fn sorted(v: std.json.Value) -> std.json.Value { sorted_at(v, 0) }

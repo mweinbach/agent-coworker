@@ -1,4 +1,6 @@
 /// The messages of a conversation as they are stored, the same for every provider.
+///
+/// `fingerprint.blood` writes them in its own way, so a change to their JSON belongs there too.
 namespace inference
 
 /// A tool the model may call.

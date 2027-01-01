@@ -39,7 +39,7 @@ pub fn Told.news(t: Told, instructions: str) -> Option<str> {
 }
 
 /// The digest of a tool's parameters. The order of their keys doesn't matter.
-pub fn digest(parameters: std.json.Value) -> str { sha256_hex(sorted(parameters).encode()) }
+pub fn digest(parameters: std.json.Value) -> str { canonical_value_digest(parameters) }
 
 /// Whether the conversation began with each of `tools`, given as names and digests.
 pub fn Told.has_tools(t: Told, tools: Map<str, str>) -> bool {

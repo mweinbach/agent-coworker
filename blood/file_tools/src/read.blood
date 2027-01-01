@@ -90,12 +90,12 @@ needs { std.sys.Fs, tool_files.FileSys, std.sys.Clock, tool_core.Host, PdfText }
         return .Text("Cannot read $name as text (application/octet-stream, ${stat.len} bytes). Use dedicated tools or python/bash scripts to inspect binary files.")
     }
     let decoder = Decoder { encoding: e }
-    let _ = page.consume(decoder.chunk(head[e.bom_size()..], left == 0))
+    page.feed(mut decoder, head[e.bom_size()..], left == 0)
     while left > 0 && !page.done {
         let bytes = tool_files.read_chunk(fd, std.num.min(left, READ_BYTES))?
         left -= bytes.len()
         let eof = left == 0 || bytes.is_empty()
-        let _ = page.consume(decoder.chunk(bytes, eof))
+        page.feed(mut decoder, bytes, eof)
         if eof { break }
     }
     .Text(page.finish())
@@ -118,6 +118,11 @@ struct Decoder {
 }
 
 fn Decoder.chunk(mut d: Decoder, raw: [u8], eof: bool) -> str {
+    if d.carry.is_empty() {
+        let n = if eof { raw.len } else { d.encoding.complete(raw) }
+        if n < raw.len { d.carry = raw[n..].to_vec() }
+        return d.encoding.lossy(raw[..n])
+    }
     let data = std.bytes.Bytes.with_capacity(d.carry.len() + raw.len)
     data.push_bytes(d.carry)
     data.push_bytes(raw)
@@ -125,4 +130,16 @@ fn Decoder.chunk(mut d: Decoder, raw: [u8], eof: bool) -> str {
     let n = if eof { body.len } else { d.encoding.complete(body) }
     d.carry = body[n..].to_vec()
     d.encoding.lossy(body[..n])
+}
+
+/// UTF-8 before the window is only searched for line breaks. A carried partial scalar holds
+/// neither CR nor LF, and the bytes that follow a line break never continue one.
+fn Window.feed(mut w: Window, mut d: Decoder, raw: [u8], eof: bool) {
+    let from: u64 = 0
+    if w.number < w.first && !d.encoding.wide() {
+        from = w.skip(raw)
+        if !d.carry.is_empty() { d.carry.clear() }
+        if w.number < w.first { return }
+    }
+    let _ = w.consume(d.chunk(raw[from..], eof))
 }

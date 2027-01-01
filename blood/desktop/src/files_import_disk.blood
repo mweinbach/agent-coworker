@@ -1,0 +1,308 @@
+/// Copies files and folders from elsewhere into a folder of the project, on a thread of its own. [[FilesImport]] asks for it.
+///
+/// Nothing is ever replaced: every copy is made with a call that refuses a taken name, and then gets the next number. Links
+/// are left out, as they can lead anywhere. Each thing that was brought comes whole or not at all, so a folder that fails
+/// halfway, or is stopped, leaves nothing behind.
+namespace desktop
+
+/// What one go may copy. A folder that was dropped by mistake, such as a whole disk, is refused before anything is written.
+priv const IMPORT_ENTRIES: u64 = 20_000
+priv const IMPORT_BYTES: u64 = 10 * 1024 * 1024 * 1024
+priv const IMPORT_DEPTH: u64 = 48
+priv const IMPORT_CHUNK: u64 = 256 * 1024
+priv const IMPORT_NAMES: u64 = 1000
+/// Each entry counts for this much in the progress, so that many small files move it too.
+priv const IMPORT_WEIGHT: u64 = 4096
+priv const IMPORTED_PICTURE: str = "Dropped image.png"
+
+/// `home` is the folder of Cowork itself, which holds keys and is never copied.
+struct ImportJob { root: str, folder: str, home: str = "", paths: Vec<str> = [], picture: Option<Vec<u8>> = .None }
+
+/// What became of it. `made` are the copies, as the tree names them.
+struct Imported {
+    root: str = "",
+    folder: str = "",
+    made: Vec<str> = [],
+    /// The only copy is a folder.
+    is_folder: bool = false,
+    /// How many copies got another name, because theirs was taken.
+    renamed: u64 = 0,
+    /// Links and other things inside folders that were left out.
+    skipped: u64 = 0,
+    /// Why some things were not copied.
+    problems: Vec<str> = [],
+    stopped: bool = false,
+}
+
+/// Shared by the thread that copies and the window, which watches it and may stop it.
+struct ImportWatch { expected: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, halted: std.sync.Atomic<bool> }
+
+fn ImportWatch.new() -> ImportWatch { ImportWatch { expected: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), halted: std.sync.Atomic.new(false) } }
+
+fn ImportWatch.restart(w: ImportWatch) { w.expected.store(0,.Relaxed); w.done.store(0,.Relaxed); w.halted.store(false,.Relaxed) }
+fn ImportWatch.halt(w: ImportWatch) { w.halted.store(true,.Relaxed) }
+fn ImportWatch.is_halted(w: ImportWatch) -> bool { w.halted.load(.Relaxed) }
+priv fn ImportWatch.add(w: ImportWatch, amount: u64) { let _ = w.done.fetch_add(amount,.Relaxed) }
+
+/// From 0 to 100, or nothing while the size isn't known.
+fn ImportWatch.percent(w: ImportWatch) -> Option<u64> {
+    let all = w.expected.load(.Relaxed)
+    if all == 0 { return .None }
+    .Some(std.num.min(w.done.load(.Relaxed),all)*100/all)
+}
+
+fn import_worker(jobs: std.sync.Channel<ImportJob>, answers: std.sync.Channel<Imported>, watch: ImportWatch) needs { std.sys.Fs } {
+    while true {
+        let .Ok(job) = try jobs.recv() else { return }
+        let _ = answers.send(import_files(job,watch))
+    }
+}
+
+/// One file or folder to copy. `below` is its place inside the thing that was brought, and empty for that thing itself.
+priv struct ImportPart { from: str, below: str, is_folder: bool, bytes: u64 }
+
+/// One thing that was brought, with all that is in it. Folders come before what they hold.
+priv struct ImportItem { name: str, parts: Vec<ImportPart>, skipped: u64 = 0 }
+
+/// The real places, without links in them.
+priv struct ImportPlace { into: str, home: str }
+
+fn import_files(job: ImportJob, watch: ImportWatch) -> Imported needs { std.sys.Fs } {
+    let out = Imported { root: job.root.clone(), folder: job.folder.clone() }
+    let place = import_place(job) catch { FileError { message } => { out.problems.push(message); return out } }
+    if job.picture is .Some(png) {
+        let name = write_imported(place.into,IMPORTED_PICTURE,png.view_of()) catch { FileError { message } => { out.problems.push(message); return out } }
+        if name != IMPORTED_PICTURE { out.renamed = 1 }
+        out.made.push(host_path.join(job.folder,name))
+        return out
+    }
+    let items: Vec<ImportItem> = []
+    let (entries,bytes): (u64,u64) = (0,0)
+    for path in job.paths {
+        if watch.is_halted() { out.stopped = true; return out }
+        let item = plan_import(place,path,IMPORT_ENTRIES-entries,watch) catch { FileError { message } => { out.problems.push(message); continue } }
+        entries += item.parts.len()
+        for part in item.parts { bytes = bytes.saturating_add(part.bytes) }
+        if entries > IMPORT_ENTRIES || bytes > IMPORT_BYTES {
+            out.problems = [if entries > IMPORT_ENTRIES { "That is more than 20,000 files and folders. Copy fewer at a time." } else { "That is more than 10 GB. Copy fewer at a time." }]
+            return out
+        }
+        items.push(move item)
+    }
+    if watch.is_halted() { out.stopped = true; return out }
+    watch.expected.store(bytes+entries*IMPORT_WEIGHT,.Relaxed)
+    for item in items {
+        if watch.is_halted() { out.stopped = true; break }
+        let is_folder = item.parts[0].is_folder
+        let name = copy_item(item,place.into,watch) catch {
+            FileError { message } => {
+                if watch.is_halted() { out.stopped = true; break }
+                out.problems.push(message)
+                continue
+            }
+        }
+        if name != item.name { out.renamed += 1 }
+        out.skipped += item.skipped
+        out.is_folder = is_folder && out.made.is_empty()
+        out.made.push(host_path.join(job.folder,name))
+    }
+    out
+}
+
+priv fn import_refused(message: str) -> FileError { FileError { message: message.clone() } }
+
+priv fn is_at_or_below(path: str, dir: str) -> bool { dir != "" && (path == dir || std.path.is_under_in(std.path.host_flavor(),path,dir)) }
+
+/// The folder that holds what Cowork keeps about a project.
+priv fn is_cowork_folder(name: str) -> bool { std.text.ascii_lower_str(name) == ".cowork" }
+
+fn in_cowork_folder(root: str, path: str) -> bool {
+    if path == root { return false }
+    for name in host_path.relative_link(root,path).split("/") { if is_cowork_folder(name) { return true } }
+    false
+}
+
+priv fn import_place(job: ImportJob) -> ImportPlace needs { std.sys.Fs } fails { FileError } {
+    if !allowed(job.root,job.folder) { fail import_refused("Choose a folder inside this project.") }
+    let base = std.path.resolve(job.root) catch { std.sys.IoError { .. } => fail import_refused("The folder of this project is gone.") }
+    let into = std.path.resolve(job.folder) catch { std.sys.IoError { .. } => fail import_refused("${shorten(folder_title(job.folder),80)} is gone.") }
+    // A linked folder can lead elsewhere. The tree shows none, so one that is here came later.
+    let below = host_path.relative_link(job.root,job.folder)
+    let expected = if job.folder == job.root { base.clone() } else { host_path.join(base,below) }
+    if !allowed(base,into) || !host_path.same(expected,into) { fail import_refused("Files can't be copied through a linked folder.") }
+    if job.folder != job.root && in_cowork_folder(job.root,job.folder) { fail import_refused("Cowork keeps its own settings in this folder.") }
+    let .Ok(there) = try std.sys.Fs.lstat(into) else { fail import_refused("${shorten(folder_title(job.folder),80)} is gone.") }
+    if there.kind != .Dir { fail import_refused("${shorten(folder_title(job.folder),80)} is not a folder.") }
+    let home = if job.home == "" { "" } else { std.path.resolve(job.home) ?? "" }
+    ImportPlace { into, home }
+}
+
+priv fn plan_import(place: ImportPlace, path: str, room: u64, watch: ImportWatch) -> ImportItem needs { std.sys.Fs } fails { FileError } {
+    if !host_path.is_abs(path) || path.contains("\u{0}") { fail import_refused("Only files on this computer can be copied.") }
+    let clean = host_path.normalize(path)
+    let name = host_path.file_name(clean) ?? fail import_refused("A whole disk can't be copied. Choose a folder on it.")
+    let shown = shorten(name,80)
+    if name_problem(name) != "" { fail import_refused("$shown has a name that can't be used here.") }
+    if is_cowork_folder(name) { fail import_refused("$shown holds the settings of Cowork and can't be copied.") }
+    let up = host_path.parent(clean) ?? fail import_refused("A whole disk can't be copied. Choose a folder on it.")
+    let above = std.path.resolve(up) catch { std.sys.IoError { .. } => fail import_refused("$shown could not be found.") }
+    let from = host_path.join(above,name)
+    let stat = std.sys.Fs.lstat(from) catch { e => fail import_refused(if e.kind is .NotFound { "$shown could not be found." } else { "$shown could not be read." }) }
+    if stat.kind == .Symlink { fail import_refused("$shown is a link. Copy the original instead.") }
+    if !(stat.kind is .File | .Dir) { fail import_refused("$shown is not a file or folder.") }
+    if is_at_or_below(from,place.home) { fail import_refused("$shown belongs to Cowork itself and can't be copied.") }
+    let item = ImportItem { name: name.clone(), parts: [] }
+    if stat.kind == .File { item.parts.push(ImportPart { from, below: "", is_folder: false, bytes: stat.len }); return item }
+    if is_at_or_below(place.into,from) { fail import_refused("$shown can't be copied into itself.") }
+    item.parts.push(ImportPart { from, below: "", is_folder: true, bytes: 0 })
+    item.look_inside(place,0,0,room,watch)?
+    item
+}
+
+priv fn ImportItem.look_inside(mut item: ImportItem, place: ImportPlace, at: u64, depth: u64, room: u64, watch: ImportWatch) needs { std.sys.Fs } fails { FileError } {
+    if watch.is_halted() { fail import_refused("Stopped.") }
+    let (dir,below) = (item.parts[at].from.clone(),item.parts[at].below.clone())
+    let shown = shorten(item.name,80)
+    if depth >= IMPORT_DEPTH { fail import_refused("$shown has folders too deep inside one another.") }
+    let listing = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => fail import_refused("${shorten(folder_title(dir),80)} could not be read.") }
+    item.skipped += listing.invalid.len()
+    let names: Vec<str> = [e.name.clone() for e in listing.entries]
+    names.sort()
+    for name in names {
+        // The Finder leaves these everywhere.
+        if name == ".DS_Store" { continue }
+        let from = host_path.join(dir,name)
+        if name_problem(name) != "" || is_at_or_below(from,place.home) { item.skipped += 1; continue }
+        let stat = std.sys.Fs.lstat(from) catch { std.sys.IoError { .. } => fail import_refused("${shorten(name,80)} in $shown could not be read.") }
+        if !(stat.kind is .File | .Dir) { item.skipped += 1; continue }
+        let inner = if below == "" { name.clone() } else { host_path.join(below,name) }
+        let is_folder = stat.kind == .Dir
+        item.parts.push(ImportPart { from, below: inner, is_folder, bytes: if is_folder { 0 } else { stat.len } })
+        // One more than there is room for says that it is too much.
+        if item.parts.len() > room { return }
+        if is_folder { let next = item.parts.len()-1; item.look_inside(place,next,depth+1,room,watch)? }
+        if item.parts.len() > room { return }
+    }
+}
+
+/// `name` for 1, and then with a number before the ending of a file.
+fn numbered_name(name: str, n: u64, kind: std.sys.FileKind) -> str {
+    if n < 2 { return name.clone() }
+    let ending = if kind == .Dir { "" } else { host_path.extension(name) ?? "" }
+    if ending == "" || ending.len()+1 >= name.len() { return "$name $n" }
+    "${name[..name.len()-ending.len()-1]} $n.$ending"
+}
+
+/// The first name from `start` on that nothing in `dir` has.
+priv fn import_slot(dir: str, name: str, kind: std.sys.FileKind, start: u64 = 1) -> (u64,str) needs { std.sys.Fs } fails { FileError } {
+    for n in start..IMPORT_NAMES+1 {
+        let next = numbered_name(name,n,kind)
+        if name_problem(next) != "" { fail import_refused("${shorten(name,80)} is already here, and its name is too long for a number.") }
+        match try std.sys.Fs.lstat(host_path.join(dir,next)) {
+            .Ok(_) => continue
+            .Err(e) => if e.kind is .NotFound { return (n,next) } else { fail import_refused("Could not write to this folder. It may be read-only.") }
+        }
+    }
+    fail import_refused("Too many things here are called ${shorten(name,80)}.")
+}
+
+priv fn import_unwritable() -> FileError { import_refused("Could not write to this folder. It may be read-only, or the disk may be full.") }
+
+/// Copies one thing under a free name, and answers that name.
+priv fn copy_item(item: ImportItem, dir: str, watch: ImportWatch) -> str needs { std.sys.Fs } fails { FileError } {
+    let top = item.parts[0].clone()
+    let kind: std.sys.FileKind = if top.is_folder { .Dir } else { .File }
+    let start: u64 = 1
+    for _ in 0..IMPORT_NAMES {
+        let (n,name) = import_slot(dir,item.name,kind,start)?
+        let to = host_path.join(dir,name)
+        start = n+1
+        if !top.is_folder {
+            if copy_part(top.from,to,watch)? { return name }
+            continue
+        }
+        match try std.sys.Fs.create_dir(to) {
+            .Ok(_) => {}
+            .Err(e) => if e.kind is .Exists { continue } else { fail import_unwritable() }
+        }
+        watch.add(IMPORT_WEIGHT)
+        fill_import(item,to,watch) catch {
+            FileError { message } => {
+                if (try std.sys.Fs.remove_tree(to)).is_err() { fail import_refused("$message A part of the copy is left in ${shorten(name,80)}.") }
+                fail import_refused(message)
+            }
+        }
+        return name
+    }
+    fail import_unwritable()
+}
+
+priv fn fill_import(item: ImportItem, to: str, watch: ImportWatch) needs { std.sys.Fs } fails { FileError } {
+    for i in 1..item.parts.len() {
+        let part = item.parts[i]
+        if watch.is_halted() { fail import_refused("Stopped.") }
+        let target = host_path.join(to,part.below)
+        if part.is_folder {
+            std.sys.Fs.create_dir(target) catch { std.sys.IoError { .. } => fail import_unwritable() }
+            watch.add(IMPORT_WEIGHT)
+        } else if !copy_part(part.from,target,watch)? { fail import_refused("${shorten(folder_title(target),80)} is in this folder twice.") }
+    }
+}
+
+/// The rights of the copy: those of the original, and its owner can always change it.
+priv fn imported_mode(stat: std.sys.Stat) -> u32 {
+    if std.os.target() is .Windows || stat.mode == 0 { return 0o666 }
+    (stat.mode.to_u32() & 0o777) | 0o600
+}
+
+/// Copies one file to a new one. False if the name was taken meanwhile.
+priv fn copy_part(from: str, to: str, watch: ImportWatch) -> bool needs { std.sys.Fs } fails { FileError } {
+    let unread = "${shorten(folder_title(from),80)} could not be read."
+    let input = std.sys.Fs.open(from,.ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail import_refused(unread) }
+    defer std.sys.Fs.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input) catch { std.sys.IoError { .. } => fail import_refused(unread) }
+    if stat.kind != .File { fail import_refused(unread) }
+    let output = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to),.CreateNew,imported_mode(stat))? } catch {
+        e => if e.kind is .Exists { return false } else { fail import_unwritable() },
+    }
+    let copied = try pour_import(input,output,stat,watch)
+    let closed = try std.sys.Fs.close(move output)
+    if copied is .Err(e) { let _ = (try std.sys.Fs.remove(to)).is_ok(); fail import_refused(e.message) }
+    if closed.is_err() { let _ = (try std.sys.Fs.remove(to)).is_ok(); fail import_unwritable() }
+    watch.add(IMPORT_WEIGHT)
+    true
+}
+
+priv fn pour_import(input: std.os.Fd, output: std.os.Fd, stat: std.sys.Stat, watch: ImportWatch) needs { std.sys.Fs } fails { FileError } {
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(IMPORT_CHUNK,stat.len+1))
+    let at: u64 = 0
+    // No more than it had when it was opened, should it still grow.
+    while at < stat.len {
+        if watch.is_halted() { fail import_refused("Stopped.") }
+        buffer.clear()
+        let n = std.sys.Fs.read_at(input,at,std.num.min(IMPORT_CHUNK,stat.len-at),mut buffer) catch { std.sys.IoError { .. } => fail import_refused("A file could not be read to its end.") }
+        if n == 0 { break }
+        std.sys.Fs.write_all(output,buffer.view_of()) catch { std.sys.IoError { .. } => fail import_unwritable() }
+        at += n
+        watch.add(n)
+    }
+    // Some disks keep no times.
+    let _ = (try std.sys.Fs.set_times_fd(output,.Omit,.At { value: stat.modified })).is_ok()
+}
+
+priv fn write_imported(dir: str, wanted: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { FileError } {
+    let start: u64 = 1
+    for _ in 0..IMPORT_NAMES {
+        let (n,name) = import_slot(dir,wanted,.File,start)?
+        let to = host_path.join(dir,name)
+        start = n+1
+        let output = try { std.sys.Fs.open(to,.CreateNew)? } catch {
+            e => if e.kind is .Exists { continue } else { fail import_unwritable() },
+        }
+        let wrote = try std.sys.Fs.write_all(output,bytes)
+        let closed = try std.sys.Fs.close(move output)
+        if wrote.is_err() || closed.is_err() { let _ = (try std.sys.Fs.remove(to)).is_ok(); fail import_unwritable() }
+        return name
+    }
+    fail import_unwritable()
+}

@@ -316,13 +316,14 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 /// The notices, newest at the bottom.
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
-    if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
+    if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown && !s.bringing.shows_card() { return }
     // They belong to the page, so they stand in its middle and not in that of the window.
     let f = s.frame(v.vp().w)
     let wide = std.num.min(420.0,(if s.has_frame() { f.page } else { v.vp().w })-32.0)
     v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, left: 16.0+f.side, right: 16.0+f.rail, ..ui.Insets.all(16.0) } }) { mut v =>
         for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p,wide) }
         if s.opening.is_shown { opening_card(s.opening,mut v,p,wide) }
+        if s.bringing.running is .Some(run) && run.is_shown { import_card(run,mut v,p,wide) }
         if plain { message_card(s,mut v,p,wide) }
     }
 }

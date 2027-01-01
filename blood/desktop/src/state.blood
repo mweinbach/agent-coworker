@@ -104,6 +104,7 @@ struct State {
     feed: Feed = Feed {},
     browser: Browser = Browser {},
     outside: Outside = Outside {},
+    bringing: FilesImport = FilesImport {},
     preview: Document = Document {},
     word: WordView = WordView {},
     pdf: PdfView = PdfView {},
@@ -288,7 +289,7 @@ enum Effect {
     ReadLook, ReadEase, ReadZone, SaveReport, OpenLogs,
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite), WriteText(TextWrite),
-    Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool },
+    Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool }, PickImport(str,ImportPick),
     OpenTyped { path: str, make: bool },
 }
 

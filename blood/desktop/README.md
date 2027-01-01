@@ -151,6 +151,15 @@ window. All tabs have the same width: the column gets wider when the first file 
 and stays so until the last one closes. A right click on a file attaches, renames or reveals it. Choosing files for starter
 ideas only uses filenames. It never attaches their contents.
 
+To bring files or folders from elsewhere into a project, drop them on the **Files**
+tree. They are copied into the folder below the pointer, or into the project folder
+when you drop them below the rows. **Add files…** and **Add folder…** in the **+**
+menu above the tree and in the menu of a folder do the same with the file chooser.
+Nothing is replaced: a taken name gets a number, as in `notes 2.md`. Links are left
+out, and `.cowork` and Cowork's own folder are refused. One go copies up to 20,000
+files and folders or 10 GB. A longer copy shows its progress and can be cancelled.
+Each item arrives whole or not at all.
+
 **Sources** lists the pages that a reply cites, not all that a search returned. The
 prompt asks for them in a `<sources>` block at the end, which
 `src/named_sources.blood` takes out of the reply. Citations of the provider and links
@@ -293,8 +302,8 @@ For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` a
 Drop files on a chat, or paste them. A picture on the clipboard, such as a
 screenshot, attaches as well. A supported file of the project goes along by its
 path. A folder or another file of the project puts its path into the message.
-Files from elsewhere stay in memory until you send them, and the desktop writes
-no copy into the project. A picture over the limit gets smaller, and source code goes along as text.
+Files from elsewhere stay in memory until you send them, and dropping them on a chat
+writes no copy into the project. Drop them on the **Files** tree to copy them there. A picture over the limit gets smaller, and source code goes along as text.
 Dropping a folder where you choose a project opens it.
 
 The main window opens where it was, at the same size and maximized if it was.

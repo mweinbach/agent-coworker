@@ -29,7 +29,8 @@
 /// Pictures from the web are never loaded. Mermaid diagrams in the chat and in generated UI are drawn.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
-/// Files that are dropped or pasted from outside the project stay in memory, and nothing is copied into the project.
+/// Files from outside the project that are dropped on a chat or pasted stay in memory. Dropped on the tree of files, they are
+/// copied into the folder below the pointer, where Rust always takes the project folder.
 /// A picture that is too large for a message gets smaller. Rust turns it down.
 /// Linux and Windows open the menus from a button in the title bar. A second start hands its request to the open app.
 /// Linux uses zenity, kdialog or yad when the window library has no file panel.
@@ -226,6 +227,11 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
     let copy_news = std.sync.Channel.unbounded<RescueNews>()
     defer copies.release()
     defer copy_news.release()
+    let import_jobs = std.sync.Channel.unbounded<ImportJob>()
+    let import_answers = std.sync.Channel.unbounded<Imported>()
+    defer import_jobs.release()
+    defer import_answers.release()
+    let import_watch = ImportWatch.new()
     let own_home = d.main.home.clone()
     let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
     let places = font_places()
@@ -235,6 +241,7 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
         let desk = fork { slides_worker(places,slide_asks,slide_answers) }
         let keeper = fork { rescue_worker(own_home,copies,copy_news) }
         let projector = fork { show_worker(show_asks,show_frames) }
+        let importer = fork { import_worker(import_jobs,import_answers,import_watch) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
             d.main.restart_due = false
@@ -319,6 +326,7 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
                     if d.main.rescue_turn(std.sys.Clock.now()/1_000_000,copies,copy_news) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
+                    if d.main.import_turn(std.sys.Clock.now()/1_000_000,import_jobs,import_answers,import_watch) { dirty = true }
                     if d.main.update_turn(std.sys.Clock.now()/1_000_000,lane) { dirty = true }
                     if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
@@ -345,6 +353,9 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
         show_asks.close()
         show_frames.close()
         copies.close()
+        import_watch.halt()
+        import_jobs.close()
+        importer.join_ok()
         keeper.join_ok()
         desk.join_ok()
         projector.join_ok()
@@ -588,6 +599,7 @@ fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool ne
             .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
             .MakeEntry { path, is_folder } => { s.make_entry(path,is_folder); dirty = true }
+            .PickImport(folder,pick) => { s.pick_import(folder,pick); dirty = true }
             .OpenTyped { path, make } => { s.open_typed(path,make,s.user_home.clone()); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }

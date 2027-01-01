@@ -1,0 +1,58 @@
+/// Scenes of bringing files from outside into the project.
+namespace desktop
+
+const IMPORT_SCENES: str = """
+files-drop
+files-drop-folder
+files-menu
+files-empty
+files-copying
+files-copied
+"""
+
+fn State.import_scene(mut s: State, name: str) -> bool {
+    if !IMPORT_SCENES.lines().contains(name) { return false }
+    s.files_open = true
+    s.chrome.rail_over = true
+    s.browser.folder = s.root.clone()
+    let design = host_path.join(s.root,"Design")
+    if name != "files-empty" {
+        s.browser.items.push(Entry { path: design.clone(), name: "Design", bytes: 0, folder: true })
+        for (path,bytes) in [("Budget.xlsx",18400u64),("Launch brief.docx",42000),("Notes.md",1852),("Presentation.pptx",240000)] {
+            s.browser.items.push(Entry { path: host_path.join(s.root,path), name: path.clone(), folder: false, bytes })
+        }
+    }
+    match name {
+        "files-drop" => { s.drag_came(); s.bringing.target = s.root.clone() }
+        "files-drop-folder" => {
+            s.browser.open.insert(design.clone(),true)
+            s.browser.inside.insert(design.clone(),[Entry { path: host_path.join(design,"Logo.png"), name: "Logo.png", bytes: 52000, folder: false }])
+            s.drag_came()
+            s.bringing.target = design.clone()
+        }
+        "files-copying" => s.bringing.running = .Some(ImportRun { what: "Recordings", into: "Design", is_shown: true, percent: .Some(42) })
+        "files-copied" => {
+            let copy = host_path.join(s.root,"Notes 2.md")
+            let last = s.browser.items[4].clone()
+            s.browser.items.truncate(4)
+            s.browser.items.push(Entry { path: copy.clone(), name: "Notes 2.md", bytes: 2310, folder: false })
+            s.browser.items.push(move last)
+            s.imported(Imported { root: s.root.clone(), folder: s.root.clone(), made: [copy], renamed: 1 })
+            s.effects.clear()
+            s.pending.clear()
+            s.browser.asked.clear()
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Opens the menu below its button, once that has a place.
+fn State.import_scene_step(mut s: State, name: str, w: ui.Scene<Msg>) -> bool {
+    if name != "files-menu" || s.popup.is_open() { return false }
+    let docked = in_window("shell").child("rail").child("body")
+    let body = if w.rect_of(docked).is_some() { docked } else { s.files_key() }
+    let .Some(at) = w.rect_of(body.child("files-head").child("new")) else { return false }
+    s.popup = Popup { key: "new", at, items: tree_menu(""), right: true }
+    true
+}

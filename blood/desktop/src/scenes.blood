@@ -100,7 +100,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,GROK_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SHEET_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,GROK_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,IMPORT_SCENES,SHEET_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -203,6 +203,7 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.measured(w) { w.invalidate() }
+            if s.import_scene_step(sel.scene,w) { w.invalidate() }
             if provide { system_fonts.Files } { s.sheet_frame(w,mut sh) } { w.invalidate() }
             if s.slides.measured(w) { s.answer_slides(mut desk); w.invalidate() }
             if s.slides.textures(mut sh) { w.invalidate() }
@@ -342,7 +343,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.grok_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.grok_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.import_scene(name) || s.slides_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
     provide { drawing_fonts.FontFiles.Nothing } { if s.sheet_scene(name,[]) || s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
     if s.pdf_scene(name) || s.text_scene(name) { return s }
     match name {
@@ -602,7 +603,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
                 let moved = state.slides.measured(w)
                 if moved { provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.answer_slides(mut desk) } }
-                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w)
+                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w) || state.import_scene_step(name,w)
                 let grew = state.resolve_fixture_jobs(mut kit)
                 if !state.measured(w) && !state.sheet_measured(w) && !grew && !moved && !is_moved { break true }
                 w.invalidate()

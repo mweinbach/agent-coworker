@@ -1,0 +1,281 @@
+namespace desktop
+
+priv fn bring_in(root: str, folder: str, move paths: Vec<str>) -> Imported needs { std.sys.Fs } {
+    import_files(ImportJob { root: root.clone(), folder: folder.clone(), paths: move paths },ImportWatch.new())
+}
+
+priv fn seed_file(base: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = host_path.join(base,name)
+    std.sys.Fs.make_dir_all(host_path.parent(path) ?? base.clone())?
+    std.sys.write_text(path,body)?
+    path
+}
+
+test "files and folders are copied into the project and never replace anything" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let base = std.path.resolve(dir.path())?
+        let root = host_path.join(base,"project")
+        let _ = seed_file(root,"Notes.md","mine")?
+        let notes = seed_file(base,"out/Notes.md","theirs")?
+        let _ = seed_file(base,"out/Photos.2026/deep/a.txt","a")?
+        let _ = seed_file(base,"out/Photos.2026/.DS_Store","x")?
+        let empty = seed_file(base,"out/empty.txt","")?
+        let photos = host_path.join(base,"out/Photos.2026")
+        let done = bring_in(root,root,[notes.clone(),photos.clone(),empty.clone()])
+        assert done.problems.is_empty() && done.renamed == 1 && done.skipped == 0 && !done.is_folder
+        assert done.made == [host_path.join(root,"Notes 2.md"),host_path.join(root,"Photos.2026"),host_path.join(root,"empty.txt")]
+        assert std.sys.Fs.read_text(host_path.join(root,"Notes.md"))? == "mine"
+        assert std.sys.Fs.read_text(host_path.join(root,"Notes 2.md"))? == "theirs" && std.sys.Fs.read_text(notes)? == "theirs"
+        assert std.sys.Fs.read_text(host_path.join(root,"Photos.2026/deep/a.txt"))? == "a"
+        assert !std.sys.Fs.exists(host_path.join(root,"Photos.2026/.DS_Store"))?
+        // A folder keeps its dot, and a file of the project can be copied into another of its folders.
+        let again = bring_in(root,root,[photos.clone()])
+        assert again.is_folder && again.made == [host_path.join(root,"Photos.2026 2")]
+        let inner = host_path.join(root,"Photos.2026")
+        assert bring_in(root,inner,[host_path.join(root,"Notes.md")]).made == [host_path.join(inner,"Notes.md")]
+        let shot = import_files(ImportJob { root: root.clone(), folder: inner.clone(), picture: .Some(b"png".to_vec()) },ImportWatch.new())
+        assert shot.made == [host_path.join(inner,"Dropped image.png")]
+    }
+}
+
+test "a large file is copied in pieces and the progress reaches its end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let base = std.path.resolve(dir.path())?
+        let root = host_path.join(base,"project")
+        std.sys.Fs.create_dir(root)?
+        let bytes: Vec<u8> = [(i%251).to_u8() for i in 0..700_000u64]
+        let from = host_path.join(base,"big.bin")
+        std.sys.Fs.write(from,bytes)?
+        let watch = ImportWatch.new()
+        assert watch.percent().is_none()
+        let done = import_files(ImportJob { root: root.clone(), folder: root.clone(), paths: [from.clone()] },watch)
+        assert done.made.len() == 1 && watch.percent() == .Some(100)
+        assert std.sys.Fs.read(done.made[0])? == bytes
+    }
+}
+
+test "what can't be copied is named, and the rest still comes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let base = std.path.resolve(dir.path())?
+        let root = host_path.join(base,"project")
+        let inner = host_path.join(root,"inner")
+        std.sys.Fs.make_dir_all(inner)?
+        let good = seed_file(base,"good.txt","g")?
+        let _ = seed_file(base,"other/.cowork/config.json","{}")?
+        let key = seed_file(base,"keys/home/token","secret")?
+        let _ = seed_file(base,"keys/plain.txt","p")?
+        let done = bring_in(root,inner,[root.clone(),inner.clone(),host_path.join(base,"gone.txt"),host_path.join(base,"other/.cowork"),"relative.txt",good.clone()])
+        assert done.made == [host_path.join(inner,"good.txt")] && done.problems.len() == 5
+        assert done.problems[0].contains("into itself") && done.problems[2].contains("gone.txt")
+        // Only into the project, and not where Cowork keeps its settings.
+        assert bring_in(root,base,[good.clone()]).made.is_empty()
+        assert bring_in(root,host_path.join(root,"missing"),[good.clone()]).problems.len() == 1
+        std.sys.Fs.create_dir(host_path.join(root,".cowork"))?
+        assert bring_in(root,host_path.join(root,".cowork"),[good.clone()]).made.is_empty()
+        let home = host_path.join(base,"keys/home")
+        let kept = import_files(ImportJob { root: root.clone(), folder: root.clone(), home, paths: [key.clone(),host_path.join(base,"keys")] },ImportWatch.new())
+        assert kept.problems.len() == 1 && kept.skipped == 1 && kept.made.len() == 1
+        assert !std.sys.Fs.exists(host_path.join(root,"keys/home"))? && std.sys.Fs.exists(host_path.join(root,"keys/plain.txt"))?
+    }
+}
+
+test "links are neither copied nor followed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let base = std.path.resolve(dir.path())?
+        let root = host_path.join(base,"project")
+        std.sys.Fs.create_dir(root)?
+        let secret = seed_file(base,"private/secret.txt","s")?
+        let _ = seed_file(base,"box/a.txt","a")?
+        let link = host_path.join(base,"box/link.txt")
+        std.sys.Fs.symlink(secret,link)?
+        std.sys.Fs.symlink(host_path.join(base,"private"),host_path.join(base,"box/door"))?
+        let done = bring_in(root,root,[link.clone(),host_path.join(base,"box")])
+        assert done.problems.len() == 1 && done.skipped == 2 && done.made == [host_path.join(root,"box")]
+        assert std.sys.Fs.list(host_path.join(root,"box"))?.len() == 1
+        let away = host_path.join(root,"away")
+        std.sys.Fs.symlink(host_path.join(base,"private"),away)?
+        assert bring_in(root,away,[host_path.join(base,"box/a.txt")]).made.is_empty()
+        assert !std.sys.Fs.exists(host_path.join(base,"private/a.txt"))?
+    }
+}
+
+test "a copy that stops leaves nothing half done" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-import-")?
+        defer { let _ = try dir.close() }
+        let base = std.path.resolve(dir.path())?
+        let root = host_path.join(base,"project")
+        std.sys.Fs.create_dir(root)?
+        let a = seed_file(base,"box/a.txt","a")?
+        let b = seed_file(base,"box/b.txt","b")?
+        let watch = ImportWatch.new()
+        watch.halt()
+        let done = import_files(ImportJob { root: root.clone(), folder: root.clone(), paths: [a.clone()] },watch)
+        assert done.stopped && done.made.is_empty() && std.sys.Fs.list(root)?.is_empty()
+        // A file that goes away while its folder is copied takes the whole copy with it.
+        watch.restart()
+        let place = import_place(ImportJob { root: root.clone(), folder: root.clone() })?
+        let item = plan_import(place,host_path.join(base,"box"),100,watch)?
+        std.sys.Fs.remove(b)?
+        assert (try copy_item(item,root,watch)).is_err() && std.sys.Fs.list(root)?.is_empty()
+        watch.halt()
+        assert (try copy_item(item,root,watch)).is_err() && std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "taken names get a number before the ending" {
+    assert numbered_name("a.tar.gz",1,.File) == "a.tar.gz" && numbered_name("a.md",2,.File) == "a 2.md"
+    assert numbered_name("README",3,.File) == "README 3" && numbered_name(".env",2,.File) == ".env 2" && numbered_name("v1.2",2,.Dir) == "v1.2 2"
+}
+
+priv fn import_state() -> State {
+    let s = fixture("files-copied")
+    s.link = .Open
+    s.reconnect = false
+    s.chrome.rail_over = false
+    s.chrome.toasts.clear()
+    s
+}
+
+test "the menus ask for files and the result shows in the tree" {
+    let s = import_state()
+    let design = host_path.join(s.root,"Design")
+    assert tree_menu("").any({ item => item.msg is .File(.Import(_,.Files)) })
+    assert entry_menu(s,s.browser.items[0],false).any({ item => item.msg is .File(.Import(to,.Folder)) && to == design })
+    s.act(.File(.Import(design.clone(),.Files)))
+    assert s.effects.len() == 1 && s.effects[0] is .PickImport(to,.Files) && to == design
+    s.effects.clear()
+    let jobs = std.sync.Channel.unbounded<ImportJob>()
+    let answers = std.sync.Channel.unbounded<Imported>()
+    defer jobs.release()
+    defer answers.release()
+    let watch = ImportWatch.new()
+    s.begin_import(design,["/elsewhere/a.png"],.None)
+    assert s.bringing.is_busy() && s.unsaved_work()
+    s.begin_import(design,["/elsewhere/b.png"],.None)
+    assert s.info != ""
+    assert !s.import_turn(1000,jobs,answers,watch) && !s.bringing.shows_card()
+    let .Ok(job) = jobs.try_recv() else { assert false; return }
+    assert job.folder == design && job.paths == ["/elsewhere/a.png"] && jobs.try_recv().is_err()
+    watch.expected.store(10,.Relaxed)
+    watch.done.store(5,.Relaxed)
+    assert s.import_turn(2000,jobs,answers,watch) && s.bringing.shows_card() && !s.import_turn(2100,jobs,answers,watch)
+    assert s.bringing.running is .Some(run) && run.percent == .Some(50)
+    s.act(.File(.StopImport))
+    let _ = s.import_turn(2200,jobs,answers,watch)
+    assert watch.is_halted()
+    let made = host_path.join(design,"a.png")
+    let _ = answers.send(Imported { root: s.root.clone(), folder: design.clone(), made: [made.clone()] })
+    assert s.import_turn(2300,jobs,answers,watch) && !s.bringing.is_busy()
+    assert s.browser.open.contains(design) && s.browser.asked.contains(design)
+    assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].title == "Copied a.png" && s.chrome.toasts[0].tone == .Good
+    // An answer that was already on its way is followed by another look.
+    s.imported(Imported { root: s.root.clone(), folder: design.clone(), made: [made.clone()], problems: ["b.png could not be read."] })
+    assert s.outside.folders.contains(design) && s.chrome.toasts[0].tone == .Warning
+    s.act(.File(.OpenImported(made.clone())))
+    assert s.chrome.toasts.is_empty() && s.browser.busy
+    // What went into another project doesn't touch this tree.
+    s.effects.clear()
+    s.imported(Imported { root: "/other", folder: "/other", made: ["/other/x.md"] })
+    assert s.effects.is_empty() && s.chrome.toasts[0].offers.is_empty()
+    s.imported(Imported { root: s.root.clone(), folder: s.root.clone(), problems: ["No."] })
+    assert s.chrome.toasts[0].tone == .Bad && s.chrome.toasts[0].about == "No."
+}
+
+priv fn settle_tree(mut s: State, mut w: ui.Scene<Msg>) {
+    let host = ui.FakeShell {}
+    for _ in 0..6 {
+        w.invalidate()
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        let _ = s.measured(w)
+    }
+}
+
+priv fn share_of(w: ui.Scene<Msg>, id: ui.Id) -> (f32,f32) {
+    let r = shown_rect(w,id) ?? ui.Rect.zero()
+    ((r.x+r.w/2.0)/w.vp().w,(r.y+r.h/2.0)/w.vp().h)
+}
+
+test "files dropped on the tree go into the folder below them, and elsewhere to the chat" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = AllWindows { main: import_state() }
+        let (root,design) = (d.main.root.clone(),host_path.join(d.main.root,"Design"))
+        let logo = host_path.join(design,"Logo.png")
+        d.main.browser.open.insert(design.clone(),true)
+        d.main.browser.inside.insert(design.clone(),[Entry { path: logo.clone(), name: "Logo.png", bytes: 1, folder: false }])
+        let w = ui.Scene.open<Msg>(4096,1200.0,800.0)
+        w.prefer(.Reduced)
+        settle_tree(mut d.main,mut w)
+        let rail = in_window("shell").child("rail")
+        let tree = rail.child("body").child("tree")
+        d.system_event(.Hover { window: 0, over: true },false)
+        assert d.main.chrome.drop_over
+        let (x,y) = share_of(w,tree.child("entry $logo"))
+        assert d.main.drag_at(w,x,y) && d.main.bringing.over() == design && !d.main.chrome.drop_over
+        assert !d.main.drag_at(w,x,y)
+        settle_tree(mut d.main,mut w)
+        assert w.rect_of(rail.child("import")).is_some()
+        assert d.main.drag_at(w,0.5,0.5) && d.main.bringing.over() == "" && d.main.chrome.drop_over
+        assert d.main.drag_at(w,x,0.9) && d.main.bringing.over() == root
+        // The system says that the drag is over before it hands over the files.
+        d.system_event(.Hover { window: 0, over: false },false)
+        assert d.main.bringing.over() == ""
+        let _ = d.main.drag_at(w,x,y)
+        d.system_event(.Dropped { window: 0, paths: ["/elsewhere/a.png"] },false)
+        assert d.main.work.is_empty() && d.main.bringing.job is .Some(job) && job.folder == design
+        d.main.bringing = FilesImport {}
+        d.system_event(.Hover { window: 0, over: true },false)
+        let _ = d.main.drag_at(w,x,y)
+        d.system_event(.Hover { window: 0, over: false },false)
+        d.system_event(.DroppedImage { window: 0, png: b"png".to_vec() },false)
+        assert d.main.bringing.job is .Some(job) && job.picture.is_some()
+        d.main.bringing = FilesImport {}
+        // A drag that left over the tree doesn't decide about the next one.
+        d.system_event(.Hover { window: 0, over: true },false)
+        let _ = d.main.drag_at(w,x,y)
+        d.system_event(.Hover { window: 0, over: false },false)
+        d.system_event(.Hover { window: 0, over: true },false)
+        d.system_event(.Hover { window: 0, over: false },false)
+        d.system_event(.Dropped { window: 0, paths: ["/elsewhere/a.png"] },false)
+        assert !d.main.bringing.is_busy() && d.main.work.len() == 1
+        // Nor does a tree that is covered or closed.
+        d.main.verifying_exit = true
+        assert d.main.import_target(w,x*1200.0,y*800.0) == ""
+        d.main.verifying_exit = false
+        d.main.files_open = false
+        assert d.main.import_target(w,x*1200.0,y*800.0) == ""
+    }
+}
+
+test "the row below the pointer is found in a scrolled tree and in a narrow window" {
+    let s = import_state()
+    s.browser.items.clear()
+    for i in 0..80 { s.browser.items.push(Entry { path: host_path.join(s.root,"f$i"), name: "f$i", bytes: 0, folder: true }) }
+    let w = ui.Scene.open<Msg>(4096,1200.0,800.0)
+    w.prefer(.Reduced)
+    settle_tree(mut s,mut w)
+    let tree = in_window("shell").child("rail").child("body").child("tree")
+    let view = w.rect_of(tree) ?? ui.Rect.zero()
+    let _ = w.eph.scroll_by(tree,29.0*20.0,1000.0,w.now_ns)
+    let moved = w.scroll_of(tree)
+    assert moved > 500.0
+    settle_tree(mut s,mut w)
+    // Rows begin 8 points below the top of the tree.
+    assert s.import_target(w,view.x+50.0,view.y+8.0+29.0*20.0-moved+14.0) == host_path.join(s.root,"f20")
+    s.chrome.rail_over = true
+    let narrow = ui.Scene.open<Msg>(4096,600.0,800.0)
+    narrow.prefer(.Reduced)
+    settle_tree(mut s,mut narrow)
+    let row = in_window("drawers").child("over").child("place").child("rail").child("body").child("tree").child("entry ${host_path.join(s.root,"f3")}")
+    let (x,y) = share_of(narrow,row)
+    assert s.import_target(narrow,x*600.0,y*800.0) == host_path.join(s.root,"f3")
+}

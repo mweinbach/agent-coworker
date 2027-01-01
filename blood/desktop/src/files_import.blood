@@ -1,0 +1,246 @@
+/// Bringing files and folders from elsewhere into the project. They are dropped on the tree of files, into the folder below
+/// the pointer, or chosen from its menus. Drops anywhere else in the window still go to the chat.
+namespace desktop
+
+/// Most copies are done before anyone would read a notice.
+priv const IMPORT_QUIET_MS: u64 = 400
+priv const IMPORT_TOAST: str = "files-import"
+
+/// What the dialog lets one choose.
+@derive(Copy,Eq)
+enum ImportPick { Files, Folder }
+
+struct FilesImport {
+    /// Files are dragged over the window.
+    dragging: bool = false,
+    /// The folder that they would go into, or that the drop which follows goes into.
+    target: str = "",
+    /// What waits for the thread that copies.
+    job: Option<ImportJob> = .None,
+    running: Option<ImportRun> = .None,
+}
+
+/// A copy that is under way. `since` is when it was first seen, in thousandths of a second.
+struct ImportRun { what: str, into: str, since: u64 = 0, is_shown: bool = false, is_stopped: bool = false, percent: Option<u64> = .None }
+
+fn FilesImport.is_busy(f: FilesImport) -> bool { f.running.is_some() }
+
+/// The folder that dragged files would go into now, or "".
+fn FilesImport.over(f: FilesImport) -> str { if f.dragging { f.target.clone() } else { "" } }
+
+fn FilesImport.is_over(f: FilesImport, folder: str) -> bool { f.dragging && f.target != "" && f.target == folder }
+
+/// The rows of a menu that bring something into `folder`, which is "" for the project folder.
+fn import_items(folder: str) -> Vec<MenuItem> {
+    [
+        MenuItem { label: "Add files…", icon: "import", msg: .File(.Import(folder.clone(),.Files)), group: .Some("") },
+        MenuItem { label: "Add folder…", icon: "folder-input", msg: .File(.Import(folder.clone(),.Folder)) },
+    ]
+}
+
+/// Whether the tree takes files now.
+fn State.takes_imports(s: State) -> bool {
+    s.mode == .Main && s.project_folder() && s.link == .Open && !s.reconnect && !s.backups.writing() && s.browser.folder == s.root
+}
+
+/// Says why nothing can be brought in now. True if it can.
+priv fn State.may_import(mut s: State) -> bool {
+    if !s.can_read_files(false) { return false }
+    if s.backups.writing() { s.error = "Wait for the backup operation to finish first."; return false }
+    if s.bringing.is_busy() { s.info = "Wait for the files that are being copied."; return false }
+    true
+}
+
+fn State.ask_import(mut s: State, folder: str, pick: ImportPick) {
+    if !s.may_import() { return }
+    let full = if folder == "" { s.root.clone() } else { folder.clone() }
+    if !allowed(s.root,full) { s.error = "Choose a folder inside this project."; return }
+    if in_cowork_folder(s.root,full) { s.error = "Cowork keeps its own settings in this folder."; return }
+    if !(s.chrome.tab is .Files) || !(s.files_open || s.chrome.rail_over) { let over = s.chrome.rail_over; s.act(.Rail(.Show(.Files))); s.chrome.rail_over = over }
+    s.effects.push(.PickImport(full,pick))
+}
+
+fn State.pick_import(mut s: State, folder: str, pick: ImportPick) needs { ui_desktop.Host, std.sys.Process } {
+    let folders = pick == .Folder
+    let opts = ui_desktop.OpenFileOptions {
+        title: .Some("Copy ${if folders { "a folder" } else { "files" }} into ${shorten(folder_title(folder),60)}")
+        prompt: .Some("Copy")
+        can_choose_directories: folders, can_choose_files: !folders, allows_multiple: !folders,
+        directory: if s.user_home == "" { .None } else { .Some(s.user_home.clone()) }
+    }
+    let .Ok(chosen) = try pick_files(opts) else { s.error = "No window to choose files opens here. Copy them into the project folder with your file manager."; return }
+    if chosen is .Some(paths) { s.begin_import(folder,paths.clone(),.None) }
+}
+
+fn State.begin_import(mut s: State, folder: str, move paths: Vec<str>, move picture: Option<Vec<u8>>) {
+    if (paths.is_empty() && picture.is_none()) || !s.may_import() { return }
+    if !allowed(s.root,folder) { s.error = "Choose a folder inside this project."; return }
+    let what = if picture.is_some() { "the picture" } else if paths.len() == 1 { shorten(folder_title(paths[0]),60) } else { "${paths.len()} items" }
+    s.close_toast(IMPORT_TOAST)
+    s.bringing.running = .Some(ImportRun { what, into: shorten(folder_title(folder),60) })
+    s.bringing.job = .Some(ImportJob { root: s.root.clone(), folder: folder.clone(), home: s.home.clone(), paths: move paths, picture: move picture })
+}
+
+fn State.stop_import(mut s: State) {
+    if s.bringing.running is .Some(run) { s.bringing.running = .Some(ImportRun { is_stopped: true, ..run.clone() }) }
+}
+
+fn State.open_imported(mut s: State, path: str) {
+    s.close_toast(IMPORT_TOAST)
+    if allowed(s.root,path) { s.open_file(path) }
+}
+
+/// Hands a copy to its thread, follows it, and takes its result. True if the window has to be drawn again.
+fn State.import_turn(mut s: State, now: u64, jobs: std.sync.Channel<ImportJob>, answers: std.sync.Channel<Imported>, watch: ImportWatch) -> bool {
+    let .Some(run) = s.bringing.running.clone() else { return false }
+    if std.mem.take(mut s.bringing.job) is .Some(job) { watch.restart(); let _ = jobs.send(move job) }
+    if run.is_stopped { watch.halt() }
+    if answers.try_recv() is .Ok(done) { s.imported(move done); return true }
+    if run.since == 0 { run.since = std.num.max(now,1) }
+    let shown = now.saturating_sub(run.since) >= IMPORT_QUIET_MS
+    let percent: Option<u64> = if shown { watch.percent() } else { .None }
+    let changed = shown != run.is_shown || percent != run.percent
+    run.is_shown = shown
+    run.percent = percent
+    s.bringing.running = .Some(move run)
+    changed
+}
+
+/// The copies are there.
+fn State.imported(mut s: State, move done: Imported) {
+    s.bringing.running = .None
+    s.bringing.job = .None
+    let here = done.root == s.root
+    if here && !done.made.is_empty() {
+        if done.folder != s.root && s.browser.open.len() < 256 { s.browser.open.insert(done.folder.clone(),true) }
+        // An answer that is on its way can be from before the copy.
+        if s.browser.asked.contains(done.folder) || s.link != .Open || s.reconnect { s.outside.folders.insert(done.folder.clone(),true) }
+        else { s.list_folder(done.folder,true) }
+    }
+    s.toast(imported_toast(done,ImportedView { here, hidden: s.pages.options.hidden_files }))
+}
+
+@derive(Copy)
+priv struct ImportedView { here: bool, hidden: bool }
+
+priv fn imported_toast(done: Imported, seen: ImportedView) -> Toast {
+    let into = shorten(folder_title(done.folder),60)
+    let notes: Vec<str> = []
+    if !done.problems.is_empty() { notes.push(if done.problems.len() == 1 { done.problems[0].clone() } else { "${done.problems[0]} ${counted(done.problems.len()-1,"other item")} could not be copied either." }) }
+    if done.made.is_empty() {
+        if done.stopped { return Toast { key: IMPORT_TOAST, title: "Copying stopped", about: "Nothing was copied." } }
+        return Toast { key: IMPORT_TOAST, title: "Nothing was copied", about: std.text.join(notes," "), tone: .Bad }
+    }
+    let one = done.made.len() == 1
+    let first = folder_title(done.made[0])
+    let title = if one { "Copied ${shorten(first,60)}" } else { "Copied ${done.made.len()} items" }
+    let about: Vec<str> = ["Into $into."]
+    if done.stopped { about.push("The rest was stopped.") }
+    if done.renamed > 0 { about.push(if one { "The name was taken, so the copy got a number." } else if done.renamed == 1 { "One name was taken, so that copy got a number." } else { "${done.renamed} names were taken, so those copies got numbers." }) }
+    if done.skipped > 0 { about.push(if done.skipped == 1 { "1 link or special file was left out." } else { "${done.skipped} links or special files were left out." }) }
+    if !seen.hidden && done.made.any({ path => folder_title(path).starts_with(".") }) { about.push("Turn on “Show hidden files” in Settings to see hidden ones.") }
+    about.append_move(move notes)
+    let offers: Vec<(str,Msg)> = []
+    if seen.here && one && !done.is_folder { offers.push(("Open",.File(.OpenImported(done.made[0].clone())))) }
+    Toast { key: IMPORT_TOAST, title, about: std.text.join(about," "), tone: if done.problems.is_empty() && !done.stopped { .Good } else { .Warning }, offers }
+}
+
+/// The card while a copy takes a while.
+fn import_card(run: ImportRun, mut v: ui.View<Msg>, p: Paint, wide: f32) {
+    let frame = rising(mut v,p)
+    let q = p.on(p.popup)
+    v.row("importing",ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon","import",16.0,q.accent)
+        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+            paragraph(mut v,"title","Copying ${run.what}",q.text,14.0,1)
+            let about = if run.is_stopped { "Stopping…" } else if run.percent is .Some(n) { "$n% copied into ${run.into}" } else { "Into ${run.into}" }
+            paragraph(mut v,"about",about,q.dim,13.0)
+        }
+        if !run.is_stopped { action(mut v,q,"cancel","Cancel",.Soft,.File(.StopImport)) }
+    }
+}
+
+fn FilesImport.shows_card(f: FilesImport) -> bool { f.running is .Some(run) && run.is_shown }
+
+// ---- Dragging over the tree ----
+
+/// Files came over the window or left it. A drop follows right after they left, so the folder is kept for it.
+fn State.drag_came(mut s: State) { s.bringing.dragging = true; s.bringing.target = "" }
+fn State.drag_left(mut s: State) { s.bringing.dragging = false }
+
+/// The dragged files are at this share of the window. True if that changes what shows.
+fn State.drag_at(mut s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    let size = w.vp()
+    let target = s.import_target(w,x*size.w,y*size.h)
+    if target == s.bringing.target { return false }
+    s.bringing.target = move target
+    if !s.bringing.dragging { return false }
+    s.chrome.drop_over = s.bringing.target == "" && s.takes_drops()
+    true
+}
+
+/// Takes the folder that a drop goes into, or "".
+fn State.landed(mut s: State) -> str {
+    s.bringing.dragging = false
+    std.mem.take(mut s.bringing.target)
+}
+
+/// Where something shows in the window, also in a list that was scrolled.
+fn shown_rect(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let i = w.slab.shown.find(id)?
+    .Some(w.slab.shown.presented[i])
+}
+
+/// The folder that files dropped at this point go into, or "" when that is not the tree.
+fn State.import_target(s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> str {
+    if !s.takes_imports() || !(s.chrome.tab is .Files) || s.verifying_exit || s.chrome.sheet.is_open() || s.chat.picture.is_some() { return "" }
+    let f = s.frame(w.vp().w)
+    let in_drawer = f.narrow && s.chrome.rail_over && !s.drawer && s.has_rail()
+    if f.rail <= 0.0 && !in_drawer { return "" }
+    let rail = if in_drawer { in_window("drawers").child("over").child("place").child("rail") } else { in_window("shell").child("rail") }
+    let .Some(area) = shown_rect(w,rail) else { return "" }
+    if !is_within(area,x,y) { return "" }
+    let tree = rail.child("body").child("tree")
+    let .Some(view) = shown_rect(w,tree) else { return s.root.clone() }
+    if !is_within(view,x,y) { return s.root.clone() }
+    let found = s.browser.folder_at(s.browser.items,s.root,0,w,tree,y)
+    if in_cowork_folder(s.root,found) { s.root.clone() } else { found }
+}
+
+/// The folder of the row at height `y`. A file stands for the folder that it is in.
+priv fn Browser.folder_at(b: Browser, items: Vec<Entry>, dir: str, depth: u64, w: ui.Scene<Msg>, tree: ui.Id, y: f32) -> str {
+    for e in items {
+        // The gap below a row belongs to it.
+        if shown_rect(w,tree.child("entry ${e.path}")) is .Some(r) {
+            if y < r.y { return dir.clone() }
+            if y < r.y+r.h+1.0 { return if e.folder { e.path.clone() } else { dir.clone() } }
+        }
+        if !e.folder || depth+1 >= TREE_DEPTH || !b.open.contains(e.path) { continue }
+        for key in ["loading ${e.path}","empty ${e.path}"] {
+            if shown_rect(w,tree.child(key)) is .Some(r) && y < r.y+r.h+1.0 { return e.path.clone() }
+        }
+        if b.inside.get_view(e.path) is .Some(inner) {
+            let found = b.folder_at(inner,e.path,depth+1,w,tree,y)
+            if found != "" { return found }
+        }
+    }
+    // Below the last row of an inner folder is the one around it.
+    if depth == 0 { dir.clone() } else { "" }
+}
+
+/// Lies over the tree while files are dragged over it. It moves nothing, so the row below the pointer stays.
+fn import_layer(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let target = s.bringing.over()
+    if target == "" || !(s.chrome.tab is .Files) { return }
+    let whole = target == s.root
+    v.col("import",ui.Box { w: .Fixed { pt: width }, h: .Fill, pad: ui.Insets { top: BAR+5.0, left: 4.0, right: 4.0, bottom: 4.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let edge = v.style(ui.Style { bg: .Some(if whole { p.accent.with_alpha(0.08) } else { ui.Color.clear() }), border: .Some(p.accent), border_w: 2.0, radius: 10.0 })
+        v.col("zone",ui.Box { h: .Fill, style: edge, align: .Center, justify: .End, pad: ui.Insets.all(12.0) }) { mut v =>
+            let q = p.on(p.popup)
+            v.row("hint",ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: floating(mut v,p,10.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                symbol(mut v,"icon","import",16.0,q.accent)
+                caption(mut v,"words",fitted(mut v,"Drop to copy into ${folder_title(target)}",font(13.0,1),width-100.0),q.text,13.0,1,false)
+            }
+        }
+    }
+}

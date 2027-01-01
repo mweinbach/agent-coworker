@@ -35,16 +35,32 @@ static NSDragOperation offered(id<NSDraggingInfo> info) {
     return takes && (info.draggingSourceOperationMask & NSDragOperationCopy) ? NSDragOperationCopy : NSDragOperationNone;
 }
 
+// `ui` draws in the whole of the content view.
+static void drag_at(id<NSDraggingInfo> info, int again) {
+    NSWindow *win = info.draggingDestinationWindow;
+    NSView *root = win.contentView;
+    if (!root) return;
+    NSRect box = root.bounds;
+    NSPoint at = [root convertPoint:info.draggingLocation fromView:nil];
+    double y = root.isFlipped ? at.y - NSMinY(box) : NSMaxY(box) - at.y;
+    cowork_push_at(&g_queue, number_of(win), at.x - NSMinX(box), y, NSWidth(box), NSHeight(box), again);
+}
+
 static NSDragOperation drag_entered(id self, SEL _cmd, id<NSDraggingInfo> info) {
     (void)self; (void)_cmd;
     NSDragOperation op = offered(info);
-    if (op != NSDragOperationNone) cowork_push(&g_queue, "hover", number_of(info.draggingDestinationWindow), "1", 1);
+    if (op != NSDragOperationNone) {
+        cowork_push(&g_queue, "hover", number_of(info.draggingDestinationWindow), "1", 1);
+        drag_at(info, 1);
+    }
     return op;
 }
 
 static NSDragOperation drag_updated(id self, SEL _cmd, id<NSDraggingInfo> info) {
     (void)self; (void)_cmd;
-    return offered(info);
+    NSDragOperation op = offered(info);
+    if (op != NSDragOperationNone) drag_at(info, 0);
+    return op;
 }
 
 static void drag_exited(id self, SEL _cmd, id<NSDraggingInfo> info) {
@@ -77,12 +93,14 @@ static BOOL drag_perform(id self, SEL _cmd, id<NSDraggingInfo> info) {
         if (has_files(info)) {
             NSData *paths = paths_of([board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }]);
             if (!paths.length) return NO;
+            drag_at(info, 1);
             cowork_push(&g_queue, "drop", window, paths.bytes, paths.length);
         } else {
             NSData *png = [board dataForType:NSPasteboardTypePNG];
             NSData *tiff = png ? nil : [board dataForType:NSPasteboardTypeTIFF];
             if (tiff) png = [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             if (!png.length) return NO;
+            drag_at(info, 1);
             cowork_push(&g_queue, "image", window, png.bytes, png.length);
         }
         [NSApp activateIgnoringOtherApps:YES];

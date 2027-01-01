@@ -308,6 +308,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bo
                 } else { file_pane(s,mut v,p) }
             }
         }
+        import_layer(s,mut v,p.on(p.panel),width)
         if !over && seen == width {
             v.row("edge",ui.Box { h: .Fill }) { mut v =>
                 // The column reaches from its edge to the end of the window. `e.rect` is where the edge was when the drag began.

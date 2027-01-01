@@ -10,6 +10,12 @@ test "events are read as the C side writes them" {
     assert read_event(b"close\n0\n") == .Some(.Close) && read_event(b"reopen\n0\n") == .Some(.Reopen)
 }
 
+test "the place of dragged files is a share of the window" {
+    assert read_event(b"at\n2\n250000\n1000000") == .Some(.DragAt { window: 2, x: 0.25, y: 1.0 })
+    assert read_event(b"at\n0\n0\n500000") == .Some(.DragAt { window: 0, x: 0.0, y: 0.5 })
+    for bad in ["at\n0\n5", "at\n0\n5\n", "at\n0\n-1\n5", "at\n0\n1000001\n5", "at\n0\n5\n1000001"] { assert read_event(bad).is_none() }
+}
+
 test "what happens to a page is read with its number" {
     assert read_event(b"page\n2\n4000000000\nloaded\n") == .Some(.Page { window: 2, slot: 4000000000, news: .Loaded })
     assert read_event(b"page\n0\n7\nsize\n1240") == .Some(.Page { window: 0, slot: 7, news: .Tall(1240.0) })

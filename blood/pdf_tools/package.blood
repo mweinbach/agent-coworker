@@ -3,6 +3,7 @@ Package {
     name: "pdf_tools"
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "host_path" }
         Dep { name: "code_pages" }

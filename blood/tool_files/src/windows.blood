@@ -21,7 +21,7 @@ fn windows_name(fd: std.os.Fd) -> Option<str> needs { FileSys, std.sys.Fs } {
     loop {
         let out = Vec.filled<u16>(room, 0)
         let got = std.os.with_win32_handle<u64>(fd.borrow()) { handle =>
-            FileSys.final_name(handle, mut out.items.slice_mut(0, room), room.to_u32(), 0).to_u64()
+            NativeFiles.final_name(handle, mut out.items.slice_mut(0, room), room.to_u32(), 0).to_u64()
         } ?? 0
         if got == 0 || got > FINAL_NAME_UNITS { return .None }
         if got >= room {
@@ -38,7 +38,7 @@ fn windows_name(fd: std.os.Fd) -> Option<str> needs { FileSys, std.sys.Fs } {
 pub fn move_to_new_name(from: str, to: str) -> bool needs { FileSys } fails { tool_core.Error } {
     if !(std.os.target() is .Windows) { fail tool_core.error("Only for Windows.") }
     let (source, target) = (std.sys.to_win32_wide_path(from), std.sys.to_win32_wide_path(to))
-    let gle = when_free() { if FileSys.move_file(source, target, 0) != 0 { 0 } else { FileSys.windows_error() } }
+    let gle = when_free() { if NativeFiles.move_file(source, target, 0) != 0 { 0 } else { NativeFiles.windows_error() } }
     if gle == ALREADY_EXISTS || gle == FILE_EXISTS { return false }
     if gle != 0 { fail tool_core.error("Could not move '$from': ${windows_message(gle)}") }
     true
@@ -47,7 +47,7 @@ pub fn move_to_new_name(from: str, to: str) -> bool needs { FileSys } fails { to
 fn windows_replace(stage: str, path: str) needs { FileSys } fails { tool_core.Error } {
     if !(std.os.target() is .Windows) { return }
     let (old, new) = (std.sys.to_win32_wide_path(path), std.sys.to_win32_wide_path(stage))
-    let gle = when_free() { if FileSys.replace_file(old, new, 0, 0, 0, 0) != 0 { 0 } else { FileSys.windows_error() } }
+    let gle = when_free() { if NativeFiles.replace_file(old, new, 0, 0, 0, 0) != 0 { 0 } else { NativeFiles.windows_error() } }
     // Here Windows has removed the old file but not yet named the new one.
     if gle == CANNOT_MOVE_REPLACEMENT && move_to_new_name(stage, path)? { return }
     if gle != 0 { fail tool_core.error("Failed to publish '$path': ${windows_message(gle)}") }
@@ -59,7 +59,7 @@ priv fn when_free(attempt: () -> u32) -> u32 needs { FileSys } {
     if !(std.os.target() is .Windows) { return gle }
     let wait: u32 = 10
     while (gle == SHARING_VIOLATION || gle == CANNOT_REMOVE_REPLACED) && wait <= 320 {
-        FileSys.pause(wait)
+        NativeFiles.pause(wait)
         wait *= 2
         gle = attempt()
     }

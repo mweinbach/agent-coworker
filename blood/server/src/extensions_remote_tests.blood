@@ -121,7 +121,7 @@ priv fn with_fake_git(check: (harness.Home, std.sys.EnvMap, std.sync.Mutex<FakeG
 }
 
 test "a skill installs from GitHub, stays on its branch and updates to the next commit" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
         provide { model_http.SystemTls, model_http.KeptConnections } {
             let done = with_fake_git { home, env, state => try {
                 let .SkillsInstallPreview(p) = git_reply(home,"skills/install/preview",r#"{"sourceInput":"acme/tools/skills","targetScope":"project"}"#,env)? else { fail harness.busy() }
@@ -159,7 +159,7 @@ test "a skill installs from GitHub, stays on its branch and updates to the next 
 }
 
 test "a marketplace from GitHub lists its plugins, and an installed one checks and updates" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
         provide { model_http.SystemTls, model_http.KeptConnections } {
             let done = with_fake_git { home, env, state => try {
                 let .MarketplacesAdd(added) = git_reply(home,"marketplaces/add",r#"{"sourceInput":"acme/tools"}"#,env)? else { fail harness.busy() }
@@ -194,7 +194,7 @@ test "a marketplace from GitHub lists its plugins, and an installed one checks a
 }
 
 test "a missing repository, a cut list and a workspace folder with the same name" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
         provide { model_http.SystemTls, model_http.KeptConnections } {
             let done = with_fake_git { home, env, state => try {
                 let ask = r#"{"sourceInput":"acme/none","targetScope":"project"}"#

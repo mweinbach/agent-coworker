@@ -8,18 +8,18 @@ fn preserve(source: std.os.Fd, stage: std.os.Fd) needs { std.sys.Fs, FileSys } f
     let (old, new) = (raw(source)?, raw(stage)?)
     try {
         let (a, b) = (std.sys.zero_stat(), std.sys.zero_stat())
-        let _ = FileSys.status(old, mut a)?
-        let _ = FileSys.status(new, mut b)?
+        let _ = NativeFiles.status(old, mut a)?
+        let _ = NativeFiles.status(new, mut b)?
         let mode = std.sys.stat_mode(a).to_u32()
         if mode & 0o6000 != 0 { fail tool_core.error("Refusing to replace a set-id file.") }
         if std.sys.stat_uid(a) != std.sys.stat_uid(b) || std.sys.stat_gid(a) != std.sys.stat_gid(b) {
-            let _ = FileSys.owner(new, std.sys.stat_uid(a), std.sys.stat_gid(a))?
+            let _ = NativeFiles.owner(new, std.sys.stat_uid(a), std.sys.stat_gid(a))?
         }
         std.sys.set_file_mode(stage, mode & 0o7777)?
         if std.os.target() is .MacOs {
             copy_acl(old, new)?
             // COPYFILE_XATTR copies Finder information and resource forks, never the data fork.
-            let _ = FileSys.copy_file(old, new, 0, 4)?
+            let _ = NativeFiles.copy_file(old, new, 0, 4)?
         }
         if std.os.target() is .Linux { keep_attrs(old, new)? }
     } catch {
@@ -33,30 +33,30 @@ fn preserve(source: std.os.Fd, stage: std.os.Fd) needs { std.sys.Fs, FileSys } f
 priv fn last_error() -> i32 needs { FileSys } {
     if !(std.os.target() is .MacOs) { return std.os.ENOTSUP }
     let code: i32 = 0
-    let _ = FileSys.copy_error(mut code, FileSys.error_place(), 4)
+    let _ = NativeFiles.copy_error(mut code, NativeFiles.error_place(), 4)
     code
 }
 
 priv fn copy_acl(old: i32, new: i32) needs { FileSys } fails { std.os.Errno } {
     if !(std.os.target() is .MacOs) { return }
-    let acl = FileSys.acl_of(old)
+    let acl = NativeFiles.acl_of(old)
     if acl == 0 {
         let code = last_error()
         if code == std.os.ENOTSUP { return }
         if code != std.os.ENOENT { fail std.os.Errno { code } }
         // An empty list removes entries inherited from the parent after the old file was made.
-        let inherited = FileSys.acl_of(new)
+        let inherited = NativeFiles.acl_of(new)
         if inherited == 0 {
             let why = last_error()
             if why == std.os.ENOENT { return }
             fail std.os.Errno { code: why }
         }
-        let _ = FileSys.free_acl(inherited)
-        acl = FileSys.empty_acl(0)
+        let _ = NativeFiles.free_acl(inherited)
+        acl = NativeFiles.empty_acl(0)
         if acl == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
     }
-    defer { let _ = FileSys.free_acl(acl) }
-    let _ = FileSys.set_acl(new, acl)?
+    defer { let _ = NativeFiles.free_acl(acl) }
+    let _ = NativeFiles.set_acl(new, acl)?
 }
 
 // Linux bounds one value and the name list at 64 KiB. Reuse two buffers, even with thousands
@@ -67,7 +67,7 @@ priv const NO_DATA: i32 = 61
 
 priv fn read_attribute(fd: i32, key: std.ffi.CStr, mut data: [u8]) -> Option<u64> needs { FileSys } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) { return .None }
-    let n = FileSys.value(fd, key, mut data) catch {
+    let n = NativeFiles.value(fd, key, mut data) catch {
         e => if e.code == NO_DATA || e.code == std.os.ENOTSUP { return .None } else { fail e }
     }
     if n < 0 || n.to_u64() > data.len { fail std.os.Errno { code: std.os.ERANGE } }
@@ -78,7 +78,7 @@ priv fn keep_attrs(old: i32, new: i32) needs { FileSys } fails { tool_core.Error
     if !(std.os.target() is .Linux) { return }
     let keys = std.bytes.Bytes.new()
     keys.resize(XATTR_BYTES, 0)
-    let n = FileSys.names(old, mut keys.slice_mut(0, XATTR_BYTES)) catch {
+    let n = NativeFiles.names(old, mut keys.slice_mut(0, XATTR_BYTES)) catch {
         e => if e.code == std.os.ENOTSUP { return } else { fail e }
     }
     if n < 0 || n.to_u64() > keys.len() { fail tool_core.error("The attribute list changed during mutation.") }
@@ -108,12 +108,12 @@ priv fn keep_attrs(old: i32, new: i32) needs { FileSys } fails { tool_core.Error
             if want is .Some(bytes) {
                 // A label such as SELinux may be correct already but not settable by us.
                 if have != want || !std.bytes.eq(a.view_range(0, bytes), b.view_range(0, bytes)) {
-                    let _ = FileSys.set_value(new, key, a.view_range(0, bytes), 0)?
+                    let _ = NativeFiles.set_value(new, key, a.view_range(0, bytes), 0)?
                 }
             } else if name != ACL_ACCESS {
                 fail tool_core.error("File attributes changed during mutation.")
             } else if have.is_some() {
-                let _ = FileSys.remove_value(new, key)?
+                let _ = NativeFiles.remove_value(new, key)?
             }
         }
     }

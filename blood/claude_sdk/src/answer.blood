@@ -77,7 +77,7 @@ pub fn AnswerReader.unfinished(r: AnswerReader, now: str) -> Option<inference.Co
 /// What each request of the main agent has used so far.
 pub fn AnswerReader.requests(r: AnswerReader) -> Vec<protocol.TurnUsage> { [request_usage(t) for t in r.requests] }
 
-pub impl inference.AnswerReader for AnswerReader {
+impl inference.AnswerReader for AnswerReader {
     fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
         // Something else may print to the same place.
         let v = std.json.Value.parse(data) catch { std.json.Bad { .. } => return false }

@@ -24,7 +24,7 @@ fn BookFormats.note(mut f: BookFormats, id: u32, code: str) {
     if !f.ids.contains(code) { f.ids.insert(code.clone(), id) }
 }
 
-pub impl sheet_pivots.Formats for BookFormats {
+impl sheet_pivots.Formats for BookFormats {
     fn code(formats: BookFormats, id: u32) -> str {
         if formats.codes.get_cloned(id) is .Some(own) { return own }
         sheet_model.builtin_format(id) ?? "General"

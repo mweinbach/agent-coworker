@@ -13,7 +13,7 @@ priv fn scripted_home(dir: str, server: model_http.Loopback) -> Home {
 }
 
 test "the last step still gets its tool answers, and the turn says that it reached the limit" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-steps")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?
@@ -41,7 +41,7 @@ test "the last step still gets its tool answers, and the turn says that it reach
 }
 
 test "a model that numbers its calls anew in each step can go on" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-same-id")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?
@@ -60,7 +60,7 @@ test "a model that numbers its calls anew in each step can go on" {
 }
 
 test "the user reads what the provider said, without the key in it" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-provider-error")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let server = model_http.Loopback.open()?

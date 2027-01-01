@@ -69,7 +69,7 @@ linear struct AppleLink { priv handle: u64 }
 struct TestRoot { der: Vec<u8>, at: i64 }
 
 fn AppleLink.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline, test_root: Option<TestRoot>) -> AppleLink
-    needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    needs { AppleTlsSys, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     if !(std.os.target() is .MacOs) { fail refused(MAC_ONLY) }
     let host = bare_host(url.host)
     let port = port_of(url)
@@ -105,7 +105,7 @@ fn apple_login(proxy: Proxy) -> str fails { inference.CallError } {
 }
 
 /// Waits until there may be news.
-priv fn AppleLink.wait(link: AppleLink, until: Option<u64>) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+priv fn AppleLink.wait(link: AppleLink, until: Option<u64>) needs { AppleTlsSys, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { Stop } {
     if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
     // The descriptor stays the connection's.
     let signal = std.os.from_raw(AppleTlsSys.signal(link.handle))
@@ -113,7 +113,7 @@ priv fn AppleLink.wait(link: AppleLink, until: Option<u64>) needs { AppleTlsSys,
     wait_for(signal.borrow(), READABLE, until)?
 }
 
-fn AppleLink.read(mut link: AppleLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn AppleLink.read(mut link: AppleLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { Stop } {
     if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
     let piece: [u8; 32_768] = [0; 32_768]
     loop {
@@ -128,7 +128,7 @@ fn AppleLink.read(mut link: AppleLink, mut into: std.bytes.Bytes, until: Option<
     }
 }
 
-fn AppleLink.write(mut link: AppleLink, data: [u8], until: u64) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+fn AppleLink.write(mut link: AppleLink, data: [u8], until: u64) needs { AppleTlsSys, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { Stop } {
     if !(std.os.target() is .MacOs) { fail .Broken { why: MAC_ONLY.clone() } }
     let sent: u64 = 0
     while sent < data.len {

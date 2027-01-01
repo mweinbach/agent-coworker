@@ -42,7 +42,7 @@ pub enum Password {
 }
 
 /// Says only what kind it is, so that it does not end up in a log.
-pub impl std.Show for Password {
+impl std.Show for Password {
     fn show(p: Password, mut s: str) { s.push(if p is .Short(_) { "Password.Short" } else { "Password.Salted" }) }
 }
 

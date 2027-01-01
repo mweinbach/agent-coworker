@@ -19,6 +19,7 @@ chat-plan
 chat-plan-open
 chat-plan-long
 chat-failed
+chat-stopped
 chat-approval
 approval-risky
 ask-steps
@@ -135,6 +136,12 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
             s.feed.record("a","e",.Failure,"Error","The model stopped answering. The provider returned status 529 with the text \"overloaded\" three times in a row, and the request was not sent again because the turn had already changed files in the project. Try again in a minute, or choose another model for this chat. See https://example.com/status for the current state.","overloaded",true)
         }
+        "chat-stopped" => {
+            s.feed = s.new_feed()
+            s.title = "Launch research"
+            s.running = s.feed.load(std.json.Value.parse(STOPPED_TURN) ?? .Null)
+            s.feed.follow()
+        }
         "gallery" | "image-preview" => {
             s.sample_chat("Dashboard colors","Show the dashboard in every color we considered.",COLOR_STUDY)
             if name == "image-preview" {
@@ -148,6 +155,14 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
 }
 
 const DEMO_APPROVAL: str = r#"{"id":"demo","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"demo","itemId":"demo","command":"cargo test -p cowork-desktop","cwd":"/tmp/cowork-demo","reason":"Verify updated theme and reducer tests","riskCode":"low","dangerous":false}}"#
+
+priv const STOPPED_TURN: str = r#"{"turns":[{"id":"a","status":"interrupted","items":[
+{"id":"q","type":"userMessage","content":[{"type":"text","text":"Go through the research folder and write a one-page summary for Friday's launch review."}]},
+{"id":"ls","type":"toolCall","toolName":"bash","state":"completed","args":{"command":"ls Research"},"result":{"stdout":"market.md\ninterviews.md\npricing.md","exitCode":0}},
+{"id":"r1","type":"toolCall","toolName":"read_file","state":"completed","args":{"path":"Research/market.md"},"result":{"lines":120}},
+{"id":"r2","type":"toolCall","toolName":"read_file","state":"completed","args":{"path":"Research/interviews.md"},"result":{"lines":84}},
+{"id":"m1","type":"agentMessage","text":"I read the market notes and the interviews. Two themes stand out so far:\n\n- Teams want the weekly report without building it by hand.\n- Setup has to take less than ten minutes.\n\nNext I'm checking these against the pricing notes and"},
+{"id":"r3","type":"toolCall","toolName":"read_file","state":"running","args":{"path":"Research/pricing.md"}}]}]}"#
 
 /// One question and its answer.
 fn State.sample_chat(mut s: State, title: str, question: str, answer: str) {

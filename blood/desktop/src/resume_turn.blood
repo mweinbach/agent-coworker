@@ -1,0 +1,461 @@
+/// Picks up a turn that failed or was stopped. Failed steps are reconsidered together, as in Rust. Otherwise the whole
+/// message goes out again: its words, the files that the server kept, its skills and plugins, and a command as a command.
+///
+/// A file comes back only as the copy that the server saved in the uploads folder of the project. The window never opens
+/// a path that the transcript names, and never puts one into the box.
+namespace desktop
+
+/// The most steps that one turn can reconsider.
+priv const MOST_RETRIED: u64 = 16
+priv const MOST_REFS: u64 = 32
+const GO_ON: str = "Continue where you stopped."
+
+/// A file that the server kept of a message.
+struct KeptFile { path: str, name: str }
+
+/// What went with a message beside its words.
+struct Carried {
+    files: Vec<KeptFile> = [],
+    refs: Vec<Mention> = [],
+    /// The words as this window sent them. The row shows them with notes about the files.
+    typed: Option<str> = .None,
+    /// This window sent it as a command.
+    command: bool = false,
+    /// It came while the turn ran, so it was no command.
+    steered: bool = false,
+}
+
+@derive(Copy, Eq)
+enum Ending { Whole, Failed, Stopped }
+
+/// How the last turn of a chat ended.
+struct Ended { turn: str = "", how: Ending = .Whole }
+
+/// What to do about a turn that didn't finish.
+@derive(Copy, Eq)
+enum ResumeWay {
+    /// Reconsider its failed steps, or else send the message again.
+    Retry,
+    /// Send the message again in any case.
+    Again,
+    /// Ask the model to go on from where it is.
+    GoOn,
+}
+
+/// The request for a turn that picks up another one.
+struct Resumption {
+    /// The row or turn that it is about.
+    about: str = "",
+    how: ResumeWay = .Retry,
+    /// The row of the message.
+    from: u64 = 0,
+    /// The turn of the bar that it was chosen in, or nothing for the button of an error.
+    bar: str = "",
+    /// The list of commands was asked for already.
+    guessed: bool = false,
+}
+
+/// The turn that the bar above the box is about.
+struct Unfinished { turn: str, how: Ending, begun: bool }
+
+/// Reads what the server says went with a message.
+fn carried_in(item: std.json.Value) -> Carried {
+    let out = Carried { steered: string(item,"steerRequestId") != "" }
+    let .Some(.List { items }) = item.get_view("annotations") else { return out }
+    for i in 0..std.num.min(items.len(),64) {
+        let note = items[i]
+        match string(note,"type") {
+            "attachment" => {
+                let path = string(note,"path")
+                if path == "" || path.len() > 4096 || out.files.len() >= MAX_ATTACHED { continue }
+                out.files.push(KeptFile { path, name: shorten(string(note,"filename"),255) })
+            }
+            "reference" => {
+                let (kind,name) = (string(note,"kind"),string(note,"name"))
+                if !(kind is "skill" | "plugin") || name.trim_view().is_empty() || name.len() > 512 || out.refs.len() >= MOST_REFS { continue }
+                out.refs.push(Mention { kind, name })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Keeps what the server says about a message in row `item`.
+fn Feed.carry(mut f: Feed, turn: str, item: str, data: std.json.Value) {
+    let .Some(i) = f.by_item.get_cloned("${turn.len()}:$turn$item") else { return }
+    if !(f.rows[i].role is .User) { return }
+    let told = carried_in(data)
+    if !told.files.is_empty() { f.rows[i].carried.files = told.files.clone() }
+    if !told.refs.is_empty() { f.rows[i].carried.refs = told.refs.clone() }
+    if told.steered { f.rows[i].carried.steered = true }
+}
+
+/// The same for the message that the answer to a new turn holds.
+fn Feed.carry_accepted(mut f: Feed, turn: str, item: str, accepted: std.json.Value) {
+    let .Some(items) = accepted.get_view("items") else { return }
+    for i in 0..std.num.min(items.len(),64) {
+        if items.at_view(i) is .Some(one) && string(one,"type") == "userMessage" { f.carry(turn,item,one); return }
+    }
+}
+
+/// Notes the steps that a turn reconsiders. Its own message doesn't show.
+fn Feed.note_retried(mut f: Feed, turn: str, data: std.json.Value) {
+    if turn == "" || turn.len() > 1024 || f.retried.any({ r => r.0 == turn }) { return }
+    let ids: Vec<str> = []
+    for note in loose.items_of(get(data,"annotations")) {
+        if string(note,"type") != "cowork.toolRetryTurn" { continue }
+        for id in loose.items_of(get(note,"targetItemIds")) { if id.as_str() is .Some(one) && one.len() <= 1024 && ids.len() < MOST_RETRIED { ids.push(one.clone()) } }
+    }
+    if f.retried.len() >= 256 { let _ = f.retried.try_remove(0) }
+    f.retried.push((turn.clone(),ids))
+}
+
+/// A turn is over. Steps that it was to reconsider and never tried again stay closed, as on the server.
+fn Feed.ended(mut f: Feed, turn: str, status: str) {
+    let how: Ending = match status { "failed" => .Failed, "interrupted" => .Stopped, _ => .Whole }
+    f.last_end = Ended { turn: turn.clone(), how }
+    if how is .Whole { return }
+    let closed = false
+    for (t,ids) in f.retried {
+        if t != turn { continue }
+        for id in ids {
+            for i in 0..f.rows.len() {
+                if f.rows[i].retryable && f.rows[i].item == id { f.rows[i].retryable = false; closed = true }
+            }
+        }
+    }
+    if closed && !f.loading { f.regroup() }
+}
+
+/// Whether a new turn can start in this chat now.
+fn State.can_resume(s: State) -> bool {
+    s.link == .Open && s.active != "" && !s.is_helper() && !s.loading && !s.starting && !s.waiting && s.running == ""
+        && !s.reconnect && s.prompt.is_none() && s.retry_id == "" && !s.usage.stopped()
+}
+
+/// The last error of a chat can send its question again.
+fn State.can_retry_turn(s: State, at: u64) -> bool {
+    if !s.can_resume() { return false }
+    for i in at+1..s.feed.rows.len() { if s.feed.rows[i].role is .Failure | .User { return false } }
+    s.feed.question(at).is_some()
+}
+
+/// The last question before a row.
+priv fn Feed.question(f: Feed, at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if f.rows[i].role is .User && (!f.rows[i].text.trim_view().is_empty() || !f.rows[i].carried.files.is_empty()) { return .Some(i) }
+    }
+    .None
+}
+
+fn State.retry_turn_at(mut s: State, at: u64) {
+    if at >= s.feed.rows.len() || !(s.feed.rows[at].role is .Failure) || !s.can_retry_turn(at) { return }
+    let .Some(from) = s.feed.question(at) else { return }
+    s.pick_up(Resumption { about: s.feed.rows[at].item.clone(), how: .Retry, from })
+}
+
+/// The last turn, if it ended early and no error in the chat says so.
+fn State.unfinished(s: State) -> Option<Unfinished> {
+    let end = s.feed.last_end
+    if end.how is .Whole || end.turn == "" || end.turn == s.chat.left_alone || !s.can_resume() { return .None }
+    if s.chat.unsent.is_some() || !s.chat.steers.is_empty() { return .None }
+    let .Some(from) = s.feed.question(s.feed.rows.len()) else { return .None }
+    let begun = false
+    for i in from+1..s.feed.rows.len() {
+        let row = s.feed.rows[i]
+        if row.role is .Failure { return .None }
+        if row.role is .Tool || (row.role is .Agent && !row.text.trim_view().is_empty()) { begun = true }
+    }
+    .Some(Unfinished { turn: end.turn.clone(), how: end.how, begun })
+}
+
+fn State.resume_last(mut s: State, turn: str, how: ResumeWay) {
+    let .Some(u) = s.unfinished() else { return }
+    if u.turn != turn { return }
+    let .Some(from) = s.feed.question(s.feed.rows.len()) else { return }
+    // Each choice is a request of its own.
+    let way: str = match how { .Retry => "retry", .Again => "again", .GoOn => "on" }
+    s.pick_up(Resumption { about: "turn:$way:$turn", how, from, bar: turn.clone() })
+}
+
+/// The user leaves the turn as it is. What still waits to pick it up is dropped.
+fn State.leave_alone(mut s: State, turn: str) {
+    s.chat.left_alone = turn.clone()
+    if s.feed.asked_resume is .Some(r) && r.bar == turn { s.feed.asked_resume = .None }
+    if s.save_first.resume is .Some(r) && r.bar == turn { s.save_first = SaveFirst {} }
+}
+
+/// Whether what was chosen before a wait still fits the chat.
+priv fn State.still_wanted(s: State, r: Resumption) -> bool {
+    if r.bar != "" {
+        return s.unfinished() is .Some(u) && u.turn == r.bar && s.feed.question(s.feed.rows.len()) == .Some(r.from)
+    }
+    let i = s.feed.rows.len()
+    while i > r.from+1 {
+        i -= 1
+        if s.feed.rows[i].role is .Failure && s.feed.rows[i].item == r.about { return s.can_retry_turn(i) && s.feed.question(i) == .Some(r.from) }
+    }
+    false
+}
+
+/// The failed steps since the message in row `from`, the latest ones if there are too many.
+priv fn Feed.failed_since(f: Feed, from: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in from+1..f.rows.len() {
+        let row = f.rows[i]
+        if !row.retryable || ids.contains(row.item) { continue }
+        // The user said no to this one.
+        if row.step is .Some(step) && step.state is .Denied { continue }
+        // A script answers for the calls that it made.
+        if protocol.code_mode.parent_item_id(row.item) is .Some(parent) && f.by_item.get_cloned("${row.turn.len()}:${row.turn}$parent") is .Some(at) && f.rows[at].retryable { continue }
+        ids.push(row.item.clone())
+    }
+    if ids.len() <= MOST_RETRIED { return ids }
+    [ids[i].clone() for i in ids.len()-MOST_RETRIED..ids.len()]
+}
+
+fn State.pick_up(mut s: State, r: Resumption) {
+    if !s.can_resume() || r.from >= s.feed.rows.len() || !(s.feed.rows[r.from].role is .User) || !s.still_wanted(r) { return }
+    // The latest choice counts.
+    s.feed.asked_resume = .None
+    if s.backups.writing() { s.error = "Wait for the backup operation to finish first."; return }
+    // The same request once more, in case the server took the first one.
+    if s.retry_turn.item == r.about && s.retry_turn.receipt != "" && s.retry_turn.sent is .Some(old) {
+        let _ = s.send_resumption(old)
+        return
+    }
+    if s.save_first.waits { return }
+    if s.saves_open_file() { s.save_first.resume = .Some(r.clone()); return }
+    let row = s.feed.rows[r.from].clone()
+    let kept = row.kept_files(s.root)
+    let words = row.typed_words(kept.len())
+    if r.how is .Retry && s.can_retry_tool() {
+        let ids = s.feed.failed_since(r.from)
+        if !ids.is_empty() {
+            let retry = loose.object([("toolItemIds",loose.list([loose.text(id) for id in ids]))])
+            let ask = RetryAsk { input: loose.text(CONTINUE_FAILED), retry, seen: s.viewing(), instead: .Some(Resumption { how: .Again, ..r.clone() }), bar: r.bar.clone() }
+            if s.ask_again(r.about,ask) { s.info = if ids.len() == 1 { "Asked Cowork to reconsider the failed step." } else { "Asked Cowork to reconsider the failed steps." } }
+            return
+        }
+    }
+    let parts: Vec<std.json.Value> = []
+    let own = s.own_files(row)
+    let lost = kept.is_empty() && row.carried.typed.is_some() && !row.files.is_empty()
+    for file in kept {
+        if file_again(s.root,file) is .Some(part) { parts.push(part.clone()) } else { lost = true }
+    }
+    if lost {
+        if own { parts = s.upload.parts.clone() }
+        else if r.how != .GoOn { s.error = "The files of this message can’t be sent again. Attach them to a new message."; return }
+    }
+    let refs: Vec<Mention> = if s.tools { row.carried.refs.clone() } else { [] }
+    let ask = RetryAsk { refs: refs.clone(), seen: s.viewing(), bare: !s.tools, source: row.turn.clone(), own, bar: r.bar.clone() }
+    if r.how is .GoOn {
+        ask.input = input_again(GO_ON,parts)
+        ask.words = GO_ON
+    } else {
+        if s.tools && parts.is_empty() && !row.carried.steered && slash_call(words) is .Some(call) {
+            if s.extensions.commands.is_none() && !r.guessed && !row.carried.command && !row.ran_skill(call,words) {
+                s.read_commands()
+                if s.asking(COMMANDS) { s.feed.asked_resume = .Some(r.clone()); return }
+            }
+            if s.ran_command(row,call,words) {
+                ask.command = .Some(call.clone())
+                ask.refs = []
+                ask.words = words.clone()
+                let _ = s.ask_again(r.about,ask)
+                return
+            }
+        }
+        if words.trim_view().is_empty() && parts.is_empty() { s.error = "This message has nothing to send again."; return }
+        ask.input = input_again(words,parts)
+        ask.words = words.clone()
+    }
+    ask.files = [string(part,"path") for part in parts]
+    let _ = s.ask_again(r.about,ask)
+}
+
+/// The list of commands is here, or won't come.
+fn State.commands_known(mut s: State) {
+    let .Some(r) = std.mem.take(mut s.feed.asked_resume) else { return }
+    // Without a list, the built-in commands count.
+    s.pick_up(Resumption { guessed: true, ..r.clone() })
+}
+
+/// Whether this window still holds what it prepared for the files of that message.
+priv fn State.own_files(s: State, row: Row) -> bool {
+    s.upload.turn != "" && s.upload.turn == row.turn && !row.carried.steered && s.upload.scope == s.draft_key()
+        && !s.sending_files.is_empty() && s.upload.parts.len() == s.sending_files.len()
+}
+
+/// The words of a message without what the server wrote below them about its files.
+priv fn Row.typed_words(row: Row, most: u64) -> str {
+    if row.carried.typed is .Some(words) { return words.clone() }
+    if most == 0 { return row.text.clone() }
+    let end = row.text.len()
+    let found: u64 = 0
+    let cut = false
+    while end > 0 {
+        let from = 0
+        for i in 0..end { if row.text.byte(end-1-i) == '\n' { from = end-i; break } }
+        let line = row.text[from..end].trim().clone()
+        if line == "" && !cut { end = if from == 0 { 0 } else { from-1 }; continue }
+        let .Some(path) = noted_path(line) else { break }
+        if path != "" {
+            if found == most { break }
+            found += 1
+        }
+        cut = true
+        end = if from == 0 { 0 } else { from-1 }
+    }
+    if cut { row.text[..end].trim().clone() } else { row.text.clone() }
+}
+
+/// Older messages name their files only in the notes below them.
+priv fn Row.kept_files(row: Row, root: str) -> Vec<KeptFile> {
+    if !row.carried.files.is_empty() || row.carried.typed.is_some() { return row.carried.files.clone() }
+    let out: Vec<KeptFile> = []
+    for path in sent_parts(row.text).paths {
+        let file = KeptFile { path: path.clone(), name: saved_name(path) }
+        if out.len() >= MAX_ATTACHED || file_again(root,file).is_none() { return [] }
+        out.push(move file)
+    }
+    out
+}
+
+/// A kept file as a new turn takes it. Only copies in the uploads folder of the project count.
+priv fn file_again(root: str, file: KeptFile) -> Option<std.json.Value> {
+    if attachment_name(root,file.path).is_none() { return .None }
+    let dir = host_path.join(root,"uploads")
+    if file.path == dir || !allowed(dir,file.path) { return .None }
+    let name = attachable(file.name) ?? attachable(saved_name(file.path)) ?? return .None
+    let kind: str = match file_extension(name) {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "heic" => "image/heic"
+        "heif" => "image/heif"
+        _ => copied_type(name)
+    }
+    .Some(loose.object([("type",loose.text("uploadedFile")),("path",loose.text(file.path)),("filename",loose.text(name)),("mimeType",loose.text(kind))]))
+}
+
+priv fn input_again(words: str, files: Vec<std.json.Value>) -> std.json.Value {
+    if files.is_empty() { return loose.text(words) }
+    let parts: Vec<std.json.Value> = []
+    if !words.trim_view().is_empty() { parts.push(loose.object([("type",loose.text("text")),("text",loose.text(words))])) }
+    for part in files { parts.push(part.clone()) }
+    loose.list(parts)
+}
+
+/// What a message would run if it is a command.
+priv fn slash_call(raw: str) -> Option<CommandCall> {
+    let text = raw.trim()
+    if !text.starts_with("/") { return .None }
+    let end: u64 = 1
+    while end < text.len() && !(text.byte(end) is ' ' | '\n' | '\t' | '\r') { end += 1 }
+    if end == 1 || end > 97 { return .None }
+    for i in 1..end {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b is '_' | '-' | ':' | '.') { return .None }
+    }
+    let name = text[1..end].clone()
+    if name is "." | ".." { return .None }
+    .Some(CommandCall { name, arguments: text[end..].trim() })
+}
+
+/// The server gives a skill that ran as a command one reference, which the words don't name.
+priv fn Row.ran_skill(row: Row, call: CommandCall, words: str) -> bool {
+    let refs = row.carried.refs
+    refs.len() == 1 && refs[0].kind == "skill" && std.text.ascii_lower_str(refs[0].name) == std.text.ascii_lower_str(call.name)
+        && !words.contains("@${refs[0].name}")
+}
+
+priv fn State.ran_command(s: State, row: Row, call: CommandCall, words: str) -> bool {
+    if row.carried.command || row.ran_skill(call,words) { return true }
+    if !row.carried.refs.is_empty() { return false }
+    let wanted = std.text.ascii_lower_str(call.name)
+    s.server_commands().any({ one => !one.skill && std.text.ascii_lower_str(one.name) == wanted })
+}
+
+/// Asks for the commands when the message that may go out again looks like one.
+fn State.learn_commands(mut s: State) {
+    if !s.tools || s.running != "" || s.extensions.commands.is_some() || s.pending.len() >= 48 || s.effects.len() >= 96 { return }
+    let .Some(from) = s.feed.question(s.feed.rows.len()) else { return }
+    if !s.feed.rows[from].text.trim_view().starts_with("/") { return }
+    let early = s.feed.last_end.how != .Whole
+    for i in from+1..s.feed.rows.len() { if s.feed.rows[i].role is .Failure { early = true } }
+    if early && slash_call(s.feed.rows[from].text).is_some() { s.read_commands() }
+}
+
+/// The server took the request. A copy of the message that waited in the box goes, and comes back if this turn fails too.
+fn State.resumed(mut s: State, ask: RetryAsk, turn: std.json.Value, id: str) {
+    if ask.source == "" { return }
+    if ask.own && s.upload.turn == ask.source && s.upload.scope == s.draft_key() && !s.sending_files.is_empty() {
+        if s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
+            s.set_draft("")
+            s.attachments.clear()
+            s.references.clear()
+        }
+        s.upload.turn = id.clone()
+    }
+    if s.feed.rows.any({ row => row.turn == id && row.role is .User }) { return }
+    let .Some(items) = turn.get_view("items") else { return }
+    for i in 0..std.num.min(items.len(),64) {
+        let .Some(one) = items.at_view(i) else { return }
+        if string(one,"type") != "userMessage" { continue }
+        s.feed.item(id,one,true)
+        if s.feed.by_item.get_cloned("${id.len()}:$id${string(one,"id")}") is .Some(at) {
+            s.feed.rows[at].carried.typed = .Some(ask.words.clone())
+            s.feed.rows[at].carried.command = ask.command.is_some()
+        }
+        s.feed.follow = true
+        s.feed.settle()
+        return
+    }
+}
+
+/// The server refused. Steps that it won't reconsider give way to the message itself.
+fn State.resume_refused(mut s: State, message: str) {
+    let old = s.retry_turn.clone()
+    s.retry_turn = ToolRetry {}
+    if old.sent is .Some(ask) {
+        let why = std.text.ascii_lower_str(message)
+        if why.contains("message id already used") || why.contains("was already used with a different") {
+            // The server took the choice before this one.
+            s.info = "Cowork had already picked up this turn."
+            let id = s.active.clone()
+            s.load(id)
+            return
+        }
+        if ask.instead is .Some(next) && (why.contains("retry") || why.contains("tool history")) { s.pick_up(next); return }
+        if !ask.files.is_empty() && why.contains("upload") {
+            s.error = "The files of this message are no longer in the uploads folder. Attach them to a new message."
+            return
+        }
+    }
+    s.error = shorten(message,500)
+}
+
+/// Says that the last turn ended early, and offers to pick it up.
+fn resume_bar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let .Some(u) = s.unfinished() else { return }
+    let failed = u.how is .Failed
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.edge), border_w: 1.0 })
+    v.row("resume",ui.Box { max_w: 768.0, h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 13.0, right: 6.0 }, style }) { mut v =>
+        symbol(mut v,"icon",if failed { "triangle-alert" } else { "circle-stop" },15.0,if failed { p.danger } else { p.dim })
+        let words: str = if failed { "This reply didn’t finish" } else if width < 420.0 { "Stopped" } else { "This reply was stopped" }
+        caption(mut v,"words",words,p.text,14.0,0,true)
+        if u.begun {
+            if width >= 420.0 { quiet_button(mut v,p,"again","Start over",.Chat(.Resume { turn: u.turn.clone(), how: .Again })) }
+            small_button(mut v,p,"go-on","play","Continue",.Chat(.Resume { turn: u.turn.clone(), how: .GoOn }))
+        } else {
+            small_button(mut v,p,"retry","rotate-ccw","Retry",.Chat(.Resume { turn: u.turn.clone(), how: .Retry }))
+        }
+        glyph(mut v,p,"dismiss","x","Dismiss",false,.Chat(.LeaveAlone(u.turn.clone())))
+    }
+}

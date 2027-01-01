@@ -26,6 +26,8 @@ struct ChatView {
     sources: Option<RowKey> = .None,
     /// The plan above the composer shows all its steps.
     plan_open: bool = false,
+    /// The turn that ended early and that the user doesn't want to pick up.
+    left_alone: str = "",
     /// What a helper was asked to do, and whether all of it shows.
     asked: Vec<Block> = [], asked_text: str = "", asked_open: bool = false,
     /// What scrolls by itself under the pointer, and whether the pointer is over the transcript of a helper.
@@ -49,6 +51,8 @@ enum ChatAction {
     Group(u64), Step(u64), Raw(u64), Split(u64,bool),
     CopyStep { key: RowKey, raw: bool },
     RetryTurn(u64),
+    /// Picks up the last turn, which ended early, or leaves it.
+    Resume { turn: str, how: ResumeWay }, LeaveAlone(str),
     /// Opens or closes the plan of the chat, or that of its helper.
     Plan { helper: bool },
     Focus, EditLine(u64),
@@ -88,6 +92,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
             s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
         }
         .RetryTurn(at) => s.retry_turn_at(at)
+        .Resume { turn, how } => s.resume_last(turn,how)
+        .LeaveAlone(turn) => s.leave_alone(turn)
         .Focus => {}
         .EditLine(at) => s.edit_line(at)
         .Suggest(down) => {

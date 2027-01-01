@@ -370,6 +370,21 @@ before it accepts a retry. It can refuse an incomplete, uncertain or already
 resolved attempt. The button requires tools and a server that advertised
 `toolRetryLineage` at connection time. Older servers keep the ordinary feed.
 
+**Retry** on the last error of a chat picks up the whole turn. If steps failed
+since your last message, Cowork reconsiders up to 16 of them together and leaves
+out those you declined. Otherwise, or when the server won't reconsider them, the
+message goes out again with its files, skills and plugins. A command runs as a
+command again, and tools stay off if you turned them off. The retry also says
+which file is open and saves its changes first. Files come from the copies that
+the server saved in the project's `uploads` folder. If one is missing, Cowork
+says so and sends nothing. An unchanged copy of the failed message in the box
+goes away once the retry starts, and a newer draft stays.
+
+A turn that was stopped, or that failed without an error message, gets a bar
+above the message box, also after a restart. **Continue** asks the model to go
+on from where it stopped, and **Start over** sends the message again. If the
+model hadn't begun, the bar offers **Retry**.
+
 * **New chat** shows starter suggestions, a workspace switcher and the message
   composer. Pick a folder with **Add project folder…** or open **Chats** to
   return to quick conversations. Open the palette for File commands, recent

@@ -48,7 +48,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
                 quiet_button(mut v,ground,"reconnect","Reconnect",.Reconnect)
             }
             if s.usage.stopped() { quiet_button(mut v,ground,"limits","Limits",.Settings(.Usage)) }
-            if s.running != "" { round(mut v,ground,"stop","square","Stop",.Interrupt,true) }
+            if s.running != "" { round(mut v,ground,"stop","square",if s.upload.steer != "" && s.upload.request != "" { "Cancel send" } else { "Stop" },.Interrupt,true) }
             else if s.upload.request != "" { round(mut v,ground,"cancel-upload","square","Cancel send",.Interrupt,true) }
             if s.running != "" && ready && !compact { caption(mut v,"steer","Steer",ground.dim,13.0,1,false) }
             if s.running == "" && s.upload.request == "" || ready { round(mut v,ground,"submit","arrow-up",send,.Send,ready) }
@@ -279,7 +279,9 @@ priv fn composer_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
         let style = v.style(ui.Style { bg: .Some(p.soft), radius: 10.0 })
         v.row("banner-steer",ui.Box { max_w: 768.0, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0), style }) { mut v =>
             caption(mut v,"state",if m.accepted { "Steering…" } else { "Sending…" },p.accent,13.0,0,false)
-            caption(mut v,"text",one_line(shorten(sent_parts(m.text).text,300)),p.text,14.0,0,true)
+            caption(mut v,"text",one_line(shorten(m.shown(),300)),p.text,14.0,0,true)
+            let files = m.files_beside()
+            if files != "" { badge(mut v,p,"files",files) }
             if s.chat.steers.len() > 1 { badge(mut v,p,"more","+${s.chat.steers.len()-1}") }
         }
         return

@@ -121,7 +121,7 @@ priv fn plan_files(ctx: tool_core.Context, input: TurnInput, caps: InputCaps) ->
     Disk, tool_core.Host, tool_files.FileSys
 } fails { protocol.Fault } {
     let files: Vec<PreparedFile> = []
-    let (inline_left, media_left) = (MAX_INLINE, MAX_INLINE)
+    let (inline_left, media_left) = (MAX_INLINE, std.num.min(MAX_INLINE,input.media_room))
     for file in input.files {
         let inline = file.source is .Inline(_)
         let name = if inline { staged_name(file.filename) } else { upload_name(file.filename) ?? "attachment.bin" }
@@ -152,7 +152,8 @@ priv fn plan_files(ctx: tool_core.Context, input: TurnInput, caps: InputCaps) ->
         let weight = if sent.is_empty() { size } else { sent.len() }
         let too_large: Option<inference.MediaKind> = .None
         if media is .Some((kind,_)) && weight > media_left {
-            if kind is .Audio | .Video { too_large = .Some(kind) }
+            // The note about this names the limit of 25MB, so it is only for that one.
+            if kind is .Audio | .Video && (input.media_room >= MAX_INLINE || size > MAX_INLINE) { too_large = .Some(kind) }
             media = .None
         }
         if media.is_some() { media_left -= weight }
@@ -192,6 +193,8 @@ pub struct PreparedInput {
     pub user: inference.Message,
     workspace: Option<tool_core.Context> = .None,
     staged: Vec<Staged> = [],
+    /// Bytes of media in the message, before they became base64.
+    media: u64 = 0,
 }
 
 pub fn PreparedInput.discard(p: PreparedInput) needs { std.sys.Fs, tool_files.FileSys } {
@@ -208,6 +211,7 @@ fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: st
     let notes: Vec<str> = []
     let show_guidance = caps.google && large_output(input.text)
     let included = false
+    let carried: u64 = 0
     let content: Vec<inference.ContentBlock> = [.Text { text: "" }]
     let files_for_ui: Vec<std.json.Value> = []
     for file in mut files {
@@ -218,6 +222,7 @@ fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: st
         }
         if file.media is .Some((kind,mime)) {
             if show_guidance && !included && !(kind is .Image) { notes.push(LARGE_OUTPUT.clone()); included = true }
+            carried += if file.sent.is_empty() { file.bytes.len() } else { file.sent.len() }
             content.push(.Media { kind, source: .Base64 { mime_type: mime.clone(), data: std.enc.base64_str(if file.sent.is_empty() { file.bytes.view_of() } else { file.sent.view_of() }, .Standard) } })
         }
         files_for_ui.push(file_hint(input.files[files_for_ui.len()],file))
@@ -235,7 +240,7 @@ fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: st
         value: std.json.Number { text: "${input.text.len()}" }
     })
     input.show_viewing(mut msg)
-    PreparedInput { user: msg, workspace: .Some(ctx.clone()), staged: move published }
+    PreparedInput { user: msg, workspace: .Some(ctx.clone()), staged: move published, media: carried }
 }
 
 pub fn prepare_input_at(home: Home, data: storage.SessionData, input: TurnInput, id: str) -> PreparedInput needs { Disk, tool_files.FileSys } fails { protocol.Fault } {

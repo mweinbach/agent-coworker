@@ -23,11 +23,11 @@ fn State.keeps_drafts(s: State) -> bool { s.home != "" && s.persist_projects && 
 /// Whether a message that isn't sent has something that closing the app loses.
 fn State.loses_drafts(s: State) -> bool {
     if s.keeps_drafts() { return s.has_held_drafts() }
-    s.has_draft_content() || !s.attachments.is_empty() || !s.references.is_empty() || !s.drafts.is_empty()
+    s.has_draft_content() || !s.attachments.is_empty() || s.lost_files() || !s.references.is_empty() || !s.drafts.is_empty()
 }
 
 fn State.has_held_drafts(s: State) -> bool {
-    s.attachments.any({ place => is_held(place) }) || s.drafts.entries_cloned().any({ e => e.1.files.any({ place => is_held(place) }) })
+    s.attachments.any({ place => is_held(place) }) || (s.chat.unsent is .Some(lost) && lost.files.any({ place => is_held(place) })) || s.drafts.entries_cloned().any({ e => e.1.files.any({ place => is_held(place) }) })
 }
 
 fn State.draft_now(s: State) -> Draft { Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() } }
@@ -44,6 +44,10 @@ priv fn add_draft(mut all: std.BTreeMap<str,Draft>, key: str, draft: Draft) {
 
 priv fn State.gather_drafts(s: State, mut all: std.BTreeMap<str,Draft>) {
     for (key,draft) in s.drafts.entries_cloned() { add_draft(mut all,key,draft) }
+    // A lost message with files is kept as it would be after a change of chats.
+    for lost in [s.chat.again.clone(),s.chat.unsent.clone()] {
+        if lost is .Some(m) && !m.files.is_empty() { add_draft(mut all,s.draft_key(),Draft { text: m.text.clone(), files: m.files.clone(), mentions: m.refs.clone() }) }
+    }
     add_draft(mut all,s.draft_key(),s.draft_now())
 }
 

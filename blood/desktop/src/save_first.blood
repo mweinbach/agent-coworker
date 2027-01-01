@@ -10,6 +10,8 @@ struct SaveFirst {
     /// The save is over, so the message goes out now.
     done: bool = false,
     chat: str = "",
+    /// It is the lost message with files, and not the one in the box.
+    again: bool = false,
 }
 
 /// Starts to save the open file if it has changes. Says whether the message has to wait for that.
@@ -44,8 +46,9 @@ fn State.settle_save_first(mut s: State) -> bool {
         if s.sheet.is_open() { if s.sheet.unsaved() && !s.sheet.save.stuck { return false } }
         else if s.is_saving() || s.word_open() && !s.word.todo.is_empty() { return false }
     }
+    let again = s.save_first.again
     s.save_first = SaveFirst { done: true }
-    s.send()
+    if again { s.resend() } else { s.send() }
     s.save_first = SaveFirst {}
     true
 }

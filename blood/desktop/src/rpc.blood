@@ -71,6 +71,7 @@ fn State.closed(mut s: State, reason: str) {
     s.provider_state.clear()
     s.choices.clear()
     s.cancel_attachment_send()
+    s.upload.steer = ""
     s.usage.switch_chat("")
     s.sheets_unanswered("The connection closed before the change was saved.")
     s.pending.clear()
@@ -91,6 +92,7 @@ fn State.closed(mut s: State, reason: str) {
     s.away_asks.clear()
     s.waiting = false
     s.loading = false
+    s.settle_again()
     s.answer.set("")
     s.error = if reason != "" { shorten(reason,320) } else { "Project disconnected." }
     s.closed_why = s.error.clone()
@@ -160,6 +162,7 @@ fn State.send_out(mut s: State, text: str, files: Vec<str>, refs: Vec<Mention>) 
     if s.upload.scope != s.draft_key() || s.sending_files != files {
         s.upload = Attachments { scope: s.draft_key() }
     }
+    s.upload.steer = ""
     s.sending_tools = s.tools
     s.sending_text = text.clone()
     s.sending_view = s.viewing()
@@ -328,8 +331,8 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
                 return
             }
             match move answer {
-                .Ok(data) => s.result(request, data)
-                .Err(e) => s.failed(request, e.message)
+                .Ok(data) => { s.result(request, data); s.settle_again() }
+                .Err(e) => { s.failed(request, e.message); s.settle_again() }
             }
         }
         .Answer { id, answer } => if answer is .Err(e) { s.decision_error(id,e) }
@@ -421,6 +424,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.running = ""
         s.retry_id = ""
         s.retry_payload = ""
+        if s.chat.again.is_some() { s.error = if message == "" { "The message could not be sent." } else { file_reason(message) }; return }
         if !s.sending_files.is_empty() {
             s.error = "Your message with its files was not sent, but your draft is still here. ${file_reason(message)}"
             return
@@ -538,7 +542,8 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 return
             }
             s.upload.turn = id.clone()
-            if s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
+            let again = std.mem.take(mut s.chat.again)
+            if again.is_none() && s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
                 s.set_draft("")
                 s.attachments.clear()
                 s.references.clear()
@@ -548,7 +553,9 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.retry_payload = ""
             if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
                 s.running = ""
-                if string(turn,"status") == "failed" { s.restore_failed_attachments() }
+                if string(turn,"status") == "failed" {
+                    if again is .Some(lost) { s.again_failed(lost) } else { s.restore_failed_attachments() }
+                }
                 else { s.upload = Attachments {} }
                 s.load(p.thread)
             } else {
@@ -686,7 +693,8 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "turn/completed" => {
             let result = get(p,"turn")
             let id = string(result,"id")
-            if id == "" || (s.running != "" && id != s.running) || s.upload.request != "" { return }
+            if id == "" || (s.running != "" && id != s.running) || (s.upload.request != "" && s.upload.steer == "") { return }
+            s.steer_cut_short()
             s.running = ""
             s.shots.age()
             if s.notify && (s.screen != .Chat || !s.is_seen()) { s.effects.push(.Notify(thread.clone())) }

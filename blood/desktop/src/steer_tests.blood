@@ -22,3 +22,219 @@ test "a message sent while a turn runs stays visible until the model takes it, a
     s.act(.Chat(.Resend))
     assert s.chat.unsent.is_none() && s.sending_text == "And the docs" && s.draft_text() == "A later idea"
 }
+
+priv fn steer_fixture() -> State {
+    let s = attachment_fixture()
+    s.running = "t"
+    move s
+}
+
+priv fn steer_turn_ends(mut s: State) {
+    s.event("turn/completed",std.json.Value.parse(r#"{"threadId":"alpha","turn":{"id":"t","status":"completed"}}"#) ?? .Null)
+}
+
+/// The last request with this method, or nothing.
+priv fn State.last_sent(s: State, method: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    for e in s.effects { if e is .Send(frame) { let sent = std.json.Value.parse(frame) ?? .Null; if string(sent,"method") == method { out = sent } } }
+    out
+}
+
+priv fn State.give_file(mut s: State, move body: Vec<u8>) {
+    let id = s.upload.request.clone()
+    s.got_file(id,200,move body)
+}
+
+priv fn State.drop_in(mut s: State, move one: Taken) {
+    s.dropped_on = s.draft_key()
+    s.took([move one])
+}
+
+test "files go along with a message to a running turn, also without words" {
+    let s = steer_fixture()
+    s.act(.Compose("Compare these"))
+    s.act(.Attached("/Project/photo.png"))
+    s.act(.Attached("/Project/Brief.pdf"))
+    assert s.can_steer()
+    s.act(.Send)
+    s.act(.Send)
+    assert s.waiting && s.effects.len() == 1 && s.draft_text() == "Compare these" && !s.can_steer()
+    s.give_file(attachment_png())
+    s.give_file(std.bytes.of_str(sample_pdf()))
+    let params = get(s.last_sent("turn/steer"),"params")
+    assert string(params,"turnId") == "t" && s.last_sent("turn/start").is_null()
+    let .List { items } = get(params,"input") else { assert false; return }
+    assert items.len() == 3 && string(items[0],"text") == "Compare these"
+    assert string(items[1],"type") == "file" && string(items[1],"filename") == "photo.png" && string(items[2],"mimeType") == "application/pdf"
+    assert !s.waiting && s.running == "t" && s.draft_text() == "" && s.attachments.is_empty() && s.upload.parts.is_empty()
+    assert s.chat.steers[0].shown() == "Compare these" && s.chat.steers[0].files_beside() == "2 files"
+    s.act(.Attached("/Project/notes.txt"))
+    assert s.can_steer()
+    s.act(.Send)
+    s.give_file(std.bytes.of_str("notes"))
+    let .List { items: alone } = get(get(s.last_sent("turn/steer"),"params"),"input") else { assert false; return }
+    assert alone.len() == 1 && string(alone[0],"filename") == "notes.txt"
+    assert s.chat.steers[1].shown() == "notes.txt" && s.chat.steers[1].files_beside() == ""
+}
+
+test "large files for a running turn are staged or copied first" {
+    let s = steer_fixture()
+    s.act(.Attached("/Project/plan.txt"))
+    s.drop_in(.There { name: "talk.mp3", path: "/Elsewhere/talk.mp3" })
+    s.act(.Send)
+    s.give_file(std.bytes.of_str("x".repeat(INLINE_BYTES+1)))
+    let ticket = s.upload.request.clone()
+    let saved = "/Project/uploads/14d6ab46-55d0-4fcf-aa3f-a88ac8635a4f-plan.txt"
+    s.receive(client.answer(.Text(ticket),upload_receipt(saved,"plan.txt")))
+    let .CopyIn(copy) = std.mem.take(mut s.work)[0].clone() else { assert false; return }
+    s.attachment_copied(copy,"")
+    let .List { items } = get(get(s.last_sent("turn/steer"),"params"),"input") else { assert false; return }
+    assert items.len() == 2 && string(items[0],"path") == saved && string(items[1],"path") == copy.to
+}
+
+test "files that were not ready when the turn ended stay in the box" {
+    let s = steer_fixture()
+    s.act(.Compose("Look"))
+    s.act(.Attached("/Project/notes.txt"))
+    s.act(.Send)
+    let id = s.upload.request.clone()
+    steer_turn_ends(mut s)
+    assert s.running == "" && !s.waiting && s.info == STEER_LATE && s.draft_text() == "Look" && s.attachments.len() == 1
+    s.got_file(id,200,std.bytes.of_str("late"))
+    assert s.last_sent("turn/steer").is_null() && s.last_sent("turn/start").is_null()
+    s.act(.Send)
+    s.give_file(std.bytes.of_str("notes"))
+    assert !s.last_sent("turn/start").is_null()
+}
+
+test "a file that can't be read or a cancelled send keeps the message and leaves the turn running" {
+    let s = steer_fixture()
+    s.act(.Attached("/Project/a.txt"))
+    s.act(.Attached("/Project/b.txt"))
+    s.act(.Send)
+    s.give_file(std.bytes.of_str("first"))
+    let id = s.upload.request.clone()
+    s.got_file(id,404,[])
+    assert !s.waiting && s.error != "" && s.attachments.len() == 2 && s.can_steer()
+    s.act(.Send)
+    assert s.upload.parts.len() == 1 && s.error == ""
+    s.act(.Interrupt)
+    assert !s.waiting && s.running == "t" && s.last_sent("turn/interrupt").is_null() && s.attachments.len() == 2
+    s.act(.Send)
+    s.act(.Compose("Written meanwhile"))
+    s.give_file(std.bytes.of_str("first"))
+    s.give_file(std.bytes.of_str("second"))
+    assert s.chat.steers.len() == 1 && s.draft_text() == "Written meanwhile"
+}
+
+test "files of a lost message go out again beside a newer draft, and come back when that fails" {
+    let s = steer_fixture()
+    s.drop_in(.Held { name: "Pasted image.png", bytes: attachment_png() })
+    let held = s.attachments[0].clone()
+    s.act(.Send)
+    s.act(.Compose("And this"))
+    s.act(.Attached("/Project/notes.txt"))
+    s.act(.Send)
+    s.give_file(std.bytes.of_str("notes"))
+    assert s.chat.steers.len() == 2
+    // Another pasted file must not push out the one on its way.
+    s.drop_in(.Held { name: "other.txt", bytes: std.bytes.of_str("other") })
+    let other = s.attachments[0].clone()
+    steer_turn_ends(mut s)
+    assert s.chat.unsent is .Some(m) && m.text == "And this" && m.files == [held,"/Project/notes.txt"]
+    s.effects.clear()
+    s.act(.Chat(.Resend))
+    assert s.waiting && s.chat.unsent.is_none() && s.attachments == [other.clone()]
+    s.act(.Attached("/Project/later.txt"))
+    assert s.waiting
+    let id = s.upload.request.clone()
+    s.got_file(id,404,[])
+    assert !s.waiting && s.chat.again.is_none() && s.chat.unsent is .Some(m) && m.files.len() == 2
+    s.act(.Chat(.Resend))
+    s.act(.Interrupt)
+    assert !s.waiting && s.chat.unsent.is_some()
+    s.act(.Chat(.Resend))
+    s.give_file(std.bytes.of_str("notes"))
+    let ticket = string(s.last_sent("turn/start"),"id")
+    s.receive("{\"id\":\"$ticket\",\"error\":{\"code\":-32602,\"message\":\"No model\"}}")
+    assert !s.waiting && s.chat.unsent is .Some(m) && m.reason == "No model"
+    s.act(.Chat(.Resend))
+    let sent = s.last_sent("turn/start")
+    let .List { items } = get(get(sent,"params"),"input") else { assert false; return }
+    assert items.len() == 3 && string(items[0],"text") == "And this" && string(items[1],"filename") == "Pasted image.png"
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([("turn",loose.object([("id",loose.text("u")),("status",loose.text("inProgress"))]))])))
+    assert s.running == "u" && s.chat.unsent.is_none() && s.chat.again.is_none()
+    assert s.attachments == [other.clone(),"/Project/later.txt"]
+}
+
+test "files of a lost message return to the box, and more than eight go in two messages" {
+    let s = steer_fixture()
+    s.chat.unsent = .Some(Unsent { text: "", refs: [], reason: "Lost", files: ["/Project/a.txt"] })
+    s.act(.Compose("Later"))
+    assert s.save_unsent() && s.draft_text() == "Later" && s.attachments == ["/Project/a.txt"]
+    s.running = ""
+    s.attachments.clear()
+    s.set_draft("")
+    s.chat.unsent = .Some(Unsent { text: "All", refs: [], reason: "Lost", files: ["/Project/$i.txt" for i in 0..10] })
+    s.act(.Chat(.Resend))
+    assert s.sending_files.len() == 8 && s.chat.unsent is .Some(m) && m.files.len() == 2
+    s.act(.Interrupt)
+    assert s.chat.unsent is .Some(m) && m.text == "All" && m.files.len() == 10
+}
+
+test "the composer offers to send files to a running turn" {
+    provide { std.sys.Clock.Test } {
+        let s = fixture("composer-steer")
+        s.effects.clear()
+        s.set_draft("")
+        s.chat.steers = [Steer { tag: "a", turn: "turn", text: "Compare it with these", files: [host_path.join(s.root,"notes.md"),host_path.join(s.root,"plan.pdf")], accepted: true }]
+        s.attachments.push(host_path.join(s.root,"budget.csv"))
+        let d = ChatWindow.new(mut s)
+        let tree = accessibility_tree(d.w)
+        assert tree.contains("Compare it with these") && tree.contains("2 files")
+        assert d.press(mut s,"Send follow-up steer")
+        assert s.waiting && s.upload.steer == "turn"
+        d.show(mut s)
+        assert d.press(mut s,"Cancel send") && !s.waiting && s.running == "turn"
+    }
+}
+
+test "a lost message whose retry had already failed comes back with its files" {
+    let s = attachment_fixture()
+    s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "Gone", files: ["/Project/a.txt"] })
+    s.set_draft("Later")
+    s.act(.Chat(.Resend))
+    s.give_file(std.bytes.of_str("notes"))
+    let first = get(get(s.last_sent("turn/start"),"params"),"clientMessageId")
+    s.closed("Connection dropped")
+    assert s.chat.unsent.is_some()
+    s.link = .Open
+    s.act(.Chat(.Resend))
+    let sent = s.last_sent("turn/start")
+    assert get(get(sent,"params"),"clientMessageId") == first
+    let turn = loose.object([("id",loose.text("u")),("status",loose.text("failed"))])
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([("turn",turn),("replayed",loose.flag(true))])))
+    assert s.chat.again.is_none() && s.chat.unsent is .Some(m) && m.text == "Lost" && m.files == ["/Project/a.txt"]
+    assert s.draft_text() == "Later" && s.attachments.is_empty()
+}
+
+test "closing the app asks about the files of a lost message, or keeps them" {
+    let s = attachment_fixture()
+    assert !s.loses_drafts()
+    s.chat.unsent = .Some(Unsent { text: "", refs: [], reason: "Gone", files: ["held:/1/a.png"] })
+    assert s.loses_drafts()
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        s.home = tmp.path().clone()
+        s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "Gone", files: ["/Project/a.txt"] })
+        assert !s.loses_drafts()
+        let d = AllWindows { main: move s }
+        let _ = d.keep_drafts(1,true)
+        let next = relaunched(tmp.path())
+        next.root = "/Project"
+        next.active = "alpha"
+        next.restore_draft()
+        assert next.draft_text() == "Lost" && next.attachments == ["/Project/a.txt"]
+    }
+}

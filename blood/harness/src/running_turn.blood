@@ -5,9 +5,23 @@
 namespace harness
 
 /// A message whose files are in place.
-priv struct Said { input: PreparedInput, item: protocol.TurnItem }
+priv struct Said {
+    input: PreparedInput, item: protocol.TurnItem,
+    /// What a message with media was made from, in case the media doesn't fit any more.
+    origin: Option<Origin> = .None,
+}
+
+priv struct Origin { source: protocol.TurnSteerParams, request: str }
+
+/// Bytes of media that all messages during one turn may carry. A turn has 16 MiB for all that is added to it, and this
+/// takes half of that as base64. Files beyond it go along as their path, so that they don't end the turn.
+const STEER_MEDIA: u64 = 6 * 1024 * 1024
 
 struct Heard {
+    /// Media that the messages during this turn carried so far.
+    media: u64 = 0,
+    /// What the messages took that a program got in this step.
+    spent: u64 = 0,
     /// Those that the program took, in this step.
     taken: Vec<Said> = [],
     /// Those that the program has, but hasn't said anything about.
@@ -31,7 +45,8 @@ fn drop_heard(move heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { std.sy
 }
 
 /// The next message of the user's, bound to this session and turn.
-priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
+/// `budget` is what the turn can still take.
+priv fn next_said(home: Home, job: Job, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
     let .Some(s) = SteeringInput.steering() else { return .None }
     if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
     let source = s.payload ?? protocol.TurnSteerParams {
@@ -42,21 +57,63 @@ priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files
         fail invalid("The turn does not own this instruction.")
     }
     let input = decode_steer(source.input)?.with_references(source.references)?.with_viewing(source.viewing)
-    let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
+    let id = s.message_id ?? s.id
+    if !input.files.is_empty() {
+        let used: u64 = heard.with_mutex { mut h => h.media }
+        // A third of what the words leave becomes less than half as base64, so the turn can go on.
+        input.media_room = std.num.min(budget.saturating_sub(input.words_size()) / 3,if used < STEER_MEDIA { STEER_MEDIA - used } else { 0 })
+    }
+    let prepared = prepare_input_at(home,job.record.data,input,id)?
+    if prepared.media > 0 && wire.encode<inference.Message>(prepared.user).len() > budget {
+        prepared.discard()
+        input.media_room = 0
+        prepared = prepare_input_at(home,job.record.data,input,id)?
+    }
+    let carried = prepared.media
+    heard.with_mutex { mut h => h.media += carried }
     let item = steer_item(source,prepared.user,job.id,s.id)
-    .Some(Said { input: prepared, item })
+    let origin: Option<Origin> = if carried > 0 { .Some(Origin { source: source.clone(), request: s.id.clone() }) } else { .None }
+    .Some(Said { input: prepared, item, origin })
+}
+
+/// About what a message takes without its media: its words, the note on what was open, and two notes for each file.
+priv fn TurnInput.words_size(t: TurnInput) -> u64 {
+    let size = loose.text(t.text).encode().len() + 1024
+    if t.viewing is .Some(seen) { size += loose.text(viewing_note(seen)).encode().len() }
+    for f in t.files {
+        size += 1024 + 2 * (f.filename.len() + f.mime.len())
+        if f.source is .Uploaded(path) { size += 2 * path.len() }
+    }
+    size
+}
+
+/// The same message with only the paths of its files.
+priv fn Said.without_media(s: Said, home: Home, job: Job) -> Said needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .Some(o) = s.origin else { return s.clone() }
+    let input = decode_steer(o.source.input)?.with_references(o.source.references)?.with_viewing(o.source.viewing)
+    input.media_room = 0
+    s.input.discard()
+    let prepared = prepare_input_at(home,job.record.data,input,s.input.user.id)?
+    let item = steer_item(o.source,prepared.user,job.id,o.request)
+    Said { input: prepared, item }
 }
 
 fn Said.size(s: Said) -> u64 { wire.encode<inference.Message>(s.input.user).len() }
 
-/// Gives Codex what the user says, and shows its plan as the turn's checklist.
-layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>): agent_program.RunningTurn
+/// Gives Codex what the user says, and shows its plan as the turn's checklist. `budget` is what the turn could take
+/// when the step began.
+layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>, budget: u64): agent_program.RunningTurn
     needs { Disk, tool_files.FileSys, Delivery, SteeringInput, tool_core.Host } {
     fn next_message() -> Option<inference.Message> {
-        match (try next_said(home,job)) {
+        let spent: u64 = heard.with_mutex { mut h => h.spent }
+        match (try next_said(home,job,heard,budget.saturating_sub(spent))) {
             .Ok(.Some(said)) => {
                 let message = said.input.user.clone()
-                heard.with_mutex { mut h => h.open.push(said.clone()) }
+                let size = said.size()
+                heard.with_mutex { mut h =>
+                    h.open.push(said.clone())
+                    h.spent += size
+                }
                 .Some(message)
             }
             .Ok(.None) => .None
@@ -98,6 +155,7 @@ priv fn show_said(sink: std.sync.Shared<std.sync.Mutex<Collected>>, job: Job, it
 
 /// Puts what the program took into the transcript. Its answer comes after that.
 fn add_taken(mut budget: u64, mut messages: Vec<inference.Message>, heard: std.sync.Shared<std.sync.Mutex<Heard>>) fails { protocol.Fault } {
+    heard.with_mutex { mut h => h.spent = 0 }
     let (taken,problem) = heard.with_mutex { mut h => (std.mem.replace(mut h.taken,[]),std.mem.replace(mut h.problem,.None)) }
     for said in taken {
         let size = said.size()
@@ -117,8 +175,14 @@ fn accept_steering(
     let any = false
     loop {
         let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
-        let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job)? }) else { return any }
+        let .Some(next) = (if waited.is_some() { waited } else { next_said(home,job,heard,budget)? }) else { return any }
+        let said = next
         let size = said.size()
+        // The answer of a program that left this message waiting may have taken the room.
+        if size > budget && said.origin.is_some() {
+            said = said.without_media(home,job)?
+            size = said.size()
+        }
         if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }
         if !show_said(sink,job,said.item) { said.input.discard(); fail invalid("The event channel closed.") }
         budget -= size

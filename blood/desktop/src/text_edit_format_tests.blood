@@ -131,8 +131,11 @@ test "Enter goes on with lists and quotes, and ends them" {
 
 test "Tab moves an item below the one before it and back" {
     assert md_pressed("- a\n- b¦",.Tab) == "- a\n  - b¦"
-    assert md_pressed("1. a\n2. b¦",.Tab) == "1. a\n   2. b¦"
-    assert md_pressed("1. a\n   2. b¦",.Tab,ui.Mods { shift: true }) == "1. a\n2. b¦"
+    // Only a 1 begins a numbered list below words.
+    assert md_pressed("1. a\n2. b¦",.Tab) == "1. a\n   1. b¦"
+    assert md_pressed("1. a\n   1. b¦",.Tab,ui.Mods { shift: true }) == "1. a\n2. b¦"
+    assert md_pressed("9. a\n   1. b\n10) c¦",.Tab) == "9. a\n   1. b\n   2) c¦"
+    assert md_pressed("9. a\n   1. b¦",.Tab,ui.Mods { shift: true }) == "9. a\n10. b¦"
     assert md_pressed("- a¦",.Tab) == "- a¦"
     assert md_pressed("- a\n  - b\n  - c¦",.Tab) == "- a\n  - b\n    - c¦"
     assert md_pressed("> - a\n> - b¦",.Tab) == "> - a\n>   - b¦"
@@ -233,4 +236,15 @@ test "a narrow editor keeps its formats in reach" {
     let plain = md_sample("a¦","Notes.txt")
     let other = md_window(mut plain,1180.0)
     assert other.rect_of(plain.edit_key()).is_some() && !press_named(mut other,mut plain,"Bold")
+}
+
+test "every row of the Format menu can be chosen" {
+    let s = md_sample("Title¦")
+    s.act(.Edit(.Pane(.Menu { x: 10.0, y: 10.0, at: 5 })))
+    let last = s.popup.items.len()-1
+    assert s.popup.items[last].label == "Format"
+    assert !s.popup.items[last].more.any { r => !r.more.is_empty() }
+    s.act(.Popup(.Pick(last)))
+    s.act(.Popup(.PickTwig(2)))
+    assert md_seen(s) == "## Title¦"
 }

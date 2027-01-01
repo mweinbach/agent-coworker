@@ -41,9 +41,9 @@ priv fn md_styles(p: EditPane) -> Vec<MenuItem> {
     rows
 }
 
-/// What the right button offers beside the usual.
+/// What the right button offers beside the usual. Menus open only one level beside them, so the styles are rows here too.
 priv fn md_menu(p: EditPane) -> MenuItem {
-    let rows: Vec<MenuItem> = [MenuItem { label: "Paragraph style", icon: "heading", msg: .Popup(.Close), more: md_styles(p) }]
+    let rows = md_styles(p)
     for f in MD_TOOLS {
         let row = md_item(p,f)
         if f is .Bold | .Bullets { row.group = .Some("") }

@@ -505,6 +505,21 @@ priv fn md_enter(text: str, a: u64, b: u64) -> Option<MdEdit> {
     .Some(MdEdit { from: a, to: b, new, anchor: at, caret: at })
 }
 
+/// The number that an item gets at another depth. Markdown begins a list below words only with 1.
+priv fn md_number_at(text: str, line: u64, depth: u64, now: u64, way: MdWay) -> u64 {
+    let at = line
+    while at > 0 {
+        let (start,end) = line_around(text,at-1)
+        let l = md_line(text[start..end].clone())
+        if !l.is_listed() { break }
+        let d = l.start-l.base()
+        if d < depth { break }
+        if d == depth { return if l.sign is '.' | ')' { l.number+1 } else { now } }
+        at = start
+    }
+    if way == .In { 1 } else { now }
+}
+
 /// What Tab does to an item of a list: it goes below the item before it, as far in as that one's words begin, or back out.
 priv fn md_nest(text: str, a: u64, way: MdWay) -> Option<MdEdit> {
     let (start,end) = line_around(text,a)
@@ -527,8 +542,9 @@ priv fn md_nest(text: str, a: u64, way: MdWay) -> Option<MdEdit> {
         if way == .Out && d < depth { want = d; break }
     }
     if want == depth { return .Some(MdEdit { from: a, to: a, new: "", anchor: a, caret: a }) }
-    let caret = start+l.base()+want+(a-start).saturating_sub(l.start)
-    .Some(MdEdit { from: start, to: end, new: "${t[0..l.base()]}${std.text.repeat(" ",want)}${t[l.start..]}", anchor: caret, caret })
+    let (cut,number) = if l.sign is '.' | ')' { (l.listed-2,"${md_number_at(text,start,want,l.number,way)}") } else { (l.start,"") }
+    let caret = start+l.base()+want+number.len()+(a-start).saturating_sub(cut)
+    .Some(MdEdit { from: start, to: end, new: "${t[0..l.base()]}${std.text.repeat(" ",want)}$number${t[cut..]}", anchor: caret, caret })
 }
 
 @derive(Copy,Eq)

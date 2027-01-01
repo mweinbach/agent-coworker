@@ -1,0 +1,481 @@
+{
+ "title": "A second supplier for packaging",
+ "look": "minimal",
+ "page": {
+  "size": "letter",
+  "margin_top": 64,
+  "margin_bottom": 60
+ },
+ "header": {
+  "right": "Memo"
+ },
+ "footer": {
+  "right": "{PAGE}"
+ },
+ "blocks": [
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "rows": [
+    [
+     {
+      "text": "To",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "bold": true
+      }
+     },
+     {
+      "text": "Leadership team",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     }
+    ],
+    [
+     {
+      "text": "From",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "bold": true
+      }
+     },
+     {
+      "text": "Ada Example, Operations",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     }
+    ],
+    [
+     {
+      "text": "Date",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "bold": true
+      }
+     },
+     {
+      "text": "3 March 2027",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     }
+    ]
+   ],
+   "widths": [
+    1,
+    7
+   ]
+  },
+  {
+   "type": "callout",
+   "title": "Decision needed",
+   "text": "Approve a second supplier for packaging from 1 May, with a volume of 30% and extra cost of $24,000 a year. We need the answer by 12 March, because the supplier holds the price until then."
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Background"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "All of our boxes come from one plant. In 2026 it was late four times, and twice we had to stop shipping for a day. Each of those days cost us about "
+    },
+    {
+     "text": "$31,000",
+     "bold": true
+    },
+    {
+     "text": " in late fees and overtime."
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Our current supplier has a good price and good quality. The problem is the distance: one truck a week, and no stock nearby."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Options"
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "text": ""
+     },
+     {
+      "runs": [
+       {
+        "text": "Stay as we are"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Second supplier"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "More stock here"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Extra cost a year"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$24,000"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$41,000"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Days without boxes"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2, as in 2026"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "0 to 1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "0 to 1"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Time to start"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "None"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "8 weeks"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "16 weeks, needs space"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Can be undone"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Yes"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Yes, after 6 months"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "No, the lease runs 3 years"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    2.2,
+    2.4,
+    2.4,
+    2.4
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left",
+    "left"
+   ],
+   "keep_together": true
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Recommendation"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "We recommend the "
+    },
+    {
+     "text": "second supplier",
+     "bold": true
+    },
+    {
+     "text": ". It costs less than one lost day, and we can end it after six months if the first supplier gets better."
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The main risk is that boxes from two plants look slightly different. We have tested samples with two customers, and neither saw it."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Next steps"
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "What"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Who"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "By"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Sign the contract"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Ada Example"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "15 March"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Test run with 2,000 boxes"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Bo Sample"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "9 April"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Start with 30% of the volume"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Bo Sample"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1 May"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Report on cost and delays"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Ada Example"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1 August"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    5,
+    2,
+    1.6
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left"
+   ],
+   "keep_together": true
+  }
+ ]
+}

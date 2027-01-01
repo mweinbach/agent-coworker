@@ -37,6 +37,29 @@ slides_render {"file": "review.pptx", "slides": "1-4", "dpi": 60}
 - Slide ids such as `s257` stay the same when slides move. Positions do not.
 - Old files (`.ppt`, `.pps`, `.pot`) work like new ones, but `slides_edit` needs an `output` that ends in `.pptx` (`.ppsx` for a show, `.potx` for a template). When `slides_read` says that it has `macros`, `.pptm`, `.ppsm`, or `.potm` keeps them. Keep them unless the user wants a file without macros. The old file stays as it is. Tell the user what `left_out` names, and where the new file is.
 
+## Start from a template
+
+For a new deck, look first whether one of the finished decks in the `templates` folder of this skill fits:
+
+| Template | For |
+| --- | --- |
+| `results_update` | Results of a quarter, year, or project |
+| `pitch` | Asking for money or approval |
+| `project_plan` | Kickoff or steering group, with a timeline and risks |
+| `research_report` | Findings of a survey or analysis, with charts |
+
+Each comes as a finished `.pptx`, the script that builds it, and a file with its texts and numbers. You write your own version of that file, run the script, and get the input of `slides_create`:
+
+```bash
+python3 "SKILL/templates/pitch.py" --content deck.content.json --output deck.json
+```
+
+`SKILL` stands for the skill directory. Then call `slides_create` with `"json_file": "deck.json"`. Without Python, or when your tool has no `json_file`, edit a copy of the finished deck. [references/templates.md](references/templates.md) has the steps, every field, a whole example from the request to the finished deck, and how to build slides of your own with the same parts.
+
+For a deck that fits no template, read [references/design.md](references/design.md) first: the order of slides for each kind of deck, places and sizes, sets of colors, and ready slides to copy, such as key numbers, a chart with its reading, before and after, or a choice between options.
+
+A deck of the user's company comes before any template.
+
 ## Create
 
 ```text

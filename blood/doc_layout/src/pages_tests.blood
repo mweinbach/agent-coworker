@@ -75,6 +75,18 @@ test "a heading stays with the text after it" {
     }
 }
 
+test "a heading stays with a table whose rows stay together" {
+    let row = row_of(cell_of(para_with("<w:keepNext/>", "kept")))
+    let table = table_of("${times(4, row)}${row_of(cell_of(para("last")))}")
+    for filler in 24..80 {
+        let placed = lay_body("${times(filler, para("x"))}${para_with("<w:keepNext/>", "Head")}$table${para("after")}")?
+        for page in placed.pages {
+            let text = text_on(page.page.ops)
+            assert text.contains("Head") == text.contains("kept") && text.contains("kept") == text.contains("last")
+        }
+    }
+}
+
 test "no paragraph leaves one line alone" {
     for filler in 20..80 {
         let placed = lay_body("${times(filler, para("x"))}${para(times(80, "word "))}")?

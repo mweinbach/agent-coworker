@@ -121,3 +121,27 @@ test "redaction takes values out of form fields too" {
         for o in back.objects { assert !o.word.contains("Lovelace") }
     }
 }
+
+test "many fields come in at once or not at all, and their looks are as told" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Page")?)?
+        let out = d.forms("add", example_args(r##"{"fields":[{"name":"a","page":1,"kind":"text","rect":[10,10,90,24],"look":{"fill":"#ff0000","border":"none"}},{"name":"b","page":1,"kind":"checkbox","rect":[10,40,22,52],"look":{"border":"#0000ff","border_width":2}}]}"##), Inputs {})?
+        assert integer(out, "added", 0) == 2
+        let back = open_pdf(d.write()?)?
+        let plain = back.look_code(back.only_widget("a")?, "")?
+        assert plain.contains("1 0 0 rg") && !plain.contains(" RG")
+        assert back.look_code(back.only_widget("b")?, "Off")?.contains("0 0 1 RG")
+
+        let wrong = [
+            (r##"{"fields":[{"name":"c","page":1,"kind":"text","rect":[10,10,90,24],"look":{"edge":"#ff0000"}}]}"##, "fields[0]: The look of a field has no 'edge'"),
+            (r##"{"fields":[{"name":"c","page":1,"kind":"text","rect":[10,10,90,24],"look":{"border_width":40}}]}"##, "'border_width' is between 0 and 12"),
+            (r##"{"fields":["c"]}"##, "fields[0] has to be an object"),
+            (r##"{"fields":[{"name":"c"}],"field":{"name":"d"}}"##, "not both"),
+        ]
+        for (args, message) in wrong {
+            let fresh = open_pdf(sample_pdf("Page")?)?
+            let done = try fresh.forms("add", example_args(args), Inputs {})
+            assert done is .Err(e) && e.message.contains(message)
+        }
+    }
+}

@@ -28,6 +28,9 @@
 *.wasm binary
 *.pdf binary
 *.xls binary
+*.xlsx binary
+*.docx binary
+*.pptx binary
 *.ods binary
 *.db binary
 *.db-wal binary

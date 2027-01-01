@@ -101,6 +101,7 @@ fn gather(ctx: tool_core.Context, name: str, op: str, a: std.json.Value) -> Inpu
     }
     if name == "pdf_forms" && op == "add" {
         if loose.text_at(field(a, "field"), "image") is .Some(file) { loaded.include(ctx, file)? }
+        for one in many(a, "fields") { if loose.text_at(one, "image") is .Some(file) { loaded.include(ctx, file)? } }
     }
     if name == "pdf_document" && op == "lock" {
         let chance = std.sys.Random.bytes(84) catch { std.os.Errno { .. } => fail tool_core.error("No randomness for a lock.") }
@@ -290,10 +291,37 @@ fn Book.check_operation(d: Book, name: str, op: str) fails { tool_core.Error } {
 /// Like Rust's file backend, read outputs are tagged as untrusted. All changes, including
 /// exports and attachment extraction, go through one file boundary. Validate the op before
 /// classifying it. A read-only alias cannot select a mutating handler.
-pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs {
+/// New fields, or values to fill in, that a script wrote into the JSON file that `json_file` names.
+fn with_json_file(ctx: tool_core.Context, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error } {
+    let .Some(path) = loose.text_at(args, "json_file") else { return args.clone() }
+    let key = match loose.text_at(args, "op") ?? "" {
+        "add" => "fields"
+        "fill" => "values"
+        _ => fail tool_core.error("'json_file' goes with op add, for fields, and with op fill, for values.")
+    }
+    if args_present(args, key) || args_present(args, "field") { fail tool_core.error("Give '$key' either in the call or in $path, not in both.") }
+    let item = tool_files.read_snapshot(ctx, path, MAX_JSON_BYTES)?
+    if item.truncated { fail tool_core.error("$path is larger than 8 MiB.") }
+    let bytes = std.mem.take(mut item.bytes) ?? fail tool_core.error("File not found: $path")
+    let text = std.bytes.to_str(bytes) ?? fail tool_core.error("$path is not UTF-8 text.")
+    let given = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail tool_core.error("$path is not valid JSON.") }
+    // The list or the values alone, or an object that has them under their name.
+    let content = if args_present(given, key) && !(key == "values" && !(field(given, key) is .Object { .. })) { field(given, key) } else { given }
+    let fits = if key == "fields" { content is .List { .. } } else { content is .Object { .. } }
+    if !fits { fail tool_core.error("$path has to hold ${if key == "fields" { "a list of fields" } else { "an object with a value for each field name" }}.") }
+    let out = std.json.object()
+    if args is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "json_file" { out.push(keys[i], values[i]) } } }
+    out.push(key, content)
+    out.finish()
+}
+
+const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024
+
+pub fn run(ctx: tool_core.Context, name: str, call: std.json.Value) -> tool_core.Output needs {
     std.sys.Random, std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
 } fails { tool_core.Error } {
     tool_core.check_cancelled()?
+    let args = if name == "pdf_forms" { with_json_file(ctx, call)? } else { call.clone() }
     let file = required(args,"file")?
     if file == "-" { fail tool_core.error("Standard input/output isn't supported. Pass a file path.") }
     let op = operation(name,args)

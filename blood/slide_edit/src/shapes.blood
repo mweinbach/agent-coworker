@@ -267,8 +267,7 @@ fn Editor.format_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: 
     }
     if a.number("corner_radius")? is .Some(radius) {
         let placed = ed.placed_of(spot)? ?? fail hidden_shape(spot.id)
-        let side = std.f64.max(std.f64.min(placed.rect.w, placed.rect.h), 1.0)
-        let share = std.f64.min(std.f64.max(radius, 0.0) / side * 100000.0, 50000.0)
+        let corners = round_corners(radius, placed.rect.w, placed.rect.h)
         ed.change(spot) { mut x, shape =>
             try {
                 let own = x.path(shape, ["spPr", "prstGeom"])
@@ -277,7 +276,7 @@ fn Editor.format_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: 
                 if !is_round { fail not_round() }
                 let list = x.ensure_after(geometry, "a:avLst", [])
                 x.clear(list)
-                let e = x.fragment("<a:gd name=\"adj\" fmla=\"val ${whole_text(share)}\"/>")?
+                let e = x.fragment(corners)?
                 x.append(list, e)
             }
         }?
@@ -293,6 +292,12 @@ fn Editor.format_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: 
     }
     if !changed { fail error("Say what to change: 'fill', 'line', 'shadow', 'geometry', 'corner_radius', 'crop', or 'link'. Use format_text for text.") }
     ed.about(spot)
+}
+
+/// The adjustment of a rounded rectangle for a radius in points.
+priv fn round_corners(radius: f64, width: f64, height: f64) -> str {
+    let side = std.f64.max(std.f64.min(width, height), 1.0)
+    "<a:gd name=\"adj\" fmla=\"val ${whole_text(std.f64.min(std.f64.max(radius, 0.0) / side * 100000.0, 50000.0))}\"/>"
 }
 
 priv fn not_round() -> office_files.Error { error("'corner_radius' works on rounded rectangles. Set 'geometry' to 'roundRect' too.") }
@@ -361,7 +366,7 @@ fn Editor.fill_new(mut ed: Editor, spot: Spot, value: Option<view std.json.Value
 fn Editor.add_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let slide = ed.slide(map, mut a)?
     let (rect, geometry) = if list_in(map, a.see("points"))? is .Some(points) {
-        for key in ["x", "y", "width", "height", "geometry"] { if a.has(key) { fail error("A shape from 'points' has no '$key'. Its points say where it is.") } }
+        for key in ["x", "y", "width", "height", "geometry", "corner_radius"] { if a.has(key) { fail error("A shape from 'points' has no '$key'. Its points say where it is.") } }
         let outline = Outline.read(points, a.flag("closed")? ?? true)?
         (outline.frame(), outline.xml())
     } else {
@@ -369,7 +374,11 @@ fn Editor.add_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: Fil
         let kind = preset_name(a.text("geometry")? ?? "rect")?
         let place = Placement.read(mut a)?
         let height = place.height ?? fail missing_length("height")
-        (drawing.Rect.new(place.x, place.y, place.width, height), "<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom>")
+        let corners = if a.number("corner_radius")? is .Some(radius) {
+            if kind != "roundRect" { fail not_round() }
+            round_corners(radius, place.width, height)
+        } else { "" }
+        (drawing.Rect.new(place.x, place.y, place.width, height), "<a:prstGeom prst=\"$kind\"><a:avLst>$corners</a:avLst></a:prstGeom>")
     }
     let tree = ed.tree_at(slide.part)?
     let id = ed.free_number(tree)?

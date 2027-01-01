@@ -78,6 +78,7 @@ fn Editor.size_columns(mut e: Editor, op: ColumnLook) -> str fails { Error } {
     } else if op.hidden.is_none() {
         fail error("Give \"width\" or \"hidden\".")
     }
+    if chars.is_some() || is_default { e.keep_from_fitting(sheet, area) }
     let at = e.change_frame(sheet)?
     let default = sheet_parts.format_number(e.default_width(sheet))
     for own in e.split_columns(sheet, area.left, area.right)? {
@@ -94,6 +95,21 @@ fn Editor.size_columns(mut e: Editor, op: ColumnLook) -> str fails { Error } {
         set_flag(mut e.file.texts[at].frame, x, "hidden", op.hidden, .Off)
     }
     "Changed columns ${e.name_of(sheet, area)}."
+}
+
+/// Columns that were to get the width of their contents, but have got one of their own since.
+fn Editor.keep_from_fitting(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    let out: Vec<sheet_formulas.Place> = []
+    for own in e.fit {
+        let a = own.area
+        if own.sheet.to_u64() != sheet || a.right < area.left || a.left > area.right {
+            out.push(own)
+            continue
+        }
+        if a.left < area.left { out.push(sheet_formulas.Place { sheet: own.sheet, area: sheet_model.Area.new(a.top, a.left, a.bottom, area.left - 1) }) }
+        if a.right > area.right { out.push(sheet_formulas.Place { sheet: own.sheet, area: sheet_model.Area.new(a.top, area.right + 1, a.bottom, a.right) }) }
+    }
+    e.fit = out
 }
 
 fn Editor.size_rows(mut e: Editor, op: RowLook) -> str fails { Error } {

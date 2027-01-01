@@ -1,0 +1,43 @@
+{
+  "title": "A simpler booking system for Lakeside Clinics",
+  "subtitle": "Proposal for the work from April to July 2027",
+  "author": "Example Studio",
+  "date": "18 February 2027",
+  "page": "letter",
+  "short": [
+    "Your patients call because they cannot book online, and your teams spend the mornings on the phone. We propose a booking page for all five clinics that shows free times and works on a phone.",
+    "It goes live in **fourteen weeks** for a fixed price of **$86,400**. You keep your calendar system, and nobody has to enter an appointment twice.",
+    {"callout": "What we need from you", "text": "A decision by 15 March and one person from each clinic for two hours a week. With that, the start on 5 April is safe."}
+  ],
+  "situation": [
+    "In January, we spent three days at your clinics in Northgate and Harbor. We listened to 120 calls and spoke with eleven members of your teams.",
+    {"list": ["**Seven of ten calls** are about booking, moving, or canceling an appointment.", "Patients wait nine minutes on average between 8 and 10 in the morning. One in four hangs up.", "The five clinics use the same calendar system, but each has its own kinds of appointments."]},
+    "The last point matters most. A page that treats all clinics the same would send patients to the wrong appointment."
+  ],
+  "approach": [
+    "We work in three steps, and you can stop after each one.",
+    {"heading": "1. Agree on the appointments"},
+    "With one person from each clinic, we sort today's 94 kinds of appointment into about 20 that patients understand.",
+    {"heading": "2. Build and try it at one clinic"},
+    "Northgate goes first. For three weeks, patients there can book online and by phone, and we watch what goes wrong.",
+    {"heading": "3. Bring in the other four"},
+    "One clinic a week. We are on site on each first morning."
+  ],
+  "results": [
+    ["Appointment list", "About 20 kinds, with length, preparation, and who may book them", "30 April"],
+    ["Booking page", "Free times, booking, moving, canceling, and reminders by text message", "11 June"],
+    ["Link to the calendar", "Changes show on both sides within a minute", "11 June"],
+    ["Training", "One hour for each team, and a guide of four pages", "9 July"]
+  ],
+  "price": {
+    "text": "The price is fixed. It covers all work in this proposal and three months of support after the start.",
+    "rows": [["Appointment list", "12", "$14,400"], ["Booking page and link to the calendar", "44", "$52,800"], ["Start at five clinics, with training", "16", "$19,200"]],
+    "total": ["72", "$86,400"],
+    "notes": ["Text messages cost about $90 a month and are paid to the provider. After the three months, support is $650 a month, and you can end it at any time."]
+  },
+  "terms": [
+    {"list": ["We send three invoices: 30% at the start, 40% when Northgate goes live, and 30% at the end. Each is due in 30 days.", "The code and all texts belong to you when the last invoice is paid.", "Patient data stays on your servers. We work with made-up data until the trial.", "This proposal is valid until 15 March 2027."]}
+  ],
+  "agreement": "With a signature from both sides, this proposal becomes the contract for the work.",
+  "sign": [{"who": "Lakeside Clinics", "name": "Name"}, {"who": "Example Studio", "name": "Name"}]
+}

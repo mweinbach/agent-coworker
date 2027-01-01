@@ -1,0 +1,64 @@
+{
+  "title": "Electric vans in city delivery",
+  "subtitle": "What 48 depots learned in their first year",
+  "author": "Fleet Research Desk",
+  "date": "9 February 2027",
+  "page": "letter",
+  "summary": {
+    "text": [
+      "Depots that moved to electric vans in 2026 paid **18% less for each parcel** by the end of the year. Most of the saving comes from energy and from shorter tours, and nearly all of the trouble came from charging.",
+      "The depots that did best changed their routes before they bought the vans. We recommend that order to everyone who starts in 2027."
+    ],
+    "figures": [
+      {"value": "18%", "label": "lower cost for each parcel, after twelve months"},
+      {"value": "7 months", "label": "until the average depot paid less than before"},
+      {"value": "31 of 48", "label": "depots had trouble with charging in the first winter"}
+    ]
+  },
+  "sections": [
+    {
+      "title": "Costs fell, but not at once",
+      "body": [
+        "In the first three months, costs rose at most depots. Drivers were new to the vans, and some tours had to be shared between two vehicles. From the seventh month on, the average depot paid less than in the year before.",
+        {"table": [["Cost for each parcel", "Diesel, 2025", "Electric, Dec 2026", "Change"], ["Energy", "$0.41", "$0.19", "-54%"], ["Repairs and tires", "$0.22", "$0.14", "-36%"], ["Vehicle", "$0.38", "$0.47", "+24%"], ["Driver", "$1.24", "$1.05", "-15%"], ["Total", "$2.25", "$1.85", "-18%"]], "widths": [3, 1.6, 2, 1.2], "numbers": [2, 3, 4], "total": true, "caption": "Table 1. Average of 48 depots. Parcels of up to 30 kg."},
+        "The cost of drivers fell because tours became shorter, not because of the vans. Depots that kept their old tours saved only 6% in total."
+      ]
+    },
+    {
+      "title": "Charging was the weak point",
+      "body": [
+        "Two out of three depots had at least one morning on which vans could not leave on time. The causes were ordinary ones, and most could have been found before the first van arrived.",
+        {"bars": [{"label": "Too little power", "value": 17}, {"label": "Broken charger", "value": 8}, {"label": "Van not plugged in", "value": 4}, {"label": "Cold batteries", "value": 2}], "caption": "Figure 1. Main cause of trouble with charging, number of depots"},
+        {"heading": "What prevented it"},
+        {"list": ["A test of the power supply in the evening hours, with all chargers on", "One spare charger for every ten vans", "A person who checks the plugs at the end of the shift"]},
+        {"callout": "Check first", "text": "Ask the power company about the connection **before** ordering vans. At 17 depots the upgrade took longer than the delivery of the vehicles."}
+      ]
+    },
+    {
+      "title": "Large depots gain more",
+      "body": [
+        "The more vans a depot has, the more it saves. Large depots can move a tour to another van when one is late, and they pay less for each charger.",
+        {"table": [["Size of the depot", "Depots", "Change in cost", "Months to pay less"], ["10 to 19 vans", "14", "-9%", "10"], ["20 to 49 vans", "22", "-19%", "7"], ["50 vans or more", "12", "-26%", "5"]], "widths": [3, 1.2, 1.8, 2], "numbers": [2, 3, 4], "caption": "Table 2. Results by size of the depot, December 2026"},
+        "Small depots can still gain. The four best ones in this group shared chargers with a neighbor and saved 16%.",
+        {"quote": "We had planned for the vans. We had not planned for the evening, when all of them come home at once."}
+      ]
+    },
+    {
+      "title": "What we recommend",
+      "body": [
+        "For a depot that starts this year, we suggest this order:",
+        {"steps": ["Measure the power supply, and order the upgrade if one is needed.", "Plan tours of up to 110 km, and drive them for a month with the old vans.", "Start with a quarter of the fleet in spring, not in winter.", "Move the rest after three months without a late morning."]},
+        "A depot with 20 vans should expect higher costs of about **$14,000** in the first three months, and savings of about **$9,000** a month after the seventh."
+      ]
+    },
+    {
+      "title": "How we did it",
+      "body": [
+        "We followed 48 depots of six companies from January to December 2026. Each sent us its costs every month, and we visited twelve of them. Depots with fewer than ten vans and those outside of cities are not part of this report, so the results may not apply to them."
+      ]
+    }
+  ],
+  "sources": [
+    {"list": ["Monthly cost reports of 48 depots, January 2025 to December 2026.", "Visits to twelve depots, March and November 2026.", "All names and numbers in this example are made up."]}
+  ]
+}

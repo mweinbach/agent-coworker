@@ -1,0 +1,70 @@
+/// Makes every example file of the skills from the arguments next to it, as a model does that starts from a template.
+namespace office_tools
+
+/// The templates of a skill, by the names of their files.
+priv fn templates_of(skill: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("../skills/$skill/templates")? { if e.name.ends_with(".tool.json") { out.push("${e.name[..e.name.len() - 10]}") } }
+    out
+}
+
+test "every template of the skills makes its file, and no text or formula in it has a problem" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let problems = ""
+        let made: u64 = 0
+        for (skill, tool, extension) in [("presentations", "slides_create", "pptx"), ("documents", "doc_create", "docx"), ("spreadsheets", "sheet_create", "xlsx"), ("pdfs", "doc_create", "docx")] {
+            let tmp = std.r#test.TempDir.with_prefix("templates")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ctx = local_tools(tmp.path())?
+            for name in templates_of(skill)? {
+                let folder = "../skills/$skill/templates"
+                std.sys.Fs.write(std.path.join(ctx.cwd, "$name.json"), std.sys.Fs.read("$folder/$name.tool.json")?)?
+                let (said, wrong) = result_of(ctx, tool, "{\"json_file\":\"$name.json\",\"output\":\"$name.$extension\"}")
+                if !wrong.is_empty() || said.contains("\"issues\":[{") || said.contains("should be fixed") { problems.push("$skill/$name: $wrong$said\n") }
+                // The finished file is there too, and can be read.
+                std.sys.Fs.write(std.path.join(ctx.cwd, "finished.$extension"), std.sys.Fs.read("$folder/$name.$extension")?)?
+                let reader = match extension { "pptx" => "slides_read", "docx" => "doc_read", _ => "sheet_read" }
+                let (_, unread) = result_of(ctx, reader, "{\"file\":\"finished.$extension\"}")
+                if !unread.is_empty() { problems.push("$skill/$name.$extension: $unread\n") }
+                made += 1
+            }
+        }
+        if !problems.is_empty() { std.sys.Stdio.eprintln(problems) }
+        assert problems.is_empty() && made == 11
+    }
+}
+
+test "the steps for a template work as its page says" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let problems = ""
+        for (skill, template, name) in [("presentations", "pitch", "deck"), ("documents", "report", "vans"), ("spreadsheets", "budget", "team"), ("pdfs", "form", "signup")] {
+            let tmp = std.r#test.TempDir.with_prefix("template-page")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ctx = local_tools(tmp.path())?
+            std.sys.Fs.write(std.path.join(ctx.cwd, "$name.json"), std.sys.Fs.read("../skills/$skill/templates/$template.tool.json")?)?
+            problems.push(run_calls(ctx, "$skill/references/templates.md", [])?)
+        }
+        if !problems.is_empty() { std.sys.Stdio.eprintln(problems) }
+        assert problems.is_empty()
+    }
+}
+
+test "every recipe in the guides to design works, and nothing in it overflows" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("recipes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local_tools(tmp.path())?
+        let slides = entries_of("presentations/references/design.md")?
+        let (deck, no_deck) = result_of(ctx, "slides_create", "{\"output\":\"recipes.pptx\",\"slides\":[${std.text.join(slides, ",")}]}")
+        assert no_deck == "" && slides.len() == 7 && !deck.contains("\"issues\":[{")
+        let blocks = entries_of("documents/references/design.md")?
+        let (_, no_document) = result_of(ctx, "doc_create", "{\"output\":\"recipes.docx\",\"blocks\":[${std.text.join(blocks, ",")}]}")
+        assert no_document == "" && blocks.len() == 6
+        let rows = r#"["Costs"],["US dollars"],["Item","Plan","Actual","Difference"],["Stand",900,880,"=B4-C4"],["Travel",400,515,"=B5-C5"],["Print",150,132,"=B6-C6"],["Food",120,110,"=B7-C7"],["Gifts",80,64,"=B8-C8"],["Total","=SUM(B4:B8)","=SUM(C4:C8)","=SUM(D4:D8)"]"#
+        let operations = entries_of("spreadsheets/references/design.md")?
+        let (_, no_workbook) = result_of(ctx, "sheet_create", "{\"output\":\"recipes.xlsx\",\"sheets\":[{\"name\":\"Costs\",\"values\":[$rows]}],\"operations\":[${std.text.join(operations, ",")}]}")
+        assert no_workbook == ""
+        let (checked, _) = result_of(ctx, "sheet_read", "{\"file\":\"recipes.xlsx\",\"check\":true}")
+        assert checked.contains("\"ok\":true")
+    }
+}

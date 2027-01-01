@@ -1,0 +1,694 @@
+{
+ "title": "A simpler booking system for Lakeside Clinics",
+ "subtitle": "Proposal for the work from April to July 2027",
+ "author": "Example Studio",
+ "date": "18 February 2027",
+ "look": "editorial",
+ "cover": true,
+ "page": {
+  "size": "letter",
+  "margin_bottom": 60
+ },
+ "header": {
+  "left": "A simpler booking system for Lakeside Clinics"
+ },
+ "footer": {
+  "left": "Example Studio",
+  "right": "Page {PAGE} of {NUMPAGES}"
+ },
+ "blocks": [
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "In short"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Your patients call because they cannot book online, and your teams spend the mornings on the phone. We propose a booking page for all five clinics that shows free times and works on a phone."
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "It goes live in "
+    },
+    {
+     "text": "fourteen weeks",
+     "bold": true
+    },
+    {
+     "text": " for a fixed price of "
+    },
+    {
+     "text": "$86,400",
+     "bold": true
+    },
+    {
+     "text": ". You keep your calendar system, and nobody has to enter an appointment twice."
+    }
+   ]
+  },
+  {
+   "type": "callout",
+   "title": "What we need from you",
+   "runs": [
+    {
+     "text": "A decision by 15 March and one person from each clinic for two hours a week. With that, the start on 5 April is safe."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Your situation"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "In January, we spent three days at your clinics in Northgate and Harbor. We listened to 120 calls and spoke with eleven members of your teams."
+    }
+   ]
+  },
+  {
+   "type": "list",
+   "ordered": false,
+   "items": [
+    {
+     "runs": [
+      {
+       "text": "Seven of ten calls",
+       "bold": true
+      },
+      {
+       "text": " are about booking, moving, or canceling an appointment."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Patients wait nine minutes on average between 8 and 10 in the morning. One in four hangs up."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "The five clinics use the same calendar system, but each has its own kinds of appointments."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The last point matters most. A page that treats all clinics the same would send patients to the wrong appointment."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "What we will do"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "We work in three steps, and you can stop after each one."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "1. Agree on the appointments"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "With one person from each clinic, we sort today's 94 kinds of appointment into about 20 that patients understand."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "2. Build and try it at one clinic"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Northgate goes first. For three weeks, patients there can book online and by phone, and we watch what goes wrong."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "3. Bring in the other four"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "One clinic a week. We are on site on each first morning."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "What you get"
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Result"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "What it contains"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "When"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Appointment list"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "About 20 kinds, with length, preparation, and who may book them"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "30 April"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Booking page"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Free times, booking, moving, canceling, and reminders by text message"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "11 June"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Link to the calendar"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Changes show on both sides within a minute"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "11 June"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Training"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "One hour for each team, and a guide of four pages"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "9 July"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    2,
+    4.4,
+    1.5
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left"
+   ],
+   "keep_together": true
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Price"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The price is fixed. It covers all work in this proposal and three months of support after the start."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Part"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Days"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Price"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Appointment list"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "12"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$14,400"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Booking page and link to the calendar"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "44"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$52,800"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Start at five clinics, with training"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "16"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$19,200"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Total"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     },
+     {
+      "runs": [
+       {
+        "text": "72"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     },
+     {
+      "runs": [
+       {
+        "text": "$86,400"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     }
+    ]
+   ],
+   "widths": [
+    5,
+    1,
+    1.5
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right"
+   ],
+   "keep_together": true
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Text messages cost about $90 a month and are paid to the provider. After the three months, support is $650 a month, and you can end it at any time."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Terms"
+  },
+  {
+   "type": "list",
+   "ordered": false,
+   "items": [
+    {
+     "runs": [
+      {
+       "text": "We send three invoices: 30% at the start, 40% when Northgate goes live, and 30% at the end. Each is due in 30 days."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "The code and all texts belong to you when the last invoice is paid."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Patient data stays on your servers. We work with made-up data until the trial."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "This proposal is valid until 15 March 2027."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Agreement"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "With a signature from both sides, this proposal becomes the contract for the work."
+    }
+   ],
+   "paragraph_format": {
+    "keep_with_next": true
+   }
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "Lakeside Clinics",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "bold": true
+      }
+     },
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     },
+     {
+      "text": "Example Studio",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "bold": true
+      }
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "bottom"
+       ],
+       "style": "single",
+       "color": "404040",
+       "width": 0.75
+      },
+      "padding": [
+       30,
+       0,
+       2,
+       0
+      ]
+     },
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     },
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "bottom"
+       ],
+       "style": "single",
+       "color": "404040",
+       "width": 0.75
+      },
+      "padding": [
+       30,
+       0,
+       2,
+       0
+      ]
+     }
+    ],
+    [
+     {
+      "text": "Name, date",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 9
+      }
+     },
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      }
+     },
+     {
+      "text": "Name, date",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 9
+      }
+     }
+    ]
+   ],
+   "widths": [
+    10,
+    1,
+    10
+   ]
+  }
+ ]
+}

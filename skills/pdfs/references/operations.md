@@ -101,6 +101,7 @@ pdf_forms {"file": "form.pdf", "op": "add", "field": {"name": "email", "label": 
 pdf_forms {"file": "form2.pdf", "op": "add", "field": {"name": "country", "label": "Country", "page": 1, "kind": "combo", "rect": [200, 130, 400, 150], "options": ["Norway", "Italy", "Japan"], "value": "Italy"}, "in_place": true}
 pdf_forms {"file": "form2.pdf", "op": "add", "field": {"name": "plan", "label": "Plan", "page": 1, "kind": "radio", "radio_options": [{"value": "Basic", "page": 1, "rect": [200, 160, 214, 174]}, {"value": "Full", "page": 1, "rect": [260, 160, 274, 174]}], "value": "Full"}, "in_place": true}
 pdf_forms {"file": "form2.pdf", "op": "add", "field": {"name": "comment", "label": "Comment", "page": 1, "kind": "multiline", "rect": [200, 190, 400, 250], "look": {"font_size": 10}}, "in_place": true}
+pdf_forms {"file": "form2.pdf", "op": "add", "fields": [{"name": "street", "label": "Street", "page": 1, "kind": "text", "rect": [200, 340, 400, 360], "look": {"fill": "#F7FAFB", "border": "none", "font_size": 11}}, {"name": "news", "label": "Send me news", "page": 1, "kind": "checkbox", "rect": [200, 370, 212, 382], "look": {"border": "#4B5563", "border_width": 1}}], "in_place": true}
 pdf_forms {"file": "form2.pdf", "op": "edit", "name": "email", "rename": "work_email", "max_len": 80, "in_place": true}
 pdf_forms {"file": "form2.pdf", "op": "add_widget", "name": "country", "page": 1, "rect": [200, 300, 400, 320], "in_place": true}
 pdf_forms {"file": "form2.pdf", "op": "set_script", "name": "comment", "event": "calculate", "code": "event.value = getField('country').value;", "in_place": true}
@@ -114,6 +115,8 @@ pdf_forms {"file": "form2.pdf", "op": "delete", "names": ["comment"], "in_place"
 - Some forms work out values themselves, such as a total. If the answer says that the form has actions, pass `"no_scripts": true`, fill in the results too, and tell the user that you worked them out.
 - A form without real fields is a picture of a form. Look at it with `pdf_render`, and write on it with `pdf_content` and `add_text`.
 - Kinds of new fields: `text`, `multiline`, `password`, `comb` (one box for each letter, with `max_len`), `checkbox`, `radio`, `combo`, `list`, `button`, and `signature`. The label beside a field is not drawn: put it there with `add_text`.
+- `add` takes one `field`, or up to 1000 in `fields`, which all come in or none. `json_file` is the path of a JSON file with the list of fields, or with the `values` for `fill`.
+- `look` of a new field has `fill`, `color`, `font_size`, `border` (a color, or `none`), and `border_width`. Colors are `#RRGGBB`.
 - `add_widget` shows a field in another place too, with the same value.
 - Flatten last, and only for a final copy: after it nobody can change the fields.
 

@@ -1,0 +1,21 @@
+/// `office_run`: runs the Office and PDF tools from a shell, in the current folder, as a model would call them. The templates
+/// of the skills are made with it, see `scripts/build_skill_templates.sh`.
+///
+///     office-run [--pictures DIR] TOOL ARGUMENTS [TOOL ARGUMENTS ...]
+///
+/// ARGUMENTS are JSON, or `@` and the name of a file with it. Answers go to standard output and pictures into DIR.
+Package {
+    name: "office_run"
+    src: "src"
+    entry: "office_run.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "system_fonts", caps: [.Fs] }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+    ]
+}

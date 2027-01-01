@@ -1,0 +1,52 @@
+{
+  "title": "Forecast 2027 to 2031",
+  "question": "Can we grow from our own cash, without a new round?",
+  "unit": "US dollars",
+  "years": [2027, 2028, 2029, 2030, 2031],
+  "money": "#,##0;[Red]-#,##0;\"-\"",
+  "plain_money": "#,##0;-#,##0;\"-\"",
+  "short_money": "0.0,,\"M\"",
+  "charts": {
+    "revenue": "Revenue nearly triples in the base scenario",
+    "cash": "Cash stays above zero in all scenarios"
+  },
+  "inputs": [
+    {"key": "customers", "name": "Customers at the start", "unit": "number", "values": [400, 400, 400], "source": "Customer list, 31 December 2026"},
+    {
+      "key": "new",
+      "name": "New customers in the first year",
+      "unit": "number",
+      "values": [140, 200, 260],
+      "source": "Sales plan 2027. Low is the result of 2026"
+    },
+    {
+      "key": "growth",
+      "name": "Growth of new customers",
+      "unit": "% a year",
+      "values": [0.05, 0.15, 0.22],
+      "source": "Base is the average of the last three years"
+    },
+    {"key": "churn", "name": "Customers who leave", "unit": "% a year", "values": [0.14, 0.1, 0.08], "source": "10% left in 2026"},
+    {"key": "price", "name": "Price for a customer", "unit": "$ a year", "values": [6000, 6000, 6200], "source": "Price list 2027"},
+    {"key": "raise", "name": "Rise of the price", "unit": "% a year", "values": [0.01, 0.03, 0.04], "source": "Contracts allow up to 4%"},
+    {"key": "serve", "name": "Cost to serve", "unit": "% of revenue", "values": [0.31, 0.28, 0.26], "source": "Hosting and support were 29% in 2026"},
+    {
+      "key": "team",
+      "name": "Team in the first year",
+      "unit": "$",
+      "values": [1450000, 1450000, 1500000],
+      "source": "14 people, with the two open positions"
+    },
+    {
+      "key": "team_growth",
+      "name": "Growth of the team's cost",
+      "unit": "% a year",
+      "values": [0.06, 0.12, 0.16],
+      "source": "Assumption: one or two new people a year, and raises"
+    },
+    {"key": "marketing", "name": "Marketing", "unit": "% of revenue", "values": [0.11, 0.12, 0.13], "source": "12% in 2026"},
+    {"key": "office", "name": "Office and other", "unit": "$ a year", "values": [260000, 240000, 240000], "source": "Lease until 2031, and insurance"},
+    {"key": "tax", "name": "Tax on profit", "unit": "% of profit", "values": [0.25, 0.25, 0.25], "source": "Assumption. Losses are not carried over"},
+    {"key": "cash", "name": "Cash at the start", "unit": "$", "values": [900000, 900000, 900000], "source": "Bank statement, 31 December 2026"}
+  ]
+}

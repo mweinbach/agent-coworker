@@ -63,6 +63,8 @@ pdf_forms {"file": "form.pdf", "op": "fill", "values": {"Full name": "Ada Exampl
 pdf_forms {"file": "form-filled.pdf", "op": "flatten", "output": "form-final.pdf"}
 ```
 
+- To make a new form, start from the finished one in the `templates` folder of this skill. Its script works out the place of every field. [references/templates.md](references/templates.md) has the steps, a whole example, and what makes a form easy to fill in.
+- `add` takes one `field`, or many at once in `fields` or in a `json_file`.
 - List the fields first and use their exact names and choices. Leave a field empty and tell the user when you do not know its value.
 - Flatten only when the user wants a final copy, since the fields can no longer be changed.
 
@@ -94,7 +96,7 @@ office_to_pdf {"file": "report.docx", "output": "report.pdf"}
 office_to_pdf {"file": "deck.pptx", "output": "deck-summary.pdf", "pages": "1-3,8"}
 ```
 
-- To write a new PDF, first make a document with the `documents` skill, a deck with `presentations`, or a workbook with `spreadsheets`. Then convert it with `office_to_pdf`. Keep both files so that the user can edit the source.
+- To write a new PDF, first make a document with the `documents` skill, a deck with `presentations`, or a workbook with `spreadsheets`. Each has finished templates to start from. Then convert it with `office_to_pdf`. Keep both files so that the user can edit the source.
 - If `html_to_pdf` is in your tool list, you can also use it for reports with a rich layout, or for an HTML page that you already previewed. It takes `html`, `path`, or `previewId`. Otherwise, make an Office file and use `office_to_pdf`.
 - Read the notes in the answer. They say what the PDF leaves out.
 - Render the PDF itself with `pdf_render` before you deliver it, compare its page count with the source, and call `showFile` to present the finished file.

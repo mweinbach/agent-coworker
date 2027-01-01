@@ -1,0 +1,1025 @@
+{
+ "theme": "clean",
+ "title": "Third quarter results",
+ "colors": {
+  "text2": "#12343B",
+  "accent1": "#0F766E",
+  "accent2": "#C2571A",
+  "accent6": "#64748B",
+  "background2": "#F0F5F4"
+ },
+ "footer": "Northwind Studio · Q3 2026 · Example data",
+ "slides": [
+  {
+   "layout": "title",
+   "subtitle": "Northwind Studio · Board meeting, 14 October 2026",
+   "title": "Third quarter results",
+   "notes": "Ten minutes for the results, twenty for the three decisions at the end."
+  },
+  {
+   "layout": "title_only",
+   "title": "Revenue beat plan, and setup time is now the limit",
+   "notes": "Say the title first, then the last point. The decisions on slide 7 are all about setup time.",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 126,
+     "width": 194.5,
+     "height": 142,
+     "text": [
+      {
+       "text": "Revenue",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "$9.4M",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      },
+      {
+       "text": "+6% to plan",
+       "bullet": false,
+       "size": 14,
+       "bold": true,
+       "color": "accent1 darker 25%"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 275.5,
+     "y": 126,
+     "width": 194.5,
+     "height": 142,
+     "text": [
+      {
+       "text": "Gross margin",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "71%",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      },
+      {
+       "text": "+2 points to Q2",
+       "bullet": false,
+       "size": 14,
+       "bold": true,
+       "color": "accent1 darker 25%"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 490.0,
+     "y": 126,
+     "width": 194.5,
+     "height": 142,
+     "text": [
+      {
+       "text": "Customers who renewed",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "94%",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      },
+      {
+       "text": "+1 point to Q2",
+       "bullet": false,
+       "size": 14,
+       "bold": true,
+       "color": "accent1 darker 25%"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 704.5,
+     "y": 126,
+     "width": 194.5,
+     "height": 142,
+     "text": [
+      {
+       "text": "Setup time",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "9 days",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      },
+      {
+       "text": "+2 days to plan",
+       "bullet": false,
+       "size": 14,
+       "bold": true,
+       "color": "accent2 darker 25%"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape4"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 290,
+     "width": 838,
+     "text": [
+      {
+       "text": "Partners brought 60% of the new customers, up from 35% a year ago",
+       "bullet": true,
+       "size": 20,
+       "space_after": 18
+      },
+      {
+       "text": "Margin rose because hosting costs fell after the move in July",
+       "bullet": true,
+       "size": 20,
+       "space_after": 18
+      },
+      {
+       "text": "Setup takes longer than planned, and 14 signed customers are waiting",
+       "bullet": true,
+       "size": 20,
+       "space_after": 18
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 190,
+     "autofit": "none",
+     "ref": "s2_text_box5"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Revenue passed the plan for the second quarter in a row",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "column",
+     "series": [
+      {
+       "name": "Plan",
+       "values": [
+        7.4,
+        7.9,
+        8.3,
+        8.9
+       ]
+      },
+      {
+       "name": "Actual",
+       "values": [
+        7.1,
+        7.8,
+        8.6,
+        9.4
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 560,
+     "height": 344,
+     "alt_text": "Revenue by quarter in millions of dollars, plan and actual. Actual reaches 9.4 in the third quarter against a plan of 8.9.",
+     "categories": [
+      "Q4 25",
+      "Q1 26",
+      "Q2 26",
+      "Q3 26"
+     ],
+     "number_format": "0.0",
+     "legend": "top",
+     "ref": "s3_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "series",
+     "series": 2,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "labels",
+     "series": 2,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 10.81
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "legend",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 638,
+     "y": 130,
+     "width": 261,
+     "height": 242.8,
+     "text": [
+      {
+       "text": "What changed",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Two partners started selling in May",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "The average contract grew from $31,000 to $36,000",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Direct sales stayed flat",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s3_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: finance system, 5 October 2026. Revenue in millions of dollars.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s3_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Partners explain almost all of the growth",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "bar",
+     "series": [
+      {
+       "name": "Change in revenue",
+       "values": [
+        -0.1,
+        0.1,
+        0.2,
+        0.6
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 560,
+     "height": 344,
+     "alt_text": "Change in revenue from the second to the third quarter by source, in millions of dollars. Partners added 0.6, renewals 0.2, direct sales 0.1, and services lost 0.1.",
+     "categories": [
+      "Services",
+      "Direct sales",
+      "Renewals",
+      "Partners"
+     ],
+     "number_format": "+0.0;-0.0;0.0",
+     "legend": "none",
+     "ref": "s4_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "series",
+     "series": 1,
+     "point": 4,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 0.69
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 638,
+     "y": 130,
+     "width": 261,
+     "height": 215.04000000000002,
+     "text": [
+      {
+       "text": "What it means",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Growth depends on two partners, so a third one lowers the risk",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Services shrank on purpose: setup is included in the price since June",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: finance system, 5 October 2026. Third quarter less second quarter, in millions of dollars.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Four of six areas are on plan",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 122,
+     "width": 838,
+     "height": 308,
+     "rows": [
+      [
+       {
+        "text": "Area",
+        "align": "left"
+       },
+       {
+        "text": "Plan",
+        "align": "right"
+       },
+       {
+        "text": "Actual",
+        "align": "right"
+       },
+       {
+        "text": "Difference",
+        "align": "right"
+       },
+       {
+        "text": "Status",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Revenue, $M",
+        "align": "left"
+       },
+       {
+        "text": "8.9",
+        "align": "right"
+       },
+       {
+        "text": "9.4",
+        "align": "right"
+       },
+       {
+        "text": "+0.5",
+        "align": "right"
+       },
+       {
+        "text": "On plan",
+        "align": "left",
+        "bold": true,
+        "color": "accent1 darker 25%"
+       }
+      ],
+      [
+       {
+        "text": "Gross margin",
+        "align": "left"
+       },
+       {
+        "text": "69%",
+        "align": "right"
+       },
+       {
+        "text": "71%",
+        "align": "right"
+       },
+       {
+        "text": "+2 pts",
+        "align": "right"
+       },
+       {
+        "text": "On plan",
+        "align": "left",
+        "bold": true,
+        "color": "accent1 darker 25%"
+       }
+      ],
+      [
+       {
+        "text": "New customers",
+        "align": "left"
+       },
+       {
+        "text": "52",
+        "align": "right"
+       },
+       {
+        "text": "58",
+        "align": "right"
+       },
+       {
+        "text": "+6",
+        "align": "right"
+       },
+       {
+        "text": "On plan",
+        "align": "left",
+        "bold": true,
+        "color": "accent1 darker 25%"
+       }
+      ],
+      [
+       {
+        "text": "Renewal rate",
+        "align": "left"
+       },
+       {
+        "text": "93%",
+        "align": "right"
+       },
+       {
+        "text": "94%",
+        "align": "right"
+       },
+       {
+        "text": "+1 pt",
+        "align": "right"
+       },
+       {
+        "text": "On plan",
+        "align": "left",
+        "bold": true,
+        "color": "accent1 darker 25%"
+       }
+      ],
+      [
+       {
+        "text": "Setup time, days",
+        "align": "left"
+       },
+       {
+        "text": "7",
+        "align": "right"
+       },
+       {
+        "text": "9",
+        "align": "right"
+       },
+       {
+        "text": "+2",
+        "align": "right"
+       },
+       {
+        "text": "Behind",
+        "align": "left",
+        "bold": true,
+        "color": "accent2 darker 25%"
+       }
+      ],
+      [
+       {
+        "text": "Open positions filled",
+        "align": "left"
+       },
+       {
+        "text": "8",
+        "align": "right"
+       },
+       {
+        "text": "5",
+        "align": "right"
+       },
+       {
+        "text": "-3",
+        "align": "right"
+       },
+       {
+        "text": "Behind",
+        "align": "left",
+        "bold": true,
+        "color": "accent2 darker 25%"
+       }
+      ]
+     ],
+     "size": 16,
+     "vertical_align": "middle",
+     "column_widths": [
+      330.8,
+      110.3,
+      110.3,
+      132.3,
+      154.4
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s5_table1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: finance system and hiring plan, 5 October 2026.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s5_text_box2"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Three risks could cost us the fourth quarter",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 126,
+     "width": 266.0,
+     "height": 150,
+     "text": [
+      {
+       "text": "Setup backlog",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "14 signed customers wait, worth $0.5M of revenue a quarter.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s6_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 347.0,
+     "y": 126,
+     "width": 266.0,
+     "height": 150,
+     "text": [
+      {
+       "text": "Two partners",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Losing either one would remove about a third of new business.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s6_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 633.0,
+     "y": 126,
+     "width": 266.0,
+     "height": 150,
+     "text": [
+      {
+       "text": "Open positions",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Three setup engineers are missing, so the backlog grows by two a week.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s6_shape3"
+    },
+    {
+     "op": "format_text",
+     "shape": "s6_shape1",
+     "paragraphs": [
+      1
+     ],
+     "color": "accent2 darker 25%"
+    },
+    {
+     "op": "format_text",
+     "shape": "s6_shape2",
+     "paragraphs": [
+      1
+     ],
+     "color": "accent2 darker 25%"
+    },
+    {
+     "op": "format_text",
+     "shape": "s6_shape3",
+     "paragraphs": [
+      1
+     ],
+     "color": "accent2 darker 25%"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 310,
+     "width": 838,
+     "text": [
+      {
+       "text": "What we are doing",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 12
+      },
+      {
+       "text": "A guided setup that customers can run by themselves, in test since September",
+       "bullet": true,
+       "size": 18,
+       "space_after": 12
+      },
+      {
+       "text": "Talks with a third partner, with a pilot planned for November",
+       "bullet": true,
+       "size": 18,
+       "space_after": 12
+      },
+      {
+       "text": "Two contractors for setup until the positions are filled",
+       "bullet": true,
+       "size": 18,
+       "space_after": 12
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 172,
+     "autofit": "none",
+     "ref": "s6_text_box4"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "We need three decisions today",
+   "notes": "Take them in this order. The first one cannot wait for the next meeting.",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 122,
+     "width": 838,
+     "height": 272,
+     "rows": [
+      [
+       {
+        "text": "Decision",
+        "align": "left"
+       },
+       {
+        "text": "Owner",
+        "align": "left"
+       },
+       {
+        "text": "By",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Approve $180,000 for two setup contractors until March",
+        "align": "left"
+       },
+       {
+        "text": "Chief operating officer",
+        "align": "left"
+       },
+       {
+        "text": "14 October",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Agree that the third partner gets the same terms as the first two",
+        "align": "left"
+       },
+       {
+        "text": "Head of sales",
+        "align": "left"
+       },
+       {
+        "text": "14 October",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Move the reporting project to the first quarter to free four engineers",
+        "align": "left"
+       },
+       {
+        "text": "Head of product",
+        "align": "left"
+       },
+       {
+        "text": "31 October",
+        "align": "left"
+       }
+      ]
+     ],
+     "size": 18,
+     "vertical_align": "middle",
+     "column_widths": [
+      529.3,
+      194.1,
+      114.7
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s7_table1"
+    }
+   ]
+  }
+ ]
+}

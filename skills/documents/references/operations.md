@@ -24,6 +24,8 @@ Contents: [Ids and places](#ids-and-places) · [Blocks](#blocks) · [Formats](#f
 {"op": "insert", "at": "end", "blocks": [{"type": "paragraph", "runs": [{"text": "We asked "}, {"text": "1,200 people", "bold": true}, {"text": " in May."}], "paragraph_format": {"space_after": 12}}]}
 {"op": "insert", "at": "end", "blocks": [{"type": "list", "ordered": true, "start": 1, "items": ["Plan", {"text": "Ask the team", "level": 1}, {"runs": [{"text": "Build", "bold": true}, {"text": " the first version"}]}]}]}
 {"op": "insert", "at": "end", "blocks": [{"type": "table", "rows": [["Phase", "Owner", "Weeks"], ["Design", "Ada", 3], [{"text": "Build and test", "column_span": 2, "fill": "FFF4D6"}, 6]], "header": true, "widths": [3, 2, 1], "column_align": ["left", "left", "right"], "caption": "Table 1. Phases"}]}
+{"op": "insert", "at": "end", "blocks": [{"type": "table", "rows": [["Option A", "Option B"], ["Live in May", "Live in July"]], "banded": false, "keep_together": true}]}
+{"op": "insert", "at": "end", "blocks": [{"type": "table", "rows": [["Name", ""], ["Notes", ""]], "header": false, "heights": [24, 0], "widths": [1, 3]}]}
 {"op": "insert", "at": "end", "blocks": [{"type": "image", "path": "chart.png", "width": 300, "align": "center", "alt": "Sales by region", "caption": "Figure 1. Sales by region"}]}
 {"op": "insert", "at": "end", "blocks": [{"type": "callout", "title": "Decision needed", "text": "Approve the budget by Friday."}]}
 {"op": "insert", "at": "end", "blocks": [{"type": "quote", "text": "It saved us a week."}, {"type": "code", "language": "python", "text": "print('hello')\nprint('again')"}, {"type": "divider"}, {"type": "page_break"}]}
@@ -34,6 +36,7 @@ Contents: [Ids and places](#ids-and-places) · [Blocks](#blocks) · [Formats](#f
 
 - A cell is a text, a number, `null` for an empty one, or an object with `text` or `runs`, `fill`, `align`, `vertical_align`, `border`, `padding`, `text_format`, `column_span`, and `row_span`. Leave the cells out that a wide or tall cell covers.
 - Columns that hold only numbers are aligned right by themselves. `widths` are relative: `[3, 1]` makes the first three times as wide.
+- `"banded": false` leaves out the gray rows, and `"keep_together": true` keeps a table on one page. `heights` has an exact height in points for each row. Text that is higher is cut off, and 0 lets the text decide.
 - A `section_break` ends the section before it. Its `page` is for the pages after it.
 - A picture is never larger than the text area. Give only `width` or `height`, and the other follows.
 - In `code`, `\n` starts a new line. Anywhere else, a new paragraph is a new block.

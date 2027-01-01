@@ -1,0 +1,32 @@
+{
+  "to": "Leadership team",
+  "from": "Ada Example, Operations",
+  "date": "3 March 2027",
+  "about": "A second supplier for packaging",
+  "page": "letter",
+  "decision": "Approve a second supplier for packaging from 1 May, with a volume of 30% and extra cost of $24,000 a year. We need the answer by 12 March, because the supplier holds the price until then.",
+  "background": [
+    "All of our boxes come from one plant. In 2026 it was late four times, and twice we had to stop shipping for a day. Each of those days cost us about **$31,000** in late fees and overtime.",
+    "Our current supplier has a good price and good quality. The problem is the distance: one truck a week, and no stock nearby."
+  ],
+  "options": {
+    "widths": [2.2, 2.4, 2.4, 2.4],
+    "rows": [
+      ["", "Stay as we are", "Second supplier", "More stock here"],
+      ["Extra cost a year", "$0", "$24,000", "$41,000"],
+      ["Days without boxes", "2, as in 2026", "0 to 1", "0 to 1"],
+      ["Time to start", "None", "8 weeks", "16 weeks, needs space"],
+      ["Can be undone", "Yes", "Yes, after 6 months", "No, the lease runs 3 years"]
+    ]
+  },
+  "recommendation": [
+    "We recommend the **second supplier**. It costs less than one lost day, and we can end it after six months if the first supplier gets better.",
+    "The main risk is that boxes from two plants look slightly different. We have tested samples with two customers, and neither saw it."
+  ],
+  "next": [
+    ["Sign the contract", "Ada Example", "15 March"],
+    ["Test run with 2,000 boxes", "Bo Sample", "9 April"],
+    ["Start with 30% of the volume", "Bo Sample", "1 May"],
+    ["Report on cost and delays", "Ada Example", "1 August"]
+  ]
+}

@@ -9,7 +9,10 @@ test "the built-in skills and workflows are there after a start, and a changed o
         install_builtin_files(root)?
         let pdfs = config.join(root, "bundled/skills/pdfs/SKILL.md")
         std.sys.write_text(pdfs, "from an older version")?
+        let report = config.join(root, "bundled/skills/documents/templates/report.docx")
+        std.sys.write_text(report, "cut off")?
         install_builtin_files(root)?
+        assert std.sys.Fs.read(report)? == std.enc.base64_decode_vec(std.bytes.of_str(builtin_files.bundled_base64("skills/documents/templates/report.docx") ?? ""), .Standard)?
         assert std.sys.Fs.read_text(pdfs)? == (builtin_files.bundled("skills/pdfs/SKILL.md") ?? "")
 
         let home = harness.Home { root, cwd: config.join(base, "work"), provider: .Openai, model: "gpt-5.4" }

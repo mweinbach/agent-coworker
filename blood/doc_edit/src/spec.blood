@@ -198,6 +198,12 @@ pub struct TableSpec {
     pub indent_left: f64 = 0.0,
     /// Whether it has the line of a quote at its left.
     pub is_quoted: bool = false,
+    /// Every second row gets the fill that the style has for it.
+    pub banded: bool = true,
+    /// How high each row is, in points. 0 and rows that are missing follow their text.
+    pub heights: Vec<f64> = [],
+    /// All rows stay on one page if they fit on one.
+    pub keep_together: bool = false,
 }
 
 @derive(Eq, Show)

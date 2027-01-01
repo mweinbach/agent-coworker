@@ -1,0 +1,2283 @@
+{
+ "sheets": [
+  {
+   "name": "Summary",
+   "values": [
+    [
+     "Forecast 2027 to 2031"
+    ],
+    [
+     "Can we grow from our own cash, without a new round?"
+    ],
+    [],
+    [
+     "Revenue in 2031, base",
+     null,
+     "Operating profit in 2031, base",
+     null,
+     "Lowest cash, base",
+     null,
+     "Lowest cash, low scenario"
+    ],
+    [
+     "=Base!F14",
+     null,
+     "=Base!F20",
+     null,
+     "=MIN(Base!B26:F26)",
+     null,
+     "=MIN(Low!B26:F26)"
+    ],
+    [],
+    [
+     "Revenue",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Low",
+     "=Low!B14",
+     "=Low!C14",
+     "=Low!D14",
+     "=Low!E14",
+     "=Low!F14"
+    ],
+    [
+     "Base",
+     "=Base!B14",
+     "=Base!C14",
+     "=Base!D14",
+     "=Base!E14",
+     "=Base!F14"
+    ],
+    [
+     "High",
+     "=High!B14",
+     "=High!C14",
+     "=High!D14",
+     "=High!E14",
+     "=High!F14"
+    ],
+    [],
+    [
+     "Operating profit",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Low",
+     "=Low!B20",
+     "=Low!C20",
+     "=Low!D20",
+     "=Low!E20",
+     "=Low!F20"
+    ],
+    [
+     "Base",
+     "=Base!B20",
+     "=Base!C20",
+     "=Base!D20",
+     "=Base!E20",
+     "=Base!F20"
+    ],
+    [
+     "High",
+     "=High!B20",
+     "=High!C20",
+     "=High!D20",
+     "=High!E20",
+     "=High!F20"
+    ],
+    [],
+    [
+     "Cash at the end of the year",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Low",
+     "=Low!B26",
+     "=Low!C26",
+     "=Low!D26",
+     "=Low!E26",
+     "=Low!F26"
+    ],
+    [
+     "Base",
+     "=Base!B26",
+     "=Base!C26",
+     "=Base!D26",
+     "=Base!E26",
+     "=Base!F26"
+    ],
+    [
+     "High",
+     "=High!B26",
+     "=High!C26",
+     "=High!D26",
+     "=High!E26",
+     "=High!F26"
+    ],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [
+     "Checks"
+    ],
+    [
+     "Low: cash at the end is cash at the start, plus all results, less all taxes",
+     null,
+     null,
+     null,
+     null,
+     null,
+     "=IF(ABS(Low!F26-Low!B23-SUM(Low!B24:F25))<0.01,\"OK\",\"Check\")"
+    ],
+    [
+     "Base: cash at the end is cash at the start, plus all results, less all taxes",
+     null,
+     null,
+     null,
+     null,
+     null,
+     "=IF(ABS(Base!F26-Base!B23-SUM(Base!B24:F25))<0.01,\"OK\",\"Check\")"
+    ],
+    [
+     "High: cash at the end is cash at the start, plus all results, less all taxes",
+     null,
+     null,
+     null,
+     null,
+     null,
+     "=IF(ABS(High!F26-High!B23-SUM(High!B24:F25))<0.01,\"OK\",\"Check\")"
+    ]
+   ]
+  },
+  {
+   "name": "Inputs",
+   "values": [
+    [
+     "Inputs"
+    ],
+    [
+     "Change only the yellow cells. Each scenario has its own column."
+    ],
+    [],
+    [],
+    [
+     "Input",
+     "Unit",
+     "Low",
+     "Base",
+     "High",
+     "Where it comes from"
+    ],
+    [
+     "Customers at the start",
+     "number",
+     400,
+     400,
+     400,
+     "Customer list, 31 December 2026"
+    ],
+    [
+     "New customers in the first year",
+     "number",
+     140,
+     200,
+     260,
+     "Sales plan 2027. Low is the result of 2026"
+    ],
+    [
+     "Growth of new customers",
+     "% a year",
+     0.05,
+     0.15,
+     0.22,
+     "Base is the average of the last three years"
+    ],
+    [
+     "Customers who leave",
+     "% a year",
+     0.14,
+     0.1,
+     0.08,
+     "10% left in 2026"
+    ],
+    [
+     "Price for a customer",
+     "$ a year",
+     6000,
+     6000,
+     6200,
+     "Price list 2027"
+    ],
+    [
+     "Rise of the price",
+     "% a year",
+     0.01,
+     0.03,
+     0.04,
+     "Contracts allow up to 4%"
+    ],
+    [
+     "Cost to serve",
+     "% of revenue",
+     0.31,
+     0.28,
+     0.26,
+     "Hosting and support were 29% in 2026"
+    ],
+    [
+     "Team in the first year",
+     "$",
+     1450000,
+     1450000,
+     1500000,
+     "14 people, with the two open positions"
+    ],
+    [
+     "Growth of the team's cost",
+     "% a year",
+     0.06,
+     0.12,
+     0.16,
+     "Assumption: one or two new people a year, and raises"
+    ],
+    [
+     "Marketing",
+     "% of revenue",
+     0.11,
+     0.12,
+     0.13,
+     "12% in 2026"
+    ],
+    [
+     "Office and other",
+     "$ a year",
+     260000,
+     240000,
+     240000,
+     "Lease until 2031, and insurance"
+    ],
+    [
+     "Tax on profit",
+     "% of profit",
+     0.25,
+     0.25,
+     0.25,
+     "Assumption. Losses are not carried over"
+    ],
+    [
+     "Cash at the start",
+     "$",
+     900000,
+     900000,
+     900000,
+     "Bank statement, 31 December 2026"
+    ]
+   ]
+  },
+  {
+   "name": "Low",
+   "values": [
+    [
+     "Low scenario"
+    ],
+    [
+     "Formulas only. Change the numbers on Inputs."
+    ],
+    [
+     "Scenario",
+     1
+    ],
+    [],
+    [
+     "US dollars",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Customers"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$6:$E$6,$B$3)",
+     "=B11",
+     "=C11",
+     "=D11",
+     "=E11"
+    ],
+    [
+     "New",
+     "=INDEX(Inputs!$C$7:$E$7,$B$3)",
+     "=B8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=C8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=D8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=E8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))"
+    ],
+    [
+     "Lost",
+     "=-B7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-C7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-D7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-E7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-F7*INDEX(Inputs!$C$9:$E$9,$B$3)"
+    ],
+    [
+     "On average",
+     "=(B7+B11)/2",
+     "=(C7+C11)/2",
+     "=(D7+D11)/2",
+     "=(E7+E11)/2",
+     "=(F7+F11)/2"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B7:B9)",
+     "=SUM(C7:C9)",
+     "=SUM(D7:D9)",
+     "=SUM(E7:E9)",
+     "=SUM(F7:F9)"
+    ],
+    [
+     "Result"
+    ],
+    [
+     "Price for a customer and year",
+     "=INDEX(Inputs!$C$10:$E$10,$B$3)",
+     "=B13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=C13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=D13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=E13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))"
+    ],
+    [
+     "Revenue",
+     "=B10*B13",
+     "=C10*C13",
+     "=D10*D13",
+     "=E10*E13",
+     "=F10*F13"
+    ],
+    [
+     "Cost to serve",
+     "=-B14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-C14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-D14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-E14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-F14*INDEX(Inputs!$C$12:$E$12,$B$3)"
+    ],
+    [
+     "Gross profit",
+     "=B14+B15",
+     "=C14+C15",
+     "=D14+D15",
+     "=E14+E15",
+     "=F14+F15"
+    ],
+    [
+     "Team",
+     "=-INDEX(Inputs!$C$13:$E$13,$B$3)",
+     "=B17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=C17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=D17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=E17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))"
+    ],
+    [
+     "Marketing",
+     "=-B14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-C14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-D14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-E14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-F14*INDEX(Inputs!$C$15:$E$15,$B$3)"
+    ],
+    [
+     "Office and other",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)"
+    ],
+    [
+     "Operating profit",
+     "=SUM(B16:B19)",
+     "=SUM(C16:C19)",
+     "=SUM(D16:D19)",
+     "=SUM(E16:E19)",
+     "=SUM(F16:F19)"
+    ],
+    [
+     "Operating margin",
+     "=IF(B14=0,0,B20/B14)",
+     "=IF(C14=0,0,C20/C14)",
+     "=IF(D14=0,0,D20/D14)",
+     "=IF(E14=0,0,E20/E14)",
+     "=IF(F14=0,0,F20/F14)"
+    ],
+    [
+     "Cash"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$18:$E$18,$B$3)",
+     "=B26",
+     "=C26",
+     "=D26",
+     "=E26"
+    ],
+    [
+     "Operating profit",
+     "=B20",
+     "=C20",
+     "=D20",
+     "=E20",
+     "=F20"
+    ],
+    [
+     "Tax",
+     "=-MAX(0,B20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,C20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,D20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,E20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,F20)*INDEX(Inputs!$C$17:$E$17,$B$3)"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B23:B25)",
+     "=SUM(C23:C25)",
+     "=SUM(D23:D25)",
+     "=SUM(E23:E25)",
+     "=SUM(F23:F25)"
+    ]
+   ]
+  },
+  {
+   "name": "Base",
+   "values": [
+    [
+     "Base scenario"
+    ],
+    [
+     "Formulas only. Change the numbers on Inputs."
+    ],
+    [
+     "Scenario",
+     2
+    ],
+    [],
+    [
+     "US dollars",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Customers"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$6:$E$6,$B$3)",
+     "=B11",
+     "=C11",
+     "=D11",
+     "=E11"
+    ],
+    [
+     "New",
+     "=INDEX(Inputs!$C$7:$E$7,$B$3)",
+     "=B8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=C8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=D8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=E8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))"
+    ],
+    [
+     "Lost",
+     "=-B7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-C7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-D7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-E7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-F7*INDEX(Inputs!$C$9:$E$9,$B$3)"
+    ],
+    [
+     "On average",
+     "=(B7+B11)/2",
+     "=(C7+C11)/2",
+     "=(D7+D11)/2",
+     "=(E7+E11)/2",
+     "=(F7+F11)/2"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B7:B9)",
+     "=SUM(C7:C9)",
+     "=SUM(D7:D9)",
+     "=SUM(E7:E9)",
+     "=SUM(F7:F9)"
+    ],
+    [
+     "Result"
+    ],
+    [
+     "Price for a customer and year",
+     "=INDEX(Inputs!$C$10:$E$10,$B$3)",
+     "=B13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=C13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=D13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=E13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))"
+    ],
+    [
+     "Revenue",
+     "=B10*B13",
+     "=C10*C13",
+     "=D10*D13",
+     "=E10*E13",
+     "=F10*F13"
+    ],
+    [
+     "Cost to serve",
+     "=-B14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-C14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-D14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-E14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-F14*INDEX(Inputs!$C$12:$E$12,$B$3)"
+    ],
+    [
+     "Gross profit",
+     "=B14+B15",
+     "=C14+C15",
+     "=D14+D15",
+     "=E14+E15",
+     "=F14+F15"
+    ],
+    [
+     "Team",
+     "=-INDEX(Inputs!$C$13:$E$13,$B$3)",
+     "=B17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=C17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=D17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=E17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))"
+    ],
+    [
+     "Marketing",
+     "=-B14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-C14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-D14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-E14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-F14*INDEX(Inputs!$C$15:$E$15,$B$3)"
+    ],
+    [
+     "Office and other",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)"
+    ],
+    [
+     "Operating profit",
+     "=SUM(B16:B19)",
+     "=SUM(C16:C19)",
+     "=SUM(D16:D19)",
+     "=SUM(E16:E19)",
+     "=SUM(F16:F19)"
+    ],
+    [
+     "Operating margin",
+     "=IF(B14=0,0,B20/B14)",
+     "=IF(C14=0,0,C20/C14)",
+     "=IF(D14=0,0,D20/D14)",
+     "=IF(E14=0,0,E20/E14)",
+     "=IF(F14=0,0,F20/F14)"
+    ],
+    [
+     "Cash"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$18:$E$18,$B$3)",
+     "=B26",
+     "=C26",
+     "=D26",
+     "=E26"
+    ],
+    [
+     "Operating profit",
+     "=B20",
+     "=C20",
+     "=D20",
+     "=E20",
+     "=F20"
+    ],
+    [
+     "Tax",
+     "=-MAX(0,B20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,C20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,D20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,E20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,F20)*INDEX(Inputs!$C$17:$E$17,$B$3)"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B23:B25)",
+     "=SUM(C23:C25)",
+     "=SUM(D23:D25)",
+     "=SUM(E23:E25)",
+     "=SUM(F23:F25)"
+    ]
+   ]
+  },
+  {
+   "name": "High",
+   "values": [
+    [
+     "High scenario"
+    ],
+    [
+     "Formulas only. Change the numbers on Inputs."
+    ],
+    [
+     "Scenario",
+     3
+    ],
+    [],
+    [
+     "US dollars",
+     "2027",
+     "2028",
+     "2029",
+     "2030",
+     "2031"
+    ],
+    [
+     "Customers"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$6:$E$6,$B$3)",
+     "=B11",
+     "=C11",
+     "=D11",
+     "=E11"
+    ],
+    [
+     "New",
+     "=INDEX(Inputs!$C$7:$E$7,$B$3)",
+     "=B8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=C8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=D8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))",
+     "=E8*(1+INDEX(Inputs!$C$8:$E$8,$B$3))"
+    ],
+    [
+     "Lost",
+     "=-B7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-C7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-D7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-E7*INDEX(Inputs!$C$9:$E$9,$B$3)",
+     "=-F7*INDEX(Inputs!$C$9:$E$9,$B$3)"
+    ],
+    [
+     "On average",
+     "=(B7+B11)/2",
+     "=(C7+C11)/2",
+     "=(D7+D11)/2",
+     "=(E7+E11)/2",
+     "=(F7+F11)/2"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B7:B9)",
+     "=SUM(C7:C9)",
+     "=SUM(D7:D9)",
+     "=SUM(E7:E9)",
+     "=SUM(F7:F9)"
+    ],
+    [
+     "Result"
+    ],
+    [
+     "Price for a customer and year",
+     "=INDEX(Inputs!$C$10:$E$10,$B$3)",
+     "=B13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=C13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=D13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))",
+     "=E13*(1+INDEX(Inputs!$C$11:$E$11,$B$3))"
+    ],
+    [
+     "Revenue",
+     "=B10*B13",
+     "=C10*C13",
+     "=D10*D13",
+     "=E10*E13",
+     "=F10*F13"
+    ],
+    [
+     "Cost to serve",
+     "=-B14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-C14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-D14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-E14*INDEX(Inputs!$C$12:$E$12,$B$3)",
+     "=-F14*INDEX(Inputs!$C$12:$E$12,$B$3)"
+    ],
+    [
+     "Gross profit",
+     "=B14+B15",
+     "=C14+C15",
+     "=D14+D15",
+     "=E14+E15",
+     "=F14+F15"
+    ],
+    [
+     "Team",
+     "=-INDEX(Inputs!$C$13:$E$13,$B$3)",
+     "=B17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=C17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=D17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))",
+     "=E17*(1+INDEX(Inputs!$C$14:$E$14,$B$3))"
+    ],
+    [
+     "Marketing",
+     "=-B14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-C14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-D14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-E14*INDEX(Inputs!$C$15:$E$15,$B$3)",
+     "=-F14*INDEX(Inputs!$C$15:$E$15,$B$3)"
+    ],
+    [
+     "Office and other",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)",
+     "=-INDEX(Inputs!$C$16:$E$16,$B$3)"
+    ],
+    [
+     "Operating profit",
+     "=SUM(B16:B19)",
+     "=SUM(C16:C19)",
+     "=SUM(D16:D19)",
+     "=SUM(E16:E19)",
+     "=SUM(F16:F19)"
+    ],
+    [
+     "Operating margin",
+     "=IF(B14=0,0,B20/B14)",
+     "=IF(C14=0,0,C20/C14)",
+     "=IF(D14=0,0,D20/D14)",
+     "=IF(E14=0,0,E20/E14)",
+     "=IF(F14=0,0,F20/F14)"
+    ],
+    [
+     "Cash"
+    ],
+    [
+     "At the start of the year",
+     "=INDEX(Inputs!$C$18:$E$18,$B$3)",
+     "=B26",
+     "=C26",
+     "=D26",
+     "=E26"
+    ],
+    [
+     "Operating profit",
+     "=B20",
+     "=C20",
+     "=D20",
+     "=E20",
+     "=F20"
+    ],
+    [
+     "Tax",
+     "=-MAX(0,B20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,C20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,D20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,E20)*INDEX(Inputs!$C$17:$E$17,$B$3)",
+     "=-MAX(0,F20)*INDEX(Inputs!$C$17:$E$17,$B$3)"
+    ],
+    [
+     "At the end of the year",
+     "=SUM(B23:B25)",
+     "=SUM(C23:C25)",
+     "=SUM(D23:D25)",
+     "=SUM(E23:E25)",
+     "=SUM(F23:F25)"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Summary'!A1:G44",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!A:A",
+   "width": 26
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!B:H",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "gridlines": false,
+   "tab_color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!A4:B4"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A4:B4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!A5:B5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A5:B5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#26437A",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!C4:D4"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!C4:D4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!C5:D5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!C5:D5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#26437A",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!E4:F4"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!E4:F4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!E5:F5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!E5:F5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#26437A",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!G4:H4"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!G4:H4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Summary'!G5:H5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!G5:H5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#26437A",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!5:5",
+   "height": 30
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A7:F7",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B7:F7",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A8:F10",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B8:F10",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A9:F9",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A12:F12",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B12:F12",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A13:F15",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B13:F15",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A14:F14",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A17:F17",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B17:F17",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A18:F20",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B18:F20",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A19:F19",
+   "bold": true
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!B13:F20",
+   "rule": {
+    "type": "cell",
+    "operator": "<",
+    "value": 0
+   },
+   "format": {
+    "color": "#B42318"
+   }
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "type": "line",
+   "title": "Revenue nearly triples in the base scenario",
+   "categories": "'Summary'!$B$7:$F$7",
+   "at": "A22",
+   "width": 338,
+   "height": 250,
+   "series": [
+    {
+     "name": "'Summary'!$A$9",
+     "values": "'Summary'!$B$9:$F$9",
+     "color": "#26437A"
+    },
+    {
+     "name": "'Summary'!$A$8",
+     "values": "'Summary'!$B$8:$F$8",
+     "color": "#D9822B"
+    },
+    {
+     "name": "'Summary'!$A$10",
+     "values": "'Summary'!$B$10:$F$10",
+     "color": "#6B8F71"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "0.0,,\"M\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "0.0,,\"M\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Revenue",
+   "part": "x_axis",
+   "tick_labels": "low"
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "type": "line",
+   "title": "Cash stays above zero in all scenarios",
+   "categories": "'Summary'!$B$17:$F$17",
+   "at": "E22",
+   "width": 330,
+   "height": 250,
+   "series": [
+    {
+     "name": "'Summary'!$A$19",
+     "values": "'Summary'!$B$19:$F$19",
+     "color": "#26437A"
+    },
+    {
+     "name": "'Summary'!$A$18",
+     "values": "'Summary'!$B$18:$F$18",
+     "color": "#D9822B"
+    },
+    {
+     "name": "'Summary'!$A$20",
+     "values": "'Summary'!$B$20:$F$20",
+     "color": "#6B8F71"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "0.0,,\"M\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "0.0,,\"M\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Cash",
+   "part": "x_axis",
+   "tick_labels": "low"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A41",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A42:G44",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!G42:G44",
+   "rule": {
+    "type": "text",
+    "operator": "contains",
+    "text": "Check"
+   },
+   "format": {
+    "color": "#FFFFFF",
+    "fill": "#B42318"
+   }
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Summary",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!A1:F18",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Inputs'!A:A",
+   "width": 34
+  },
+  {
+   "op": "columns",
+   "columns": "'Inputs'!B:B",
+   "width": 16
+  },
+  {
+   "op": "columns",
+   "columns": "'Inputs'!C:E",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Inputs'!F:F",
+   "width": 62
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Inputs",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!A5:F5",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C5:E5",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!A6:F18",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C6:E18",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C6:E6",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C7:E7",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C8:E8",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C8:E8",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C9:E9",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C9:E9",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C10:E10",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C11:E11",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C11:E11",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C12:E12",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C12:E12",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C13:E13",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C14:E14",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C14:E14",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C15:E15",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C15:E15",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C16:E16",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C17:E17",
+   "number_format": "0.0%"
+  },
+  {
+   "op": "validation",
+   "range": "'Inputs'!C17:E17",
+   "type": "decimal",
+   "operator": "between",
+   "value": -1,
+   "value2": 5,
+   "error": "Give a percentage, such as 12%."
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!C18:E18",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!F6:F18",
+   "color": "#5B6472",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!B6:B18",
+   "color": "#5B6472"
+  },
+  {
+   "op": "format",
+   "range": "'Inputs'!F5:F18",
+   "indent": 1
+  },
+  {
+   "op": "freeze",
+   "sheet": "Inputs",
+   "rows": 5
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Inputs",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A1:F26",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Low'!A:A",
+   "width": 32
+  },
+  {
+   "op": "columns",
+   "columns": "'Low'!B:F",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Low",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A3:B3",
+   "color": "#5B6472",
+   "size": 9,
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A5:F5",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B5:F5",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A6:F26",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B7:F7",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B8:F8",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B9:F9",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B10:F10",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B11:F11",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B13:F13",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B14:F14",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B15:F15",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B16:F16",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B17:F17",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B18:F18",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B19:F19",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B20:F20",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B21:F21",
+   "number_format": "0%;[Red]-0%"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B23:F23",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B24:F24",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B25:F25",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!B26:F26",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A6:F6",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A12:F12",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A22:F22",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A11:F11",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A14:F14",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A16:F16",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A20:F20",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Low'!A26:F26",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "freeze",
+   "sheet": "Low",
+   "rows": 5,
+   "columns": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Low",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A1:F26",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Base'!A:A",
+   "width": 32
+  },
+  {
+   "op": "columns",
+   "columns": "'Base'!B:F",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Base",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A3:B3",
+   "color": "#5B6472",
+   "size": 9,
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A5:F5",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B5:F5",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A6:F26",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B7:F7",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B8:F8",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B9:F9",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B10:F10",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B11:F11",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B13:F13",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B14:F14",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B15:F15",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B16:F16",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B17:F17",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B18:F18",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B19:F19",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B20:F20",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B21:F21",
+   "number_format": "0%;[Red]-0%"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B23:F23",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B24:F24",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B25:F25",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!B26:F26",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A6:F6",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A12:F12",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A22:F22",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A11:F11",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A14:F14",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A16:F16",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A20:F20",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Base'!A26:F26",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "freeze",
+   "sheet": "Base",
+   "rows": 5,
+   "columns": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Base",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A1:F26",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'High'!A:A",
+   "width": 32
+  },
+  {
+   "op": "columns",
+   "columns": "'High'!B:F",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "High",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'High'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#26437A"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'High'!A3:B3",
+   "color": "#5B6472",
+   "size": 9,
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A5:F5",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#26437A",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'High'!B5:F5",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A6:F26",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'High'!B7:F7",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B8:F8",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B9:F9",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B10:F10",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B11:F11",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B13:F13",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B14:F14",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B15:F15",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B16:F16",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B17:F17",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B18:F18",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B19:F19",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B20:F20",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B21:F21",
+   "number_format": "0%;[Red]-0%"
+  },
+  {
+   "op": "format",
+   "range": "'High'!B23:F23",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B24:F24",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B25:F25",
+   "number_format": "#,##0;-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!B26:F26",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'High'!A6:F6",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A12:F12",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A22:F22",
+   "bold": true,
+   "color": "#26437A",
+   "fill": "#EAF0F9"
+  },
+  {
+   "op": "format",
+   "range": "'High'!A11:F11",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'High'!A14:F14",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'High'!A16:F16",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'High'!A20:F20",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'High'!A26:F26",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #26437A"
+   }
+  },
+  {
+   "op": "freeze",
+   "sheet": "High",
+   "rows": 5,
+   "columns": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "High",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "document_properties",
+   "title": "Forecast 2027 to 2031"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "active": true
+  }
+ ]
+}

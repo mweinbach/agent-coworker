@@ -1,0 +1,55 @@
+/// Looks that a call gives are what the file gets.
+namespace office_tools
+
+priv fn part_of(ctx: tool_core.Context, file: str, kind: office_files.Dialect, part: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    office_files.Package.open(saved(ctx, file)?, kind)?.text(part)?
+}
+
+test "a width that is given wins over the one that fits the values" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("widths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local_tools(tmp.path())?
+        let made = saying(ctx, "sheet_create", r#"{"output":"w.xlsx","sheets":[{"name":"S","values":[["A very long text that fits no narrow column","Another long text in this one"]]}],"operations":[{"op":"columns","columns":"S!A:A","width":9}]}"#)
+        assert made.contains("w.xlsx")
+        let columns = part_of(ctx, "w.xlsx", .Sheet, "xl/worksheets/sheet1.xml")?.split("<cols>")[1].split("</cols>")[0]
+        let pieces = columns.split(" width=\"")
+        let widths: Vec<f64> = []
+        for i in 1..pieces.len() { widths.push(std.num.parse_f64(pieces[i].split("\"")[0])?) }
+        assert widths.len() == 2 && widths[0] < 10.0 && widths[1] > 15.0
+    }
+}
+
+test "a table in Word keeps its rows together, has exact heights, and no gray rows when told so" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("tables")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local_tools(tmp.path())?
+        let plain = saying(ctx, "doc_create", r#"{"output":"plain.docx","blocks":[{"type":"table","rows":[["a"],["b"],["c"]]}]}"#)
+        assert !plain.starts_with("failed")
+        let usual = part_of(ctx, "plain.docx", .Word, "word/document.xml")?
+        assert usual.contains("w:noHBand=\"0\"") && !usual.contains("w:trHeight") && !usual.contains("w:keepNext")
+        let own = saying(ctx, "doc_create", r#"{"output":"own.docx","blocks":[{"type":"table","rows":[["a"],["b"],["c"]],"banded":false,"keep_together":true,"heights":[24,0,30.5]}]}"#)
+        assert !own.starts_with("failed")
+        let xml = part_of(ctx, "own.docx", .Word, "word/document.xml")?
+        assert xml.contains("w:noHBand=\"1\"") && xml.split("<w:keepNext/>").len() == 3
+        assert xml.split("<w:trHeight ").len() == 3 && xml.contains("w:val=\"480\" w:hRule=\"exact\"") && xml.contains("w:val=\"610\" w:hRule=\"exact\"")
+        assert saying(ctx, "doc_create", r#"{"output":"no.docx","blocks":[{"type":"table","rows":[["a"]],"heights":[20,20]}]}"#).contains("has 2 values, but the table has 1 rows")
+        assert saying(ctx, "doc_create", r#"{"output":"no.docx","blocks":[{"type":"table","rows":[["a"]],"heights":[-4]}]}"#).contains("between 0 and 1584")
+    }
+}
+
+test "a slide takes changes to what it just got, and a rounded box its radius" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("slides")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local_tools(tmp.path())?
+        let chart = r#"{"op":"add_chart","type":"column","categories":["a","b"],"series":[{"name":"s","values":[1,2]}],"x":60,"y":120,"width":400,"height":300,"alt_text":"Two columns","ref":"c"},{"op":"format_chart","shape":"c","part":"y_axis","hidden":true}"#
+        let made = saying(ctx, "slides_create", "{\"output\":\"s.pptx\",\"slides\":[{\"layout\":\"title_only\",\"title\":\"One\",\"add\":[$chart,{\"op\":\"add_shape\",\"geometry\":\"rounded_rectangle\",\"x\":500,\"y\":120,\"width\":200,\"height\":100,\"corner_radius\":10}]}]}")
+        assert made.contains("\"issues\":[]")
+        let slide = part_of(ctx, "s.pptx", .Slide, "ppt/slides/slide1.xml")?
+        // A share of the shorter side, in hundred thousandths.
+        assert slide.contains("fmla=\"val 10000\"")
+        assert saying(ctx, "slides_create", r#"{"output":"n.pptx","slides":[{"layout":"title_only","title":"One","add":[{"op":"delete_slide","slides":["s256"]}]}]}"#).starts_with("failed")
+    }
+}

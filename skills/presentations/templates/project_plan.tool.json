@@ -1,0 +1,1021 @@
+{
+ "theme": "slate",
+ "title": "New customer portal",
+ "colors": {
+  "accent1": "#3B5BDB",
+  "accent2": "#E8590C"
+ },
+ "footer": "Customer portal · Project plan · Example data",
+ "slides": [
+  {
+   "layout": "title",
+   "subtitle": "Project plan for the steering group · 12 January 2027",
+   "title": "New customer portal",
+   "notes": "Aim: agreement on the scope and the two dates. Details of the work packages are in the plan document."
+  },
+  {
+   "layout": "title_only",
+   "title": "By June, customers handle five requests by themselves",
+   "add": [
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 124,
+     "width": 838,
+     "text": "Today every change of an address, a contract, or a bill needs a call. Five kinds of request make up most of them.",
+     "size": 20,
+     "margins": 0,
+     "height": 64,
+     "autofit": "none",
+     "ref": "s2_text_box1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 208,
+     "width": 266.0,
+     "height": 106,
+     "text": [
+      {
+       "text": "Calls a month now",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "6,200",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 347.0,
+     "y": 208,
+     "width": 266.0,
+     "height": 106,
+     "text": [
+      {
+       "text": "Share of five requests",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "68%",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 633.0,
+     "y": 208,
+     "width": 266.0,
+     "height": 106,
+     "text": [
+      {
+       "text": "Calls a month, our goal",
+       "bullet": false,
+       "size": 14,
+       "color": "accent6 darker 25%"
+      },
+      {
+       "text": "2,500",
+       "bullet": false,
+       "size": 40,
+       "bold": true,
+       "color": "text2",
+       "font": "heading"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      12,
+      10
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape4"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 368,
+     "width": 838,
+     "text": [
+      {
+       "text": "Success is fewer calls, not more visitors",
+       "bullet": true,
+       "size": 18,
+       "space_after": 10
+      },
+      {
+       "text": "We measure it every week from the first day of the pilot",
+       "bullet": true,
+       "size": 18,
+       "space_after": 10
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 110,
+     "autofit": "none",
+     "ref": "s2_text_box5"
+    }
+   ]
+  },
+  {
+   "layout": "two_columns",
+   "left": {
+    "heading": "In the first version",
+    "body": [
+     "Change an address",
+     "See and download bills",
+     "Change the payment method",
+     "Extend a contract",
+     "Report a fault and follow it"
+    ]
+   },
+   "right": {
+    "heading": "Not in the first version",
+    "body": [
+     "Ordering new products",
+     "An app for phones",
+     "Other languages than English",
+     "Accounts for resellers"
+    ]
+   },
+   "title": "Five requests are in, everything else waits"
+  },
+  {
+   "layout": "title_only",
+   "title": "The pilot starts in April, and all customers follow in June",
+   "notes": "The blue bar decides the date. Each week that the link to billing is late moves the pilot by a week.",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 237.0,
+     "y": 124,
+     "width": 110.3,
+     "height": 274,
+     "fill": "background2",
+     "line": "none",
+     "ref": "s4_shape1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 237.0,
+     "y": 132,
+     "width": 110.3,
+     "text": "Jan",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 347.3,
+     "y": 132,
+     "width": 110.3,
+     "text": "Feb",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 457.7,
+     "y": 124,
+     "width": 110.3,
+     "height": 274,
+     "fill": "background2",
+     "line": "none",
+     "ref": "s4_shape4"
+    },
+    {
+     "op": "add_text_box",
+     "x": 457.7,
+     "y": 132,
+     "width": 110.3,
+     "text": "Mar",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box5"
+    },
+    {
+     "op": "add_text_box",
+     "x": 568.0,
+     "y": 132,
+     "width": 110.3,
+     "text": "Apr",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box6"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 678.3,
+     "y": 124,
+     "width": 110.3,
+     "height": 274,
+     "fill": "background2",
+     "line": "none",
+     "ref": "s4_shape7"
+    },
+    {
+     "op": "add_text_box",
+     "x": 678.3,
+     "y": 132,
+     "width": 110.3,
+     "text": "May",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box8"
+    },
+    {
+     "op": "add_text_box",
+     "x": 788.7,
+     "y": 132,
+     "width": 110.3,
+     "text": "Jun",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box9"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 158,
+     "width": 164,
+     "text": "Interviews and design",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box10"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 281.1,
+     "y": 165,
+     "width": 176.5,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent6 lighter 60%",
+     "line": "none",
+     "alt_text": "Interviews and design: 12 Jan to 28 Feb",
+     "text": "12 Jan to 28 Feb",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape11"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 198,
+     "width": 164,
+     "text": "Link to billing",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box12"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 347.3,
+     "y": 205,
+     "width": 242.7,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent1",
+     "line": "none",
+     "alt_text": "Link to billing: 1 Feb to 6 Apr",
+     "text": "1 Feb to 6 Apr",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape13"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 238,
+     "width": 164,
+     "text": "Portal pages",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box14"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 402.5,
+     "y": 245,
+     "width": 275.8,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent6 lighter 60%",
+     "line": "none",
+     "alt_text": "Portal pages: 15 Feb to 30 Apr",
+     "text": "15 Feb to 30 Apr",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape15"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 278,
+     "width": 164,
+     "text": "Security review",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box16"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 523.9,
+     "y": 285,
+     "width": 88.3,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent6 lighter 60%",
+     "line": "none",
+     "alt_text": "Security review: 18 Mar to 12 Apr",
+     "text": "",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape17"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 318,
+     "width": 164,
+     "text": "Pilot, 500 customers",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box18"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 623.2,
+     "y": 325,
+     "width": 165.5,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent6 lighter 60%",
+     "line": "none",
+     "alt_text": "Pilot, 500 customers: 15 Apr to 31 May",
+     "text": "15 Apr to 31 May",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape19"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 358,
+     "width": 164,
+     "text": "Training of the hotline",
+     "size": 14,
+     "margins": 0,
+     "vertical_align": "middle",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box20"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 678.3,
+     "y": 365,
+     "width": 143.4,
+     "height": 26,
+     "corner_radius": 5,
+     "fill": "accent6 lighter 60%",
+     "line": "none",
+     "alt_text": "Training of the hotline: 1 May to 9 Jun",
+     "text": "1 May to 9 Jun",
+     "size": 12,
+     "margins": 4,
+     "ref": "s4_shape21"
+    },
+    {
+     "op": "add_line",
+     "x1": 623.2,
+     "y1": 154,
+     "x2": 623.2,
+     "y2": 404,
+     "color": "accent2",
+     "thickness": 1.5,
+     "dash": "dash",
+     "ref": "s4_line22"
+    },
+    {
+     "op": "add_text_box",
+     "x": 548.2,
+     "y": 408,
+     "width": 150,
+     "text": "Pilot starts, 15 April",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent2 darker 25%",
+     "height": 32,
+     "autofit": "none",
+     "ref": "s4_text_box23"
+    },
+    {
+     "op": "add_line",
+     "x1": 825.1,
+     "y1": 154,
+     "x2": 825.1,
+     "y2": 404,
+     "color": "accent2",
+     "thickness": 1.5,
+     "dash": "dash",
+     "ref": "s4_line24"
+    },
+    {
+     "op": "add_text_box",
+     "x": 750.1,
+     "y": 408,
+     "width": 150,
+     "text": "For everyone, 10 June",
+     "size": 12,
+     "margins": 0,
+     "bold": true,
+     "align": "center",
+     "color": "accent2 darker 25%",
+     "height": 32,
+     "autofit": "none",
+     "ref": "s4_text_box25"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Five work packages, each with one owner",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 124,
+     "width": 838,
+     "height": 288,
+     "rows": [
+      [
+       {
+        "text": "Work package",
+        "align": "left"
+       },
+       {
+        "text": "Result",
+        "align": "left"
+       },
+       {
+        "text": "Owner",
+        "align": "left"
+       },
+       {
+        "text": "Days",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Design",
+        "align": "left"
+       },
+       {
+        "text": "Tested drafts of all pages",
+        "align": "left"
+       },
+       {
+        "text": "Ada Example",
+        "align": "left"
+       },
+       {
+        "text": "45",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Link to billing",
+        "align": "left"
+       },
+       {
+        "text": "Bills and payments in real time",
+        "align": "left"
+       },
+       {
+        "text": "Bo Sample",
+        "align": "left"
+       },
+       {
+        "text": "70",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Portal",
+        "align": "left"
+       },
+       {
+        "text": "Pages for the five requests",
+        "align": "left"
+       },
+       {
+        "text": "Cem Muster",
+        "align": "left"
+       },
+       {
+        "text": "95",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Security",
+        "align": "left"
+       },
+       {
+        "text": "Review passed, findings fixed",
+        "align": "left"
+       },
+       {
+        "text": "Dana Probe",
+        "align": "left"
+       },
+       {
+        "text": "20",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Start",
+        "align": "left"
+       },
+       {
+        "text": "Pilot, training, and announcement",
+        "align": "left"
+       },
+       {
+        "text": "Eli Demo",
+        "align": "left"
+       },
+       {
+        "text": "40",
+        "align": "right"
+       }
+      ]
+     ],
+     "size": 16,
+     "vertical_align": "middle",
+     "column_widths": [
+      220.1,
+      389.4,
+      152.4,
+      76.2
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s5_table1"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Two risks can move the date",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 91.0,
+     "y": 124,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 80%",
+     "line": "none",
+     "text": "4",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 230.0,
+     "y": 124,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 60%",
+     "line": "none",
+     "text": "",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 369.0,
+     "y": 124,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 40%",
+     "line": "none",
+     "text": "",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 91.0,
+     "y": 228,
+     "width": 135.0,
+     "height": 100,
+     "fill": "background2",
+     "line": "none",
+     "text": "",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape4"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 230.0,
+     "y": 228,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 80%",
+     "line": "none",
+     "text": "2",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape5"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 369.0,
+     "y": 228,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 60%",
+     "line": "none",
+     "text": "1",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape6"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 91.0,
+     "y": 332,
+     "width": 135.0,
+     "height": 100,
+     "fill": "background2",
+     "line": "none",
+     "text": "",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape7"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 230.0,
+     "y": 332,
+     "width": 135.0,
+     "height": 100,
+     "fill": "background2",
+     "line": "none",
+     "text": "",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape8"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rectangle",
+     "x": 369.0,
+     "y": 332,
+     "width": 135.0,
+     "height": 100,
+     "fill": "accent2 lighter 80%",
+     "line": "none",
+     "text": "3",
+     "size": 24,
+     "bold": true,
+     "color": "text1",
+     "ref": "s6_shape9"
+    },
+    {
+     "op": "add_text_box",
+     "x": 91,
+     "y": 440,
+     "width": 413.0,
+     "text": "How bad, from low to high",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "align": "center",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s6_text_box10"
+    },
+    {
+     "op": "add_text_box",
+     "x": -84,
+     "y": 270,
+     "width": 308,
+     "text": "How likely, from low to high",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "align": "center",
+     "height": 16,
+     "autofit": "none",
+     "ref": "s6_text_box11"
+    },
+    {
+     "op": "set_position",
+     "shape": "s6_text_box11",
+     "rotation": 270
+    },
+    {
+     "op": "add_text_box",
+     "x": 532.0,
+     "y": 124,
+     "width": 367.0,
+     "text": [
+      {
+       "text": "1. Billing cannot answer in real time",
+       "bullet": false,
+       "bold": true,
+       "size": 16,
+       "space_after": 2
+      },
+      {
+       "text": "Test with real data by 12 February. Otherwise show bills from the night before.",
+       "bullet": false,
+       "size": 14,
+       "space_after": 12
+      },
+      {
+       "text": "2. Security review finds something late",
+       "bullet": false,
+       "bold": true,
+       "size": 16,
+       "space_after": 2
+      },
+      {
+       "text": "A first look at the design in February.",
+       "bullet": false,
+       "size": 14,
+       "space_after": 12
+      },
+      {
+       "text": "3. Customers keep calling",
+       "bullet": false,
+       "bold": true,
+       "size": 16,
+       "space_after": 2
+      },
+      {
+       "text": "The hotline sends a link during the call.",
+       "bullet": false,
+       "size": 14,
+       "space_after": 12
+      },
+      {
+       "text": "4. The designer is shared with another project",
+       "bullet": false,
+       "bold": true,
+       "size": 16,
+       "space_after": 2
+      },
+      {
+       "text": "Design of the two smallest pages can slip to March.",
+       "bullet": false,
+       "size": 14,
+       "space_after": 12
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 340,
+     "autofit": "none",
+     "ref": "s6_text_box12"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "What we need in the next two weeks",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 124,
+     "width": 838,
+     "height": 280,
+     "rows": [
+      [
+       {
+        "text": "What",
+        "align": "left"
+       },
+       {
+        "text": "Who",
+        "align": "left"
+       },
+       {
+        "text": "By",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Agree on the five requests and the two dates",
+        "align": "left"
+       },
+       {
+        "text": "Steering group",
+        "align": "left"
+       },
+       {
+        "text": "12 January",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Access to the test system of billing",
+        "align": "left"
+       },
+       {
+        "text": "Head of finance",
+        "align": "left"
+       },
+       {
+        "text": "20 January",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "Ten customers for interviews",
+        "align": "left"
+       },
+       {
+        "text": "Head of support",
+        "align": "left"
+       },
+       {
+        "text": "22 January",
+        "align": "left"
+       }
+      ],
+      [
+       {
+        "text": "First test of the link to billing",
+        "align": "left"
+       },
+       {
+        "text": "Bo Sample",
+        "align": "left"
+       },
+       {
+        "text": "26 January",
+        "align": "left"
+       }
+      ]
+     ],
+     "size": 18,
+     "vertical_align": "middle",
+     "column_widths": [
+      529.3,
+      176.4,
+      132.3
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s7_table1"
+    }
+   ]
+  }
+ ]
+}

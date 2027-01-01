@@ -39,6 +39,28 @@ doc_render {"file": "report.docx", "pages": "1-2"}
 - A picture is shown as `[picture 7E9A1C05#1, ...]`. That is its id.
 - The text reads as if tracked changes were accepted. Pass `changes` to see them, and `"changes": true` in `doc_render` to see them in color.
 
+## Start from a template
+
+For a new document, look first whether one of the finished documents in the `templates` folder of this skill fits:
+
+| Template | For |
+| --- | --- |
+| `report` | Findings or results: summary with key figures, sections, table, bars, sources |
+| `memo` | One decision on one page |
+| `proposal` | An offer: cover, approach, results, price, terms, lines to sign on |
+
+Each comes as a finished `.docx`, the script that builds it, and a file with its texts and numbers. You write your own version of that file, run the script, and get the input of `doc_create`:
+
+```bash
+python3 "SKILL/templates/report.py" --content vans.content.json --output vans.json
+```
+
+`SKILL` stands for the skill directory. Then call `doc_create` with `"json_file": "vans.json"`. Without Python, or when your tool has no `json_file`, edit a copy of the finished document. [references/templates.md](references/templates.md) has the steps, every field, and a whole example from the request to the finished document.
+
+For anything longer than a page that fits no template, read [references/design.md](references/design.md) first: the order of parts for each kind of document, sizes and distances, and ready blocks to copy, such as key figures, a table with a total, bars, or lines to sign on.
+
+A document or template of the user's company comes before any of these.
+
 ## Create
 
 Use Markdown for ordinary documents and blocks when you need callouts, merged cells, cell colors, picture sizes, or sections.

@@ -3,7 +3,7 @@ namespace builtin_files
 priv fn count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let n: u64 = 0
     for e in std.sys.Fs.list(dir)? {
-        if e.name.starts_with(".") { continue }
+        if e.name.starts_with(".") || e.name == "__pycache__" { continue }
         let path = std.path.join(dir, e.name)
         if std.sys.Fs.stat(path)?.kind is .Dir { n += count(path)? } else { n += 1 }
     }
@@ -13,7 +13,11 @@ priv fn count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
 test "the embedded files match skills/ and workflows/" {
     provide { std.sys.Host } {
         for name in NAMES { assert bundled(name) == .Some(std.sys.Fs.read_text("../${name}")?) }
-        assert count("../skills")? + count("../workflows")? == NAMES.len()
+        for name in BINARY_NAMES {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(bundled_base64(name) ?? ""), .Standard)?
+            assert bytes == std.sys.Fs.read("../${name}")?
+        }
+        assert count("../skills")? + count("../workflows")? == NAMES.len() + BINARY_NAMES.len()
     }
 }
 
@@ -30,7 +34,7 @@ test "the links between the files of a skill lead somewhere" {
         for i in 1..pieces.len() {
             let target = pieces[i].split(")")[0].split("#")[0]
             if target.is_empty() || target.contains("://") { continue }
-            assert bundled("$folder/$target").is_some()
+            assert bundled("$folder/$target").is_some() || bundled_base64("$folder/$target").is_some()
         }
     }
 }

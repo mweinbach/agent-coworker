@@ -46,7 +46,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `config_core/` | `config_core` | Pure slice of `crates/cowork-config` | Done (`caps: []`). Provider specs, models.dev catalog, JSON/time helpers, and bundled JSON snapshots |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
 | `prompts/` | `prompts` | `prompts/`, template code in `crates/cowork-harness/src/system_prompt.rs` | Done (`caps: []`). The system prompts that come with Cowork, filled in for a session, and the two kinds of subagent: one that reads and one that can also edit. `prompts/src/tasks.blood` replaces what the shared templates say about todos, because Blood has task tools. `harness/src/prompt.blood` adds the project's instructions, the folders, the skills and the task |
-| `builtin_files/` | `builtin_files` | `skills/`, `workflows/` | Done (`caps: []`). The skills and workflows that come with Cowork. The server writes them to `bundled` in the Cowork home when it starts (`server/src/builtin_files.blood`) |
+| `builtin_files/` | `builtin_files` | `skills/`, `workflows/` | Done (`caps: []`). The skills and workflows that come with Cowork, with the finished Office and PDF files of their templates as Base64. The server writes them to `bundled` in the Cowork home when it starts (`server/src/builtin_files.blood`) |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations, retries, and which of its own tools a server gets asked for |
 | `loose/` | `loose` | New | Done (`caps: []`). Reads JSON whose shape isn't certain, for the providers' formats |
@@ -136,6 +136,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `web_tools/` | `web_tools` | `crates/cowork-tools/` | Fetch, downloads and search with the configured backend |
 | `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes, forms, redaction and export, and the engine of the PDF viewer. Opens locked and damaged files too |
 | `office_tools/` | `office_tools` | `crates/cowork-tools/` | Built-in Word, Excel, PowerPoint, OpenDocument, previews and export |
+| `office_run/` | `office_run.main` | Nothing | Runs the Office and PDF tools from a shell, in the current folder, as a model would call them. `scripts/build_skill_templates.sh` makes the finished files of the skills with it |
 | `macro_tools/` | `macro_tools` | `crates/cowork-tools/` | Workbook VBA inspection, editing, forms and approved execution |
 | `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |
 | `model_pictures/` | `model_pictures` | none | Pictures in a type and size every provider takes: turned upright, shrunk, GIF, BMP and TIFF as PNG |

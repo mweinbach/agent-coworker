@@ -1,0 +1,86 @@
+/// Runs the tools for Word, Excel, PowerPoint and PDF, see `package.blood`.
+namespace office_run
+
+priv const USAGE: str = "usage: office-run [--pictures DIR] TOOL ARGUMENTS [TOOL ARGUMENTS ...]"
+
+/// As in the app, text is measured with the fonts of this computer. `OFFICE_RUN_PLAIN=1` takes only those that Cowork brings,
+/// so that every computer makes the same file.
+priv layer Here(places: Option<system_fonts.Places>): office_tools.Access {
+    fn password(_path: str, _purpose: str) -> Option<str> { .None }
+    fn wrong_password(_path: str) {}
+    fn override_restrictions(_source: str, _destination: str, _action: str, _reason: str) -> bool { false }
+    fn font_places() -> Option<system_fonts.Places> { places.clone() }
+}
+
+priv fn font_places() -> Option<system_fonts.Places> needs { std.sys.Env } {
+    if (std.sys.Env.var("OFFICE_RUN_PLAIN") ?? "") == "1" { return .None }
+    let system = match std.os.target() { .MacOs => system_fonts.System.Mac, .Windows => system_fonts.System.Windows, _ => system_fonts.System.Linux }
+    .Some(system_fonts.Places.from_env(system) { name => std.sys.Env.var(name.to_owned()) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let places = font_places()
+        provide { tool_files.FileSys, tool_core.NoHost, Here(places), pdf_tools.LocalOcr } { try { run_all(args.view_of())? } catch {
+            tool_core.Error { message } => failed(message)
+            std.sys.IoError { kind, path } => failed("can't read or write $path: ${kind.message()}")
+            std.Malformed { .. } => failed("the arguments are not UTF-8")
+            std.json.Bad { at, field, expected, found } => failed("the arguments are not JSON: ${std.json.Bad { at, field, expected, found }.format()}")
+        } }
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("office-run: $why")
+    1
+}
+
+priv fn run_all(args: [str]) -> u8
+needs { std.sys.Host, tool_files.FileSys, tool_core.Host, office_tools.Access, pdf_tools.Ocr } fails { tool_core.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let has_folder = args.len > 1 && args[0] == "--pictures"
+    let pictures = if has_folder { args[1].clone() } else { "" }
+    let first: u64 = if has_folder { 2 } else { 0 }
+    if args.len == first || (args.len - first) % 2 != 0 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let here = config.canonicalize(".")
+    let ctx = tool_core.Context.local(here, here)
+    ctx.strictness.yolo = true
+    ctx.supports_images = true
+    let shown: u64 = 0
+    let at = first
+    while at < args.len {
+        let name = args[at].clone()
+        let given = args[at + 1].clone()
+        let text = if given.starts_with("@") { std.sys.Fs.read_text("${given[1..]}")? } else { given }
+        let answer = run_one(ctx, name, std.json.Value.parse(text)?)?
+        for part in answer.parts() {
+            match part {
+                .Text { text: said } => std.sys.Stdio.write_out("$said\n")?
+                .Media { source: .Base64 { data, .. }, .. } => {
+                    if pictures.is_empty() { continue }
+                    shown += 1
+                    std.sys.Fs.make_dir_all(pictures)?
+                    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { _ => fail tool_core.error("$name gave a broken picture.") }
+                    std.sys.Fs.write(config.join(pictures, "$shown.png"), bytes)?
+                }
+                _ => {}
+            }
+        }
+        at += 2
+    }
+    0
+}
+
+priv fn run_one(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Random, std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, office_tools.Access, pdf_tools.Ocr } fails { tool_core.Error } {
+    for tool in office_tools.definitions() {
+        if tool.name == name { return office_tools.run(ctx, name, tool_core.validate(tool.parameters, args)?)? }
+    }
+    for tool in pdf_tools.definitions() {
+        if tool.name == name { return pdf_tools.run(ctx, name, tool_core.validate(tool.parameters, args)?)? }
+    }
+    fail tool_core.error("No tool $name.")
+}

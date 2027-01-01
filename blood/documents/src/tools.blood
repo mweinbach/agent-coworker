@@ -164,7 +164,7 @@ priv fn band_schema(about: str) -> str {
 priv fn block_schema() -> str {
     let item = shape_of("", members([("text", r#"{"type":"string"}"#), ("runs", more_runs()), ("level", r#"{"type":"integer","minimum":0,"maximum":8,"description":"0 is the outermost."}"#)]), "")
     shape_of("", members([
-        ("type", choice_of("paragraph: text or runs, style, paragraph_format. heading: text or runs, level. list: items, ordered, start. table: rows, header, widths, column_align, style, caption. image: path, width, height, alt, align, caption, title. quote: text or runs. code: text, language. callout (a shaded box for a key point): text or runs, title. divider and page_break: nothing else. section_break: begins, page (the setup of the pages after it). table_of_contents: title, levels.", ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"])),
+        ("type", choice_of("paragraph: text or runs, style, paragraph_format. heading: text or runs, level. list: items, ordered, start. table: rows, header, widths, column_align, style, caption, banded, keep_together, heights. image: path, width, height, alt, align, caption, title. quote: text or runs. code: text, language. callout (a shaded box for a key point): text or runs, title. divider and page_break: nothing else. section_break: begins, page (the setup of the pages after it). table_of_contents: title, levels.", ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"])),
         ("text", words_schema("Plain text.")),
         ("runs", runs_schema()),
         ("level", r#"{"type":"integer","minimum":1,"maximum":9,"description":"heading: 1 is the highest."}"#),
@@ -175,6 +175,9 @@ priv fn block_schema() -> str {
         ("items", many("list: the items.", "{\"anyOf\":[{\"type\":\"string\"},$item]}")),
         ("rows", many("table: rows of cells. Columns of numbers are aligned right by themselves.", "{\"type\":\"array\",\"items\":${cell_schema()}}")),
         ("header", switch("table: the first row is a heading that repeats on every page. Default: true.")),
+        ("banded", switch("table: every second row has a light fill. Default: true.")),
+        ("keep_together", switch("table: keep all rows on one page, such as lines to sign on. Default: false.")),
+        ("heights", many("table: exact height of each row in points, for forms. 0 lets the text decide, and longer text is cut off.", r#"{"type":"number"}"#)),
         ("widths", many("table: relative column widths. Fitted to the contents by default.", r#"{"type":"number"}"#)),
         ("column_align", many("table: alignment of each column.", align_schema("One per column."))),
         ("caption", words_schema("table, image: a line of text with it.")),

@@ -283,12 +283,24 @@ fn Editor.build_slide(mut ed: Editor, map: std.json.Value, mut a: Args, files: F
         for i in 0..extras.len() {
             let extra = item_of(extras, i)?
             let op = if extra.get_view("op") is .Some(own) { own.as_str() ?? "" } else { "" }
-            if !op.starts_with("add_") || op == "add_slide" { fail error("'add' takes operations such as add_text_box, add_shape, add_picture, add_line, add_table, and add_chart.") }
+            if !is_extra(op) { fail error("'add' takes ${std.text.join(EXTRAS, ", ")}. Use slides_edit for other changes.") }
             ed.on_page(page, op, fields_of(extra), files) catch { office_files.Error { message } => fail error("Item ${i + 1} of 'add' ($op): $message") }
         }
     }
     ed.drop_empty(page)?
     page.id
+}
+
+/// What `add` may do on a new slide: put something on it, and finish what was put there, by its `ref`.
+const EXTRAS: Vec<str> = [
+    "add_text_box", "add_shape", "add_line", "add_picture", "add_table", "add_chart", "add_equation", "add_media", "add_animation", "add_comment",
+    "format_text", "format_shape", "format_chart", "set_table_cells", "merge_table_cells", "set_position", "set_alt_text", "align_shapes",
+    "distribute_shapes", "group_shapes", "order_shape", "connect_line", "set_transition",
+]
+
+fn is_extra(op: str) -> bool {
+    for own in EXTRAS { if own == op { return true } }
+    false
 }
 
 /// Several numbers side by side, each with what it means below.

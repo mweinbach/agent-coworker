@@ -1,0 +1,857 @@
+{
+ "theme": "editorial",
+ "title": "Why small shops stay with their cash register",
+ "footer": "Shop survey 2026 · Example data",
+ "slides": [
+  {
+   "layout": "title",
+   "subtitle": "Survey of 420 shops, spring 2026",
+   "title": "Why small shops stay with their cash register"
+  },
+  {
+   "layout": "title_only",
+   "title": "What keeps shops from changing their register?",
+   "add": [
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 130,
+     "width": 500,
+     "text": [
+      {
+       "text": "Newer systems cost less and do more. Still, most small shops use the register they bought when they opened. We wanted to know why.",
+       "bullet": false,
+       "size": 20,
+       "line_spacing": 1.1,
+       "space_after": 24
+      },
+      {
+       "text": "How old are the systems in use?",
+       "bullet": true,
+       "size": 18,
+       "space_after": 14
+      },
+      {
+       "text": "What do owners fear about a change?",
+       "bullet": true,
+       "size": 18,
+       "space_after": 14
+      },
+      {
+       "text": "Which shops have changed, and what made them?",
+       "bullet": true,
+       "size": 18,
+       "space_after": 14
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 340,
+     "autofit": "none",
+     "ref": "s2_text_box1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 600,
+     "y": 130,
+     "width": 299,
+     "height": 248.8,
+     "text": [
+      {
+       "text": "How we asked",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "420 shops with up to 20 employees",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Phone interviews of 15 minutes, March to May 2026",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Five cities, chosen by size",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Shops that are part of a chain were left out",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s2_shape2"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "They fear a bad week more than an old system",
+   "notes": "This is the slide to keep if there is only time for one.",
+   "add": [
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 122.0,
+     "width": 60,
+     "text": "1",
+     "size": 40,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent1",
+     "height": 58,
+     "autofit": "none",
+     "ref": "s3_text_box1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 131,
+     "y": 128.0,
+     "width": 768,
+     "text": [
+      {
+       "text": "The registers are old and get older",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "The share of systems over six years old rose from 38% to 57% in four years.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 105.33333333333333,
+     "autofit": "none",
+     "ref": "s3_text_box2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 235.33333333333331,
+     "width": 60,
+     "text": "2",
+     "size": 40,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent1",
+     "height": 58,
+     "autofit": "none",
+     "ref": "s3_text_box3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 131,
+     "y": 241.33333333333331,
+     "width": 768,
+     "text": [
+      {
+       "text": "The fear is about the days of the change, not about the price",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "62% name lost sales during the change as the main reason. 21% name the price.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 105.33333333333333,
+     "autofit": "none",
+     "ref": "s3_text_box4"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 348.66666666666663,
+     "width": 60,
+     "text": "3",
+     "size": 40,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent1",
+     "height": 58,
+     "autofit": "none",
+     "ref": "s3_text_box5"
+    },
+    {
+     "op": "add_text_box",
+     "x": 131,
+     "y": 354.66666666666663,
+     "width": 768,
+     "text": [
+      {
+       "text": "Help on site makes the difference",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "Shops with more hours of help on site were open again sooner: after 3 hours with a day of help, after 11 without.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 105.33333333333333,
+     "autofit": "none",
+     "ref": "s3_text_box6"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "More than half of the registers are over six years old",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "line",
+     "series": [
+      {
+       "name": "Over six years old",
+       "values": [
+        0.38,
+        0.43,
+        0.47,
+        0.52,
+        0.57
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 550,
+     "height": 342,
+     "alt_text": "Share of shops with a register over six years old, by year: 38, 43, 47, 52, and 57 percent.",
+     "categories": [
+      "2022",
+      "2023",
+      "2024",
+      "2025",
+      "2026"
+     ],
+     "number_format": "0%",
+     "legend": "none",
+     "ref": "s4_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "series",
+     "series": 1,
+     "line": "accent1",
+     "line_width": 3
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "above",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 0.6555
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 638,
+     "y": 130,
+     "width": 261,
+     "height": 193.28000000000003,
+     "text": [
+      {
+       "text": "What we see",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "The share grows by about five points a year",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Shops replace a register when it breaks, and rarely before",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: shop surveys 2022 to 2026, 400 to 430 shops each year.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Lost sales are the main fear, far ahead of the price",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "bar",
+     "series": [
+      {
+       "name": "Main reason",
+       "values": [
+        0.06,
+        0.11,
+        0.21,
+        0.62
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 550,
+     "height": 342,
+     "alt_text": "Main reason against a change: lost sales 62 percent, price 21, lost data 11, training 6.",
+     "categories": [
+      "Training",
+      "Data gets lost",
+      "Price",
+      "Lost sales"
+     ],
+     "number_format": "0%",
+     "legend": "none",
+     "ref": "s5_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 1,
+     "point": 4,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 0.713
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 638,
+     "y": 130,
+     "width": 261,
+     "height": 221.04000000000002,
+     "text": [
+      {
+       "text": "What we see",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Owners expect to lose two days of sales",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "Shops that changed lost half a day",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "A lower price would reach only one in five",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s5_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: shop survey 2026, 297 shops that do not plan a change. One answer each.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s5_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "An hour of help saves about an hour of closing",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "scatter",
+     "series": [
+      {
+       "name": "Shops",
+       "values": [
+        11,
+        10,
+        9,
+        9,
+        8,
+        8,
+        6.5,
+        7,
+        6,
+        5.5,
+        5,
+        4,
+        3.5,
+        3
+       ],
+       "x": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        6,
+        6,
+        7,
+        8
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 550,
+     "height": 342,
+     "alt_text": "Each dot is a shop. Shops with more hours of help on site were closed for fewer hours, from 11 hours without help to 3 hours with eight.",
+     "x_title": "Hours of help on site",
+     "y_title": "Hours closed",
+     "legend": "none",
+     "ref": "s6_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "series",
+     "series": 1,
+     "line": "accent1",
+     "line_width": 3
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "y_axis",
+     "line": "none",
+     "font": {
+      "size": 12,
+      "color": "accent6 darker 25%"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "y_gridlines",
+     "line": "text1 lighter 80%",
+     "line_width": 0.5
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "series",
+     "series": 1,
+     "marker": "circle",
+     "marker_size": 9,
+     "marker_fill": "accent1",
+     "line": "none"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "trendline",
+     "series": 1,
+     "add": true,
+     "type": "linear",
+     "line": "accent2",
+     "line_width": 2,
+     "dash": "dash"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "x_title",
+     "font": {
+      "size": 12,
+      "bold": false,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "y_title",
+     "font": {
+      "size": 12,
+      "bold": false,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 638,
+     "y": 130,
+     "width": 261,
+     "height": 242.8,
+     "text": [
+      {
+       "text": "What we see",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Without help, shops were closed for 11 hours",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "With a full day of help it was 3 hours",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      },
+      {
+       "text": "This shows a link, not a cause: larger shops also bought more help",
+       "bullet": true,
+       "size": 16,
+       "space_after": 6
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s6_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: follow-up with 14 shops that changed in 2025.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s6_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Three things to do with this",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 132,
+     "width": 266.0,
+     "height": 186,
+     "text": [
+      {
+       "text": "Sell the weekend",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Offer a change from Saturday evening to Monday morning, with someone on site.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s7_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 347.0,
+     "y": 132,
+     "width": 266.0,
+     "height": 186,
+     "text": [
+      {
+       "text": "Promise the sales",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Pay for sales lost after the first half day. In our sample that would have been rare.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s7_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 633.0,
+     "y": 132,
+     "width": 266.0,
+     "height": 186,
+     "text": [
+      {
+       "text": "Ask at six years",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Contact shops before the register breaks. After that they buy what is in stock.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s7_shape3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 350,
+     "width": 838,
+     "text": "Start with the weekend offer. It answers the main fear and needs no new product.",
+     "size": 22,
+     "margins": 0,
+     "height": 70,
+     "autofit": "none",
+     "ref": "s7_text_box4"
+    }
+   ]
+  },
+  {
+   "layout": "two_columns",
+   "left": {
+    "heading": "Solid",
+    "body": [
+     "Age of the systems: same question for five years",
+     "Main fear: a clear gap in all five cities"
+    ]
+   },
+   "right": {
+    "heading": "Open",
+    "body": [
+     "Help on site: only 14 shops",
+     "Shops in the country: not asked",
+     "What owners say they fear may differ from what stops them"
+    ]
+   },
+   "title": "How sure we are"
+  }
+ ]
+}

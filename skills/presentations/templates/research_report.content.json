@@ -1,0 +1,198 @@
+{
+  "title": "Why small shops stay with their cash register",
+  "subtitle": "Survey of 420 shops, spring 2026",
+  "footer": "Shop survey 2026 · Example data",
+  "question": {
+    "title": "What keeps shops from changing their register?",
+    "text": "Newer systems cost less and do more. Still, most small shops use the register they bought when they opened. We wanted to know why.",
+    "parts": [
+      "How old are the systems in use?",
+      "What do owners fear about a change?",
+      "Which shops have changed, and what made them?"
+    ],
+    "method": {
+      "heading": "How we asked",
+      "body": [
+        "420 shops with up to 20 employees",
+        "Phone interviews of 15 minutes, March to May 2026",
+        "Five cities, chosen by size",
+        "Shops that are part of a chain were left out"
+      ]
+    }
+  },
+  "answer": {
+    "title": "They fear a bad week more than an old system",
+    "points": [
+      {
+        "claim": "The registers are old and get older",
+        "proof": "The share of systems over six years old rose from 38% to 57% in four years."
+      },
+      {
+        "claim": "The fear is about the days of the change, not about the price",
+        "proof": "62% name lost sales during the change as the main reason. 21% name the price."
+      },
+      {
+        "claim": "Help on site makes the difference",
+        "proof": "Shops with more hours of help on site were open again sooner: after 3 hours with a day of help, after 11 without."
+      }
+    ],
+    "notes": "This is the slide to keep if there is only time for one."
+  },
+  "findings": [
+    {
+      "title": "More than half of the registers are over six years old",
+      "chart": "line",
+      "categories": [
+        "2022",
+        "2023",
+        "2024",
+        "2025",
+        "2026"
+      ],
+      "series": [
+        {
+          "name": "Over six years old",
+          "values": [
+            0.38,
+            0.43,
+            0.47,
+            0.52,
+            0.57
+          ]
+        }
+      ],
+      "number_format": "0%",
+      "alt_text": "Share of shops with a register over six years old, by year: 38, 43, 47, 52, and 57 percent.",
+      "reading": {
+        "heading": "What we see",
+        "body": [
+          "The share grows by about five points a year",
+          "Shops replace a register when it breaks, and rarely before"
+        ]
+      },
+      "source": "shop surveys 2022 to 2026, 400 to 430 shops each year."
+    },
+    {
+      "title": "Lost sales are the main fear, far ahead of the price",
+      "chart": "bar",
+      "categories": [
+        "Training",
+        "Data gets lost",
+        "Price",
+        "Lost sales"
+      ],
+      "series": [
+        {
+          "name": "Main reason",
+          "values": [
+            0.06,
+            0.11,
+            0.21,
+            0.62
+          ]
+        }
+      ],
+      "strong": 4,
+      "number_format": "0%",
+      "alt_text": "Main reason against a change: lost sales 62 percent, price 21, lost data 11, training 6.",
+      "reading": {
+        "heading": "What we see",
+        "body": [
+          "Owners expect to lose two days of sales",
+          "Shops that changed lost half a day",
+          "A lower price would reach only one in five"
+        ]
+      },
+      "source": "shop survey 2026, 297 shops that do not plan a change. One answer each."
+    },
+    {
+      "title": "An hour of help saves about an hour of closing",
+      "chart": "scatter",
+      "series": [
+        {
+          "name": "Shops",
+          "x": [
+            0,
+            1,
+            1,
+            2,
+            2,
+            3,
+            3,
+            4,
+            4,
+            5,
+            6,
+            6,
+            7,
+            8
+          ],
+          "values": [
+            11,
+            10,
+            9,
+            9,
+            8,
+            8,
+            6.5,
+            7,
+            6,
+            5.5,
+            5,
+            4,
+            3.5,
+            3
+          ]
+        }
+      ],
+      "x_title": "Hours of help on site",
+      "y_title": "Hours closed",
+      "alt_text": "Each dot is a shop. Shops with more hours of help on site were closed for fewer hours, from 11 hours without help to 3 hours with eight.",
+      "reading": {
+        "heading": "What we see",
+        "body": [
+          "Without help, shops were closed for 11 hours",
+          "With a full day of help it was 3 hours",
+          "This shows a link, not a cause: larger shops also bought more help"
+        ]
+      },
+      "source": "follow-up with 14 shops that changed in 2025."
+    }
+  ],
+  "so_what": {
+    "title": "Three things to do with this",
+    "items": [
+      {
+        "heading": "Sell the weekend",
+        "body": "Offer a change from Saturday evening to Monday morning, with someone on site."
+      },
+      {
+        "heading": "Promise the sales",
+        "body": "Pay for sales lost after the first half day. In our sample that would have been rare."
+      },
+      {
+        "heading": "Ask at six years",
+        "body": "Contact shops before the register breaks. After that they buy what is in stock."
+      }
+    ],
+    "first": "Start with the weekend offer. It answers the main fear and needs no new product."
+  },
+  "limits": {
+    "title": "How sure we are",
+    "left": {
+      "heading": "Solid",
+      "items": [
+        "Age of the systems: same question for five years",
+        "Main fear: a clear gap in all five cities"
+      ]
+    },
+    "right": {
+      "heading": "Open",
+      "items": [
+        "Help on site: only 14 shops",
+        "Shops in the country: not asked",
+        "What owners say they fear may differ from what stops them"
+      ]
+    }
+  }
+}

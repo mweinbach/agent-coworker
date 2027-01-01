@@ -1,0 +1,51 @@
+{
+  "title": "Registration for the summer workshop",
+  "intro": "Please fill in this form on your screen, save it, and send it to workshop@example.com by 30 April 2027. Fields with a star are required.",
+  "footer": "Example Studio",
+  "page": "letter",
+  "sections": [
+    {
+      "title": "1. About you",
+      "fields": [
+        [
+          {"name": "first_name", "label": "First name", "kind": "text", "width": 6, "required": true},
+          {"name": "last_name", "label": "Last name", "kind": "text", "width": 6, "required": true}
+        ],
+        [
+          {"name": "email", "label": "Email", "kind": "text", "width": 7, "required": true},
+          {"name": "phone", "label": "Phone", "kind": "text", "width": 5}
+        ],
+        [
+          {"name": "company", "label": "Company or school", "kind": "text", "width": 7},
+          {"name": "country", "label": "Country", "kind": "combo", "width": 5, "options": ["Canada", "Germany", "Japan", "Norway", "United Kingdom", "United States", "Other"]}
+        ]
+      ]
+    },
+    {
+      "title": "2. The workshop",
+      "fields": [
+        {"name": "week", "label": "Which week suits you?", "kind": "radio", "options": ["7 to 11 June", "14 to 18 June", "Both are fine"], "required": true},
+        {"name": "level", "label": "How much experience do you have?", "kind": "radio", "options": ["None", "Some", "A lot"], "required": true},
+        {"name": "goals", "label": "What would you like to learn?", "kind": "multiline", "height": 84}
+      ]
+    },
+    {
+      "title": "3. Food and access",
+      "fields": [
+        {"name": "vegetarian", "label": "I eat vegetarian food", "kind": "checkbox"},
+        {"name": "allergies_yes", "label": "I have allergies (please tell us below)", "kind": "checkbox"},
+        {"name": "needs", "label": "Allergies, or anything that you need from us", "kind": "multiline", "height": 56}
+      ]
+    },
+    {
+      "title": "4. Agreement",
+      "fields": [
+        {"name": "agree", "label": "I agree that Example Studio keeps these details until the workshop is over", "kind": "checkbox", "required": true},
+        [
+          {"name": "signature", "label": "Name, as a signature", "kind": "text", "width": 8, "required": true},
+          {"name": "date", "label": "Date (YYYY-MM-DD)", "kind": "text", "width": 4, "required": true}
+        ]
+      ]
+    }
+  ]
+}

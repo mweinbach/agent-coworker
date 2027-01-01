@@ -45,10 +45,12 @@ fn with_ids(example: str, ids: Vec<(str, str)>) -> str {
 fn run_calls(ctx: tool_core.Context, file: str, ids: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { std.sys.IoError, std.Malformed } {
     let problems = ""
     for line in std.sys.Fs.read_text("../skills/$file")?.split("\n") {
-        let space = line.find(" {") ?? continue
-        let name = line[..space].clone()
+        // Calls inside of a numbered list are indented.
+        let call_line = line.trim_start()
+        let space = call_line.find(" {") ?? continue
+        let name = call_line[..space].clone()
         if !(definitions().any { d => d.name == name }) { continue }
-        let (_, wrong) = result_of(ctx, name, with_ids("${line[space + 1..]}", ids))
+        let (_, wrong) = result_of(ctx, name, with_ids("${call_line[space + 1..]}", ids))
         if !wrong.is_empty() { problems.push("$file: $line\n  $wrong\n") }
     }
     problems

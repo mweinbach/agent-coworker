@@ -22,5 +22,5 @@ Each line is one entry of `slides`. `title`, `notes`, `background`, and `add` wo
 ```
 
 - `left`, `right`, and each of `columns` take text, a list, or an object with `heading` and one of `body`, `table`, `chart`, or `picture`.
-- `add` takes the `add_*` operations of `slides_edit`, without `slide`.
+- `add` takes the `add_*` operations of `slides_edit`, without `slide`. To change what you added, such as the axis of a chart, give it a `ref` and name it as `shape` in an operation such as `format_chart`, `format_shape`, or `set_table_cells` after it. [design.md](design.md) has ready slides made this way.
 - Chart types: column, bar, line, area, pie, doughnut, and scatter. If your tool lists more, [charts.md](charts.md) has an example of each. Use bar for long names, line for time, and pie only for up to five parts of a whole.

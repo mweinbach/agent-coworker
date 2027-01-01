@@ -1,0 +1,321 @@
+[
+ {
+  "name": "first_name",
+  "label": "First name",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   164,
+   303.0,
+   184
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "last_name",
+  "label": "Last name",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   309.0,
+   164,
+   555.0,
+   184
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "email",
+  "label": "Email",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   200,
+   345.0,
+   220
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "phone",
+  "label": "Phone",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   351.0,
+   200,
+   555.0,
+   220
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "company",
+  "label": "Company or school",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   236,
+   345.0,
+   256
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "country",
+  "label": "Country",
+  "page": 1,
+  "kind": "combo",
+  "rect": [
+   351.0,
+   236,
+   555.0,
+   256
+  ],
+  "options": [
+   "Canada",
+   "Germany",
+   "Japan",
+   "Norway",
+   "United Kingdom",
+   "United States",
+   "Other"
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "week",
+  "label": "Which week suits you?",
+  "page": 1,
+  "kind": "radio",
+  "radio_options": [
+   {
+    "value": "7 to 11 June",
+    "page": 1,
+    "rect": [
+     60.0,
+     311,
+     72.0,
+     323
+    ]
+   },
+   {
+    "value": "14 to 18 June",
+    "page": 1,
+    "rect": [
+     228.0,
+     311,
+     240.0,
+     323
+    ]
+   },
+   {
+    "value": "Both are fine",
+    "page": 1,
+    "rect": [
+     396.0,
+     311,
+     408.0,
+     323
+    ]
+   }
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  },
+  "required": true
+ },
+ {
+  "name": "level",
+  "label": "How much experience do you have?",
+  "page": 1,
+  "kind": "radio",
+  "radio_options": [
+   {
+    "value": "None",
+    "page": 1,
+    "rect": [
+     60.0,
+     349,
+     72.0,
+     361
+    ]
+   },
+   {
+    "value": "Some",
+    "page": 1,
+    "rect": [
+     228.0,
+     349,
+     240.0,
+     361
+    ]
+   },
+   {
+    "value": "A lot",
+    "page": 1,
+    "rect": [
+     396.0,
+     349,
+     408.0,
+     361
+    ]
+   }
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  },
+  "required": true
+ },
+ {
+  "name": "goals",
+  "label": "What would you like to learn?",
+  "page": 1,
+  "kind": "multiline",
+  "rect": [
+   57.0,
+   382,
+   555.0,
+   450
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "vegetarian",
+  "label": "I eat vegetarian food",
+  "page": 1,
+  "kind": "checkbox",
+  "rect": [
+   56,
+   490,
+   68,
+   502
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  }
+ },
+ {
+  "name": "allergies_yes",
+  "label": "I have allergies (please tell us below)",
+  "page": 1,
+  "kind": "checkbox",
+  "rect": [
+   56,
+   510,
+   68,
+   522
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  }
+ },
+ {
+  "name": "needs",
+  "label": "Allergies, or anything that you need from us",
+  "page": 1,
+  "kind": "multiline",
+  "rect": [
+   57.0,
+   540,
+   555.0,
+   580
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "agree",
+  "label": "I agree that Example Studio keeps these details until the workshop is over",
+  "page": 1,
+  "kind": "checkbox",
+  "rect": [
+   56,
+   620,
+   68,
+   632
+  ],
+  "required": true,
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  }
+ },
+ {
+  "name": "signature",
+  "label": "Name, as a signature",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   650,
+   387.0,
+   670
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "date",
+  "label": "Date (YYYY-MM-DD)",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   393.0,
+   650,
+   555.0,
+   670
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ }
+]

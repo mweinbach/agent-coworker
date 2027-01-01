@@ -1,0 +1,1533 @@
+{
+ "sheets": [
+  {
+   "name": "Summary",
+   "values": [
+    [
+     "Team budget 2026"
+    ],
+    [
+     "Year",
+     2026,
+     "Months so far",
+     9,
+     "Change the yellow cells. Everything else is calculated."
+    ],
+    [],
+    [
+     "Category",
+     "Plan to date",
+     "Spent",
+     "Left",
+     "Used",
+     "Plan for the year"
+    ],
+    [
+     "Rent",
+     "=SUMIFS(Plan!$B5:$M5,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A5,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B5-C5",
+     "=IF(B5=0,0,C5/B5)",
+     "=Plan!N5"
+    ],
+    [
+     "Salaries",
+     "=SUMIFS(Plan!$B6:$M6,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A6,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B6-C6",
+     "=IF(B6=0,0,C6/B6)",
+     "=Plan!N6"
+    ],
+    [
+     "Software",
+     "=SUMIFS(Plan!$B7:$M7,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A7,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B7-C7",
+     "=IF(B7=0,0,C7/B7)",
+     "=Plan!N7"
+    ],
+    [
+     "Travel",
+     "=SUMIFS(Plan!$B8:$M8,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A8,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B8-C8",
+     "=IF(B8=0,0,C8/B8)",
+     "=Plan!N8"
+    ],
+    [
+     "Marketing",
+     "=SUMIFS(Plan!$B9:$M9,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A9,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B9-C9",
+     "=IF(B9=0,0,C9/B9)",
+     "=Plan!N9"
+    ],
+    [
+     "Office supplies",
+     "=SUMIFS(Plan!$B10:$M10,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A10,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B10-C10",
+     "=IF(B10=0,0,C10/B10)",
+     "=Plan!N10"
+    ],
+    [
+     "Training",
+     "=SUMIFS(Plan!$B11:$M11,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A11,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B11-C11",
+     "=IF(B11=0,0,C11/B11)",
+     "=Plan!N11"
+    ],
+    [
+     "Insurance",
+     "=SUMIFS(Plan!$B12:$M12,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+     "=SUMIFS(Spending[Amount],Spending[Category],$A12,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+     "=B12-C12",
+     "=IF(B12=0,0,C12/B12)",
+     "=Plan!N12"
+    ],
+    [
+     "Total",
+     "=SUM(B5:B12)",
+     "=SUM(C5:C12)",
+     "=SUM(D5:D12)",
+     "=IF(B13=0,0,C13/B13)",
+     "=SUM(F5:F12)"
+    ],
+    [],
+    [],
+    [
+     "Month",
+     "Plan",
+     "Spent"
+    ],
+    [
+     "=DATE($B$2,1,1)",
+     "=INDEX(Plan!$B$13:$M$13,1)",
+     "=IF(1>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A17,Spending[Date],\"<\"&EDATE(A17,1)))"
+    ],
+    [
+     "=DATE($B$2,2,1)",
+     "=INDEX(Plan!$B$13:$M$13,2)",
+     "=IF(2>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A18,Spending[Date],\"<\"&EDATE(A18,1)))"
+    ],
+    [
+     "=DATE($B$2,3,1)",
+     "=INDEX(Plan!$B$13:$M$13,3)",
+     "=IF(3>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A19,Spending[Date],\"<\"&EDATE(A19,1)))"
+    ],
+    [
+     "=DATE($B$2,4,1)",
+     "=INDEX(Plan!$B$13:$M$13,4)",
+     "=IF(4>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A20,Spending[Date],\"<\"&EDATE(A20,1)))"
+    ],
+    [
+     "=DATE($B$2,5,1)",
+     "=INDEX(Plan!$B$13:$M$13,5)",
+     "=IF(5>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A21,Spending[Date],\"<\"&EDATE(A21,1)))"
+    ],
+    [
+     "=DATE($B$2,6,1)",
+     "=INDEX(Plan!$B$13:$M$13,6)",
+     "=IF(6>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A22,Spending[Date],\"<\"&EDATE(A22,1)))"
+    ],
+    [
+     "=DATE($B$2,7,1)",
+     "=INDEX(Plan!$B$13:$M$13,7)",
+     "=IF(7>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A23,Spending[Date],\"<\"&EDATE(A23,1)))"
+    ],
+    [
+     "=DATE($B$2,8,1)",
+     "=INDEX(Plan!$B$13:$M$13,8)",
+     "=IF(8>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A24,Spending[Date],\"<\"&EDATE(A24,1)))"
+    ],
+    [
+     "=DATE($B$2,9,1)",
+     "=INDEX(Plan!$B$13:$M$13,9)",
+     "=IF(9>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A25,Spending[Date],\"<\"&EDATE(A25,1)))"
+    ],
+    [
+     "=DATE($B$2,10,1)",
+     "=INDEX(Plan!$B$13:$M$13,10)",
+     "=IF(10>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A26,Spending[Date],\"<\"&EDATE(A26,1)))"
+    ],
+    [
+     "=DATE($B$2,11,1)",
+     "=INDEX(Plan!$B$13:$M$13,11)",
+     "=IF(11>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A27,Spending[Date],\"<\"&EDATE(A27,1)))"
+    ],
+    [
+     "=DATE($B$2,12,1)",
+     "=INDEX(Plan!$B$13:$M$13,12)",
+     "=IF(12>$D$2,\"\",SUMIFS(Spending[Amount],Spending[Date],\">=\"&A28,Spending[Date],\"<\"&EDATE(A28,1)))"
+    ],
+    [],
+    [
+     "Check: not in the plan",
+     "",
+     "=SUMIFS(Spending[Amount],Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))-C13"
+    ]
+   ]
+  },
+  {
+   "name": "Plan",
+   "values": [
+    [
+     "Plan by month"
+    ],
+    [
+     "Type the plan into the yellow cells. Insert new categories above the total, on this sheet and on Summary."
+    ],
+    [],
+    [
+     "Category",
+     "=DATE(Summary!$B$2,1,1)",
+     "=DATE(Summary!$B$2,2,1)",
+     "=DATE(Summary!$B$2,3,1)",
+     "=DATE(Summary!$B$2,4,1)",
+     "=DATE(Summary!$B$2,5,1)",
+     "=DATE(Summary!$B$2,6,1)",
+     "=DATE(Summary!$B$2,7,1)",
+     "=DATE(Summary!$B$2,8,1)",
+     "=DATE(Summary!$B$2,9,1)",
+     "=DATE(Summary!$B$2,10,1)",
+     "=DATE(Summary!$B$2,11,1)",
+     "=DATE(Summary!$B$2,12,1)",
+     "Year"
+    ],
+    [
+     "Rent",
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     4200,
+     "=SUM(B5:M5)"
+    ],
+    [
+     "Salaries",
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     21500,
+     "=SUM(B6:M6)"
+    ],
+    [
+     "Software",
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     1350,
+     "=SUM(B7:M7)"
+    ],
+    [
+     "Travel",
+     600,
+     600,
+     1800,
+     600,
+     900,
+     1800,
+     300,
+     300,
+     1800,
+     900,
+     900,
+     600,
+     "=SUM(B8:M8)"
+    ],
+    [
+     "Marketing",
+     1500,
+     1500,
+     2500,
+     2500,
+     1500,
+     1500,
+     1000,
+     1000,
+     3000,
+     3000,
+     2000,
+     1000,
+     "=SUM(B9:M9)"
+    ],
+    [
+     "Office supplies",
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     320,
+     "=SUM(B10:M10)"
+    ],
+    [
+     "Training",
+     0,
+     0,
+     1200,
+     0,
+     0,
+     1200,
+     0,
+     0,
+     1200,
+     0,
+     0,
+     1200,
+     "=SUM(B11:M11)"
+    ],
+    [
+     "Insurance",
+     2400,
+     0,
+     0,
+     0,
+     0,
+     0,
+     2400,
+     0,
+     0,
+     0,
+     0,
+     0,
+     "=SUM(B12:M12)"
+    ],
+    [
+     "Total",
+     "=SUM(B5:B12)",
+     "=SUM(C5:C12)",
+     "=SUM(D5:D12)",
+     "=SUM(E5:E12)",
+     "=SUM(F5:F12)",
+     "=SUM(G5:G12)",
+     "=SUM(H5:H12)",
+     "=SUM(I5:I12)",
+     "=SUM(J5:J12)",
+     "=SUM(K5:K12)",
+     "=SUM(L5:L12)",
+     "=SUM(M5:M12)",
+     "=SUM(N5:N12)"
+    ]
+   ]
+  },
+  {
+   "name": "Spending",
+   "values": [
+    [
+     "Date",
+     "Category",
+     "What for",
+     "Amount"
+    ],
+    [
+     "2026-01-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-01-03",
+     "Software",
+     "Design and mail licenses",
+     696.22
+    ],
+    [
+     "2026-01-03",
+     "Office supplies",
+     "Coffee",
+     135.56
+    ],
+    [
+     "2026-01-04",
+     "Travel",
+     "Flights to the fair",
+     293.09
+    ],
+    [
+     "2026-01-05",
+     "Insurance",
+     "Insurance for six months",
+     2400
+    ],
+    [
+     "2026-01-09",
+     "Office supplies",
+     "Paper and toner",
+     107.56
+    ],
+    [
+     "2026-01-15",
+     "Travel",
+     "Hotel, two nights",
+     288.51
+    ],
+    [
+     "2026-01-19",
+     "Software",
+     "Design and mail licenses",
+     609.92
+    ],
+    [
+     "2026-01-20",
+     "Marketing",
+     "Ads",
+     771.0
+    ],
+    [
+     "2026-01-22",
+     "Marketing",
+     "Brochures",
+     937.29
+    ],
+    [
+     "2026-01-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-02-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-02-03",
+     "Travel",
+     "Flights to the fair",
+     292.09
+    ],
+    [
+     "2026-02-12",
+     "Marketing",
+     "Booth at the fair",
+     771.97
+    ],
+    [
+     "2026-02-16",
+     "Office supplies",
+     "Coffee",
+     135.69
+    ],
+    [
+     "2026-02-19",
+     "Software",
+     "Design and mail licenses",
+     756.62
+    ],
+    [
+     "2026-02-19",
+     "Travel",
+     "Flights to the fair",
+     335.93
+    ],
+    [
+     "2026-02-20",
+     "Software",
+     "Design and mail licenses",
+     618.93
+    ],
+    [
+     "2026-02-23",
+     "Marketing",
+     "Brochures",
+     701.49
+    ],
+    [
+     "2026-02-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-02-27",
+     "Office supplies",
+     "Paper and toner",
+     120.69
+    ],
+    [
+     "2026-03-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-03-04",
+     "Software",
+     "Design and mail licenses",
+     673.34
+    ],
+    [
+     "2026-03-04",
+     "Training",
+     "Course for two people",
+     1080.0
+    ],
+    [
+     "2026-03-07",
+     "Travel",
+     "Hotel, two nights",
+     1067.07
+    ],
+    [
+     "2026-03-12",
+     "Software",
+     "Cloud servers",
+     743.17
+    ],
+    [
+     "2026-03-13",
+     "Office supplies",
+     "Coffee",
+     122.81
+    ],
+    [
+     "2026-03-16",
+     "Office supplies",
+     "Paper and toner",
+     135.39
+    ],
+    [
+     "2026-03-17",
+     "Travel",
+     "Hotel, two nights",
+     914.16
+    ],
+    [
+     "2026-03-20",
+     "Marketing",
+     "Booth at the fair",
+     1465.22
+    ],
+    [
+     "2026-03-23",
+     "Marketing",
+     "Ads",
+     1080.78
+    ],
+    [
+     "2026-03-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-04-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-04-05",
+     "Travel",
+     "Hotel, two nights",
+     307.0
+    ],
+    [
+     "2026-04-09",
+     "Marketing",
+     "Booth at the fair",
+     1128.55
+    ],
+    [
+     "2026-04-14",
+     "Software",
+     "Cloud servers",
+     672.36
+    ],
+    [
+     "2026-04-14",
+     "Office supplies",
+     "Coffee",
+     113.69
+    ],
+    [
+     "2026-04-16",
+     "Travel",
+     "Hotel, two nights",
+     286.39
+    ],
+    [
+     "2026-04-17",
+     "Office supplies",
+     "Paper and toner",
+     125.48
+    ],
+    [
+     "2026-04-23",
+     "Software",
+     "Cloud servers",
+     779.05
+    ],
+    [
+     "2026-04-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-04-26",
+     "Marketing",
+     "Booth at the fair",
+     1091.25
+    ],
+    [
+     "2026-05-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-05-06",
+     "Software",
+     "Design and mail licenses",
+     870.46
+    ],
+    [
+     "2026-05-09",
+     "Travel",
+     "Flights to the fair",
+     462.23
+    ],
+    [
+     "2026-05-11",
+     "Marketing",
+     "Ads",
+     693.99
+    ],
+    [
+     "2026-05-12",
+     "Office supplies",
+     "Paper and toner",
+     136.96
+    ],
+    [
+     "2026-05-13",
+     "Software",
+     "Cloud servers",
+     796.49
+    ],
+    [
+     "2026-05-17",
+     "Travel",
+     "Flights to the fair",
+     474.36
+    ],
+    [
+     "2026-05-18",
+     "Office supplies",
+     "Paper and toner",
+     141.2
+    ],
+    [
+     "2026-05-19",
+     "Marketing",
+     "Booth at the fair",
+     682.33
+    ],
+    [
+     "2026-05-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-06-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-06-04",
+     "Software",
+     "Design and mail licenses",
+     606.92
+    ],
+    [
+     "2026-06-05",
+     "Travel",
+     "Hotel, two nights",
+     1036.78
+    ],
+    [
+     "2026-06-05",
+     "Travel",
+     "Train to a customer",
+     1104.79
+    ],
+    [
+     "2026-06-08",
+     "Office supplies",
+     "Coffee",
+     108.65
+    ],
+    [
+     "2026-06-10",
+     "Office supplies",
+     "Coffee",
+     112.76
+    ],
+    [
+     "2026-06-17",
+     "Software",
+     "Cloud servers",
+     704.59
+    ],
+    [
+     "2026-06-19",
+     "Marketing",
+     "Ads",
+     816.24
+    ],
+    [
+     "2026-06-21",
+     "Marketing",
+     "Ads",
+     937.77
+    ],
+    [
+     "2026-06-21",
+     "Training",
+     "Course for two people",
+     1080.0
+    ],
+    [
+     "2026-06-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-07-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-07-04",
+     "Software",
+     "Design and mail licenses",
+     730.99
+    ],
+    [
+     "2026-07-04",
+     "Office supplies",
+     "Coffee",
+     156.31
+    ],
+    [
+     "2026-07-05",
+     "Insurance",
+     "Insurance for six months",
+     2400
+    ],
+    [
+     "2026-07-08",
+     "Marketing",
+     "Brochures",
+     533.46
+    ],
+    [
+     "2026-07-12",
+     "Travel",
+     "Flights to the fair",
+     148.83
+    ],
+    [
+     "2026-07-16",
+     "Software",
+     "Cloud servers",
+     880.87
+    ],
+    [
+     "2026-07-24",
+     "Travel",
+     "Train to a customer",
+     160.34
+    ],
+    [
+     "2026-07-24",
+     "Marketing",
+     "Brochures",
+     500.69
+    ],
+    [
+     "2026-07-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-07-26",
+     "Office supplies",
+     "Coffee",
+     152.93
+    ],
+    [
+     "2026-08-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-08-08",
+     "Travel",
+     "Flights to the fair",
+     198.48
+    ],
+    [
+     "2026-08-08",
+     "Office supplies",
+     "Coffee",
+     129.74
+    ],
+    [
+     "2026-08-14",
+     "Travel",
+     "Flights to the fair",
+     198.67
+    ],
+    [
+     "2026-08-21",
+     "Software",
+     "Design and mail licenses",
+     775.9
+    ],
+    [
+     "2026-08-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-08-25",
+     "Marketing",
+     "Ads",
+     528.47
+    ],
+    [
+     "2026-08-25",
+     "Office supplies",
+     "Coffee",
+     128.43
+    ],
+    [
+     "2026-08-26",
+     "Software",
+     "Cloud servers",
+     745.34
+    ],
+    [
+     "2026-08-27",
+     "Marketing",
+     "Booth at the fair",
+     633.8
+    ],
+    [
+     "2026-09-01",
+     "Rent",
+     "Rent",
+     4200
+    ],
+    [
+     "2026-09-04",
+     "Travel",
+     "Flights to the fair",
+     1189.29
+    ],
+    [
+     "2026-09-08",
+     "Software",
+     "Cloud servers",
+     655.36
+    ],
+    [
+     "2026-09-14",
+     "Marketing",
+     "Brochures",
+     1348.26
+    ],
+    [
+     "2026-09-16",
+     "Training",
+     "Course for two people",
+     1080.0
+    ],
+    [
+     "2026-09-17",
+     "Marketing",
+     "Ads",
+     1749.09
+    ],
+    [
+     "2026-09-21",
+     "Software",
+     "Design and mail licenses",
+     648.75
+    ],
+    [
+     "2026-09-22",
+     "Travel",
+     "Hotel, two nights",
+     1053.28
+    ],
+    [
+     "2026-09-22",
+     "Office supplies",
+     "Coffee",
+     127.73
+    ],
+    [
+     "2026-09-25",
+     "Salaries",
+     "Salaries",
+     21500
+    ],
+    [
+     "2026-09-25",
+     "Office supplies",
+     "Coffee",
+     109.51
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Summary'!A1:F30",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!A:A",
+   "width": 24
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!B:F",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!G:G",
+   "width": 3
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!H:P",
+   "width": 9
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "gridlines": false,
+   "tab_color": "#1F4E5F"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#1F4E5F"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A2:E2",
+   "color": "#5B6472"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B2",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!D2",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B2:D2",
+   "align": "center"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!E2",
+   "indent": 1
+  },
+  {
+   "op": "validation",
+   "range": "'Summary'!D2",
+   "type": "whole",
+   "operator": "between",
+   "value": 1,
+   "value2": 12,
+   "error": "Give a month from 1 to 12."
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A4:F4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B4:F4",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A16:C16",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B16:C16",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A5:F12",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A13:F13",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B5:D13",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!F5:F13",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!E5:E13",
+   "number_format": "0%"
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!D5:D13",
+   "rule": {
+    "type": "cell",
+    "operator": ">",
+    "value": 0
+   },
+   "format": {
+    "color": "#0B6B4F"
+   }
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!D5:D13",
+   "rule": {
+    "type": "cell",
+    "operator": "<",
+    "value": 0
+   },
+   "format": {
+    "color": "#B42318"
+   }
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!E5:E12",
+   "rule": {
+    "type": "data_bar",
+    "color": "#9DBBC6"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A17:C28",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A17:A28",
+   "number_format": "mmm",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B17:C30",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!4:4",
+   "height": 31
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!5:13",
+   "height": 19
+  },
+  {
+   "op": "rows",
+   "rows": "'Summary'!16:28",
+   "height": 19
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A30:C30",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Summary'!C30",
+   "rule": {
+    "type": "formula",
+    "formula": "=ABS($C$30)>0.005"
+   },
+   "format": {
+    "color": "#FFFFFF",
+    "fill": "#B42318"
+   }
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "type": "bar",
+   "title": "Travel, software, and marketing are over the plan",
+   "categories": "'Summary'!$A$5:$A$12",
+   "at": "H4",
+   "width": 460,
+   "height": 202,
+   "series": [
+    {
+     "name": "'Summary'!$D$4",
+     "values": "'Summary'!$D$5:$D$12",
+     "color": "#1F4E5F"
+    }
+   ],
+   "legend": "none",
+   "labels": false,
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Categories",
+   "part": "x_axis",
+   "reversed": true,
+   "tick_labels": "low"
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "type": "column",
+   "title": "Spending by month follows the plan",
+   "categories": "'Summary'!$A$17:$A$28",
+   "at": "H16",
+   "width": 460,
+   "height": 247,
+   "series": [
+    {
+     "name": "'Summary'!$C$16",
+     "values": "'Summary'!$C$17:$C$28",
+     "color": "#7FA6B3"
+    },
+    {
+     "name": "'Summary'!$B$16",
+     "values": "'Summary'!$B$17:$B$28",
+     "color": "#D9822B"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "series",
+   "series": 2,
+   "type": "line",
+   "line_width": 2
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "Months",
+   "part": "x_axis",
+   "number_format": "mmm"
+  },
+  {
+   "op": "freeze",
+   "sheet": "Summary",
+   "rows": 2
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Summary",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A1:N13",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Plan'!A:A",
+   "width": 24
+  },
+  {
+   "op": "columns",
+   "columns": "'Plan'!B:M",
+   "width": 9
+  },
+  {
+   "op": "columns",
+   "columns": "'Plan'!N:N",
+   "width": 11
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Plan",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#1F4E5F"
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A4:N4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!B4:M4",
+   "number_format": "mmm"
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!B4:N4",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A5:N12",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!B5:M12",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!A13:N13",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!B5:N13",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Plan'!N5:N12",
+   "bold": true
+  },
+  {
+   "op": "freeze",
+   "sheet": "Plan",
+   "rows": 4,
+   "columns": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Plan",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N",
+   "repeat_rows": "4:4"
+  },
+  {
+   "op": "format",
+   "range": "'Spending'!A1:D96",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Spending'!A:A",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Spending'!B:B",
+   "width": 24
+  },
+  {
+   "op": "columns",
+   "columns": "'Spending'!C:C",
+   "width": 40
+  },
+  {
+   "op": "columns",
+   "columns": "'Spending'!D:D",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Spending",
+   "gridlines": false
+  },
+  {
+   "op": "add_table",
+   "range": "'Spending'!A1:D96",
+   "name": "Spending",
+   "style": "TableStyleLight1"
+  },
+  {
+   "op": "format",
+   "range": "'Spending'!A1:D1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Spending'!A2:A96",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Spending'!D2:D96",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Spending'!D1",
+   "align": "right"
+  },
+  {
+   "op": "validation",
+   "range": "'Spending'!B2:B96",
+   "type": "list",
+   "list": "=Plan!$A$5:$A$12",
+   "error": "Choose a category from the plan."
+  },
+  {
+   "op": "freeze",
+   "sheet": "Spending",
+   "rows": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Spending",
+   "orientation": "portrait",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N",
+   "repeat_rows": "1:1"
+  },
+  {
+   "op": "document_properties",
+   "title": "Team budget 2026"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "active": true
+  }
+ ]
+}

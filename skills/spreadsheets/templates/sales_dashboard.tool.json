@@ -1,0 +1,2620 @@
+{
+ "sheets": [
+  {
+   "name": "Dashboard",
+   "values": [
+    [
+     "Sales dashboard"
+    ],
+    [
+     "Year",
+     2026,
+     null,
+     "Region",
+     "All",
+     null,
+     "Choose in the yellow cells."
+    ],
+    [],
+    [
+     "Revenue",
+     null,
+     "To the year before",
+     null,
+     "Orders",
+     null,
+     "Average order"
+    ],
+    [
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     null,
+     "=IF(SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE(($B$2-1),1,1),Sales[Date],\"<\"&DATE(($B$2-1)+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))=0,0,A5/SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE(($B$2-1),1,1),Sales[Date],\"<\"&DATE(($B$2-1)+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))-1)",
+     null,
+     "=COUNTIFS(Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     null,
+     "=IF(E5=0,0,A5/E5)"
+    ],
+    [],
+    [
+     "Month",
+     "=$B$2",
+     "=$B$2-1",
+     "Change"
+    ],
+    [
+     "=DATE($B$2,1,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A8,Sales[Date],\"<\"&EDATE(A8,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A8,-12),Sales[Date],\"<\"&EDATE(A8,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B8-C8"
+    ],
+    [
+     "=DATE($B$2,2,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A9,Sales[Date],\"<\"&EDATE(A9,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A9,-12),Sales[Date],\"<\"&EDATE(A9,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B9-C9"
+    ],
+    [
+     "=DATE($B$2,3,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A10,Sales[Date],\"<\"&EDATE(A10,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A10,-12),Sales[Date],\"<\"&EDATE(A10,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B10-C10"
+    ],
+    [
+     "=DATE($B$2,4,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A11,Sales[Date],\"<\"&EDATE(A11,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A11,-12),Sales[Date],\"<\"&EDATE(A11,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B11-C11"
+    ],
+    [
+     "=DATE($B$2,5,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A12,Sales[Date],\"<\"&EDATE(A12,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A12,-12),Sales[Date],\"<\"&EDATE(A12,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B12-C12"
+    ],
+    [
+     "=DATE($B$2,6,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A13,Sales[Date],\"<\"&EDATE(A13,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A13,-12),Sales[Date],\"<\"&EDATE(A13,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B13-C13"
+    ],
+    [
+     "=DATE($B$2,7,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A14,Sales[Date],\"<\"&EDATE(A14,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A14,-12),Sales[Date],\"<\"&EDATE(A14,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B14-C14"
+    ],
+    [
+     "=DATE($B$2,8,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A15,Sales[Date],\"<\"&EDATE(A15,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A15,-12),Sales[Date],\"<\"&EDATE(A15,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B15-C15"
+    ],
+    [
+     "=DATE($B$2,9,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A16,Sales[Date],\"<\"&EDATE(A16,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A16,-12),Sales[Date],\"<\"&EDATE(A16,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B16-C16"
+    ],
+    [
+     "=DATE($B$2,10,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A17,Sales[Date],\"<\"&EDATE(A17,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A17,-12),Sales[Date],\"<\"&EDATE(A17,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B17-C17"
+    ],
+    [
+     "=DATE($B$2,11,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A18,Sales[Date],\"<\"&EDATE(A18,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A18,-12),Sales[Date],\"<\"&EDATE(A18,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B18-C18"
+    ],
+    [
+     "=DATE($B$2,12,1)",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&A19,Sales[Date],\"<\"&EDATE(A19,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&EDATE(A19,-12),Sales[Date],\"<\"&EDATE(A19,-11),Sales[Region],IF($E$2=\"All\",\"*\",$E$2))",
+     "=B19-C19"
+    ],
+    [
+     "Total",
+     "=SUM(B8:B19)",
+     "=SUM(C8:C19)",
+     "=SUM(D8:D19)"
+    ],
+    [],
+    [
+     "Product",
+     "=$B$2",
+     "Share",
+     "Units"
+    ],
+    [
+     "Desk",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A23)",
+     "=IF($A$5=0,0,B23/$A$5)",
+     "=SUMIFS(Sales[Units],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A23)"
+    ],
+    [
+     "Chair",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A24)",
+     "=IF($A$5=0,0,B24/$A$5)",
+     "=SUMIFS(Sales[Units],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A24)"
+    ],
+    [
+     "Lamp",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A25)",
+     "=IF($A$5=0,0,B25/$A$5)",
+     "=SUMIFS(Sales[Units],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A25)"
+    ],
+    [
+     "Shelf",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A26)",
+     "=IF($A$5=0,0,B26/$A$5)",
+     "=SUMIFS(Sales[Units],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A26)"
+    ],
+    [
+     "Cabinet",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A27)",
+     "=IF($A$5=0,0,B27/$A$5)",
+     "=SUMIFS(Sales[Units],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],IF($E$2=\"All\",\"*\",$E$2),Sales[Product],$A27)"
+    ],
+    [],
+    [
+     "Region",
+     "=$B$2",
+     "Share",
+     "Orders"
+    ],
+    [
+     "North",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A30)",
+     "=IF(SUM($B$30:$B$33)=0,0,B30/SUM($B$30:$B$33))",
+     "=COUNTIFS(Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A30)"
+    ],
+    [
+     "South",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A31)",
+     "=IF(SUM($B$30:$B$33)=0,0,B31/SUM($B$30:$B$33))",
+     "=COUNTIFS(Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A31)"
+    ],
+    [
+     "East",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A32)",
+     "=IF(SUM($B$30:$B$33)=0,0,B32/SUM($B$30:$B$33))",
+     "=COUNTIFS(Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A32)"
+    ],
+    [
+     "West",
+     "=SUMIFS(Sales[Revenue],Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A33)",
+     "=IF(SUM($B$30:$B$33)=0,0,B33/SUM($B$30:$B$33))",
+     "=COUNTIFS(Sales[Date],\">=\"&DATE($B$2,1,1),Sales[Date],\"<\"&DATE($B$2+1,1,1),Sales[Region],$A33)"
+    ]
+   ]
+  },
+  {
+   "name": "Pivot",
+   "values": [
+    [
+     "Explore"
+    ],
+    [
+     "After new rows on Sales: Data > Refresh All. Drag fields to see other views."
+    ]
+   ]
+  },
+  {
+   "name": "Sales",
+   "values": [
+    [
+     "Date",
+     "Region",
+     "Product",
+     "Units",
+     "Price",
+     "Revenue"
+    ],
+    [
+     "2025-01-03",
+     "North",
+     "Chair",
+     2,
+     180,
+     "=D2*E2"
+    ],
+    [
+     "2025-01-03",
+     "East",
+     "Shelf",
+     2,
+     140,
+     "=D3*E3"
+    ],
+    [
+     "2025-01-07",
+     "South",
+     "Shelf",
+     5,
+     140,
+     "=D4*E4"
+    ],
+    [
+     "2025-01-15",
+     "East",
+     "Chair",
+     5,
+     180,
+     "=D5*E5"
+    ],
+    [
+     "2025-01-20",
+     "West",
+     "Chair",
+     5,
+     180,
+     "=D6*E6"
+    ],
+    [
+     "2025-01-20",
+     "North",
+     "Shelf",
+     2,
+     140,
+     "=D7*E7"
+    ],
+    [
+     "2025-01-25",
+     "South",
+     "Chair",
+     15,
+     180,
+     "=D8*E8"
+    ],
+    [
+     "2025-02-03",
+     "North",
+     "Chair",
+     2,
+     180,
+     "=D9*E9"
+    ],
+    [
+     "2025-02-04",
+     "North",
+     "Chair",
+     12,
+     180,
+     "=D10*E10"
+    ],
+    [
+     "2025-02-08",
+     "East",
+     "Chair",
+     8,
+     180,
+     "=D11*E11"
+    ],
+    [
+     "2025-02-09",
+     "East",
+     "Chair",
+     12,
+     180,
+     "=D12*E12"
+    ],
+    [
+     "2025-02-16",
+     "South",
+     "Lamp",
+     2,
+     60,
+     "=D13*E13"
+    ],
+    [
+     "2025-02-19",
+     "West",
+     "Chair",
+     6,
+     180,
+     "=D14*E14"
+    ],
+    [
+     "2025-02-27",
+     "West",
+     "Cabinet",
+     4,
+     310,
+     "=D15*E15"
+    ],
+    [
+     "2025-03-01",
+     "South",
+     "Chair",
+     12,
+     180,
+     "=D16*E16"
+    ],
+    [
+     "2025-03-07",
+     "West",
+     "Desk",
+     2,
+     420,
+     "=D17*E17"
+    ],
+    [
+     "2025-03-07",
+     "North",
+     "Chair",
+     2,
+     180,
+     "=D18*E18"
+    ],
+    [
+     "2025-03-08",
+     "West",
+     "Desk",
+     4,
+     420,
+     "=D19*E19"
+    ],
+    [
+     "2025-03-13",
+     "South",
+     "Cabinet",
+     12,
+     310,
+     "=D20*E20"
+    ],
+    [
+     "2025-03-14",
+     "West",
+     "Shelf",
+     12,
+     140,
+     "=D21*E21"
+    ],
+    [
+     "2025-03-16",
+     "North",
+     "Chair",
+     5,
+     180,
+     "=D22*E22"
+    ],
+    [
+     "2025-03-17",
+     "East",
+     "Desk",
+     6,
+     420,
+     "=D23*E23"
+    ],
+    [
+     "2025-03-25",
+     "North",
+     "Lamp",
+     8,
+     60,
+     "=D24*E24"
+    ],
+    [
+     "2025-04-06",
+     "West",
+     "Desk",
+     12,
+     420,
+     "=D25*E25"
+    ],
+    [
+     "2025-04-07",
+     "South",
+     "Desk",
+     6,
+     420,
+     "=D26*E26"
+    ],
+    [
+     "2025-04-15",
+     "North",
+     "Desk",
+     8,
+     420,
+     "=D27*E27"
+    ],
+    [
+     "2025-04-19",
+     "West",
+     "Lamp",
+     4,
+     60,
+     "=D28*E28"
+    ],
+    [
+     "2025-04-20",
+     "North",
+     "Chair",
+     15,
+     180,
+     "=D29*E29"
+    ],
+    [
+     "2025-04-26",
+     "North",
+     "Cabinet",
+     8,
+     310,
+     "=D30*E30"
+    ],
+    [
+     "2025-04-27",
+     "North",
+     "Lamp",
+     8,
+     60,
+     "=D31*E31"
+    ],
+    [
+     "2025-05-02",
+     "South",
+     "Desk",
+     8,
+     420,
+     "=D32*E32"
+    ],
+    [
+     "2025-05-05",
+     "West",
+     "Desk",
+     8,
+     420,
+     "=D33*E33"
+    ],
+    [
+     "2025-05-08",
+     "West",
+     "Shelf",
+     6,
+     140,
+     "=D34*E34"
+    ],
+    [
+     "2025-05-09",
+     "North",
+     "Lamp",
+     12,
+     60,
+     "=D35*E35"
+    ],
+    [
+     "2025-05-16",
+     "East",
+     "Chair",
+     4,
+     180,
+     "=D36*E36"
+    ],
+    [
+     "2025-05-18",
+     "North",
+     "Lamp",
+     6,
+     60,
+     "=D37*E37"
+    ],
+    [
+     "2025-05-27",
+     "North",
+     "Lamp",
+     5,
+     60,
+     "=D38*E38"
+    ],
+    [
+     "2025-06-05",
+     "West",
+     "Cabinet",
+     6,
+     310,
+     "=D39*E39"
+    ],
+    [
+     "2025-06-07",
+     "North",
+     "Cabinet",
+     2,
+     310,
+     "=D40*E40"
+    ],
+    [
+     "2025-06-08",
+     "North",
+     "Chair",
+     2,
+     180,
+     "=D41*E41"
+    ],
+    [
+     "2025-06-10",
+     "West",
+     "Lamp",
+     5,
+     60,
+     "=D42*E42"
+    ],
+    [
+     "2025-06-15",
+     "North",
+     "Desk",
+     10,
+     420,
+     "=D43*E43"
+    ],
+    [
+     "2025-06-17",
+     "North",
+     "Chair",
+     5,
+     180,
+     "=D44*E44"
+    ],
+    [
+     "2025-06-20",
+     "South",
+     "Lamp",
+     4,
+     60,
+     "=D45*E45"
+    ],
+    [
+     "2025-07-01",
+     "East",
+     "Cabinet",
+     4,
+     310,
+     "=D46*E46"
+    ],
+    [
+     "2025-07-11",
+     "South",
+     "Shelf",
+     5,
+     140,
+     "=D47*E47"
+    ],
+    [
+     "2025-07-12",
+     "West",
+     "Cabinet",
+     4,
+     310,
+     "=D48*E48"
+    ],
+    [
+     "2025-07-16",
+     "East",
+     "Cabinet",
+     10,
+     310,
+     "=D49*E49"
+    ],
+    [
+     "2025-07-18",
+     "West",
+     "Desk",
+     10,
+     420,
+     "=D50*E50"
+    ],
+    [
+     "2025-07-19",
+     "East",
+     "Lamp",
+     5,
+     60,
+     "=D51*E51"
+    ],
+    [
+     "2025-07-24",
+     "East",
+     "Cabinet",
+     5,
+     310,
+     "=D52*E52"
+    ],
+    [
+     "2025-08-03",
+     "South",
+     "Shelf",
+     2,
+     140,
+     "=D53*E53"
+    ],
+    [
+     "2025-08-16",
+     "West",
+     "Desk",
+     2,
+     420,
+     "=D54*E54"
+    ],
+    [
+     "2025-08-19",
+     "East",
+     "Chair",
+     2,
+     180,
+     "=D55*E55"
+    ],
+    [
+     "2025-08-19",
+     "South",
+     "Shelf",
+     15,
+     140,
+     "=D56*E56"
+    ],
+    [
+     "2025-08-21",
+     "East",
+     "Desk",
+     4,
+     420,
+     "=D57*E57"
+    ],
+    [
+     "2025-08-24",
+     "West",
+     "Shelf",
+     10,
+     140,
+     "=D58*E58"
+    ],
+    [
+     "2025-08-28",
+     "East",
+     "Cabinet",
+     12,
+     310,
+     "=D59*E59"
+    ],
+    [
+     "2025-09-01",
+     "North",
+     "Desk",
+     6,
+     420,
+     "=D60*E60"
+    ],
+    [
+     "2025-09-06",
+     "East",
+     "Desk",
+     10,
+     420,
+     "=D61*E61"
+    ],
+    [
+     "2025-09-07",
+     "West",
+     "Shelf",
+     6,
+     140,
+     "=D62*E62"
+    ],
+    [
+     "2025-09-08",
+     "East",
+     "Chair",
+     10,
+     180,
+     "=D63*E63"
+    ],
+    [
+     "2025-09-10",
+     "North",
+     "Desk",
+     5,
+     420,
+     "=D64*E64"
+    ],
+    [
+     "2025-09-11",
+     "South",
+     "Lamp",
+     6,
+     60,
+     "=D65*E65"
+    ],
+    [
+     "2025-09-21",
+     "South",
+     "Chair",
+     12,
+     180,
+     "=D66*E66"
+    ],
+    [
+     "2025-09-25",
+     "West",
+     "Desk",
+     15,
+     420,
+     "=D67*E67"
+    ],
+    [
+     "2025-09-27",
+     "North",
+     "Chair",
+     2,
+     180,
+     "=D68*E68"
+    ],
+    [
+     "2025-10-02",
+     "North",
+     "Desk",
+     4,
+     420,
+     "=D69*E69"
+    ],
+    [
+     "2025-10-07",
+     "North",
+     "Chair",
+     12,
+     180,
+     "=D70*E70"
+    ],
+    [
+     "2025-10-09",
+     "East",
+     "Cabinet",
+     5,
+     310,
+     "=D71*E71"
+    ],
+    [
+     "2025-10-09",
+     "North",
+     "Shelf",
+     2,
+     140,
+     "=D72*E72"
+    ],
+    [
+     "2025-10-12",
+     "East",
+     "Chair",
+     8,
+     180,
+     "=D73*E73"
+    ],
+    [
+     "2025-10-20",
+     "East",
+     "Shelf",
+     15,
+     140,
+     "=D74*E74"
+    ],
+    [
+     "2025-10-21",
+     "East",
+     "Chair",
+     5,
+     180,
+     "=D75*E75"
+    ],
+    [
+     "2025-10-22",
+     "South",
+     "Chair",
+     10,
+     180,
+     "=D76*E76"
+    ],
+    [
+     "2025-10-25",
+     "South",
+     "Desk",
+     8,
+     420,
+     "=D77*E77"
+    ],
+    [
+     "2025-11-01",
+     "South",
+     "Desk",
+     12,
+     420,
+     "=D78*E78"
+    ],
+    [
+     "2025-11-07",
+     "West",
+     "Lamp",
+     15,
+     60,
+     "=D79*E79"
+    ],
+    [
+     "2025-11-08",
+     "South",
+     "Desk",
+     8,
+     420,
+     "=D80*E80"
+    ],
+    [
+     "2025-11-08",
+     "South",
+     "Shelf",
+     4,
+     140,
+     "=D81*E81"
+    ],
+    [
+     "2025-11-13",
+     "South",
+     "Cabinet",
+     5,
+     310,
+     "=D82*E82"
+    ],
+    [
+     "2025-11-17",
+     "West",
+     "Chair",
+     5,
+     180,
+     "=D83*E83"
+    ],
+    [
+     "2025-11-17",
+     "South",
+     "Lamp",
+     10,
+     60,
+     "=D84*E84"
+    ],
+    [
+     "2025-11-21",
+     "South",
+     "Lamp",
+     10,
+     60,
+     "=D85*E85"
+    ],
+    [
+     "2025-11-25",
+     "North",
+     "Lamp",
+     15,
+     60,
+     "=D86*E86"
+    ],
+    [
+     "2025-12-03",
+     "North",
+     "Cabinet",
+     8,
+     310,
+     "=D87*E87"
+    ],
+    [
+     "2025-12-07",
+     "South",
+     "Lamp",
+     4,
+     60,
+     "=D88*E88"
+    ],
+    [
+     "2025-12-11",
+     "South",
+     "Shelf",
+     8,
+     140,
+     "=D89*E89"
+    ],
+    [
+     "2025-12-12",
+     "West",
+     "Shelf",
+     4,
+     140,
+     "=D90*E90"
+    ],
+    [
+     "2025-12-14",
+     "North",
+     "Chair",
+     8,
+     180,
+     "=D91*E91"
+    ],
+    [
+     "2025-12-21",
+     "East",
+     "Shelf",
+     4,
+     140,
+     "=D92*E92"
+    ],
+    [
+     "2025-12-26",
+     "South",
+     "Desk",
+     4,
+     420,
+     "=D93*E93"
+    ],
+    [
+     "2026-01-06",
+     "West",
+     "Lamp",
+     8,
+     62,
+     "=D94*E94"
+    ],
+    [
+     "2026-01-16",
+     "East",
+     "Cabinet",
+     5,
+     322,
+     "=D95*E95"
+    ],
+    [
+     "2026-01-17",
+     "West",
+     "Cabinet",
+     15,
+     322,
+     "=D96*E96"
+    ],
+    [
+     "2026-01-18",
+     "South",
+     "Desk",
+     10,
+     437,
+     "=D97*E97"
+    ],
+    [
+     "2026-01-18",
+     "West",
+     "Chair",
+     8,
+     187,
+     "=D98*E98"
+    ],
+    [
+     "2026-01-18",
+     "North",
+     "Desk",
+     8,
+     437,
+     "=D99*E99"
+    ],
+    [
+     "2026-01-23",
+     "West",
+     "Chair",
+     4,
+     187,
+     "=D100*E100"
+    ],
+    [
+     "2026-01-28",
+     "North",
+     "Chair",
+     6,
+     187,
+     "=D101*E101"
+    ],
+    [
+     "2026-02-01",
+     "South",
+     "Lamp",
+     2,
+     62,
+     "=D102*E102"
+    ],
+    [
+     "2026-02-01",
+     "North",
+     "Chair",
+     8,
+     187,
+     "=D103*E103"
+    ],
+    [
+     "2026-02-03",
+     "South",
+     "Shelf",
+     15,
+     146,
+     "=D104*E104"
+    ],
+    [
+     "2026-02-11",
+     "North",
+     "Chair",
+     12,
+     187,
+     "=D105*E105"
+    ],
+    [
+     "2026-02-13",
+     "South",
+     "Cabinet",
+     8,
+     322,
+     "=D106*E106"
+    ],
+    [
+     "2026-02-16",
+     "West",
+     "Cabinet",
+     10,
+     322,
+     "=D107*E107"
+    ],
+    [
+     "2026-02-18",
+     "East",
+     "Desk",
+     4,
+     437,
+     "=D108*E108"
+    ],
+    [
+     "2026-02-26",
+     "South",
+     "Chair",
+     4,
+     187,
+     "=D109*E109"
+    ],
+    [
+     "2026-03-01",
+     "North",
+     "Shelf",
+     2,
+     146,
+     "=D110*E110"
+    ],
+    [
+     "2026-03-04",
+     "North",
+     "Shelf",
+     8,
+     146,
+     "=D111*E111"
+    ],
+    [
+     "2026-03-11",
+     "West",
+     "Chair",
+     6,
+     187,
+     "=D112*E112"
+    ],
+    [
+     "2026-03-14",
+     "East",
+     "Shelf",
+     2,
+     146,
+     "=D113*E113"
+    ],
+    [
+     "2026-03-17",
+     "South",
+     "Chair",
+     5,
+     187,
+     "=D114*E114"
+    ],
+    [
+     "2026-03-18",
+     "South",
+     "Cabinet",
+     6,
+     322,
+     "=D115*E115"
+    ],
+    [
+     "2026-03-20",
+     "North",
+     "Chair",
+     15,
+     187,
+     "=D116*E116"
+    ],
+    [
+     "2026-03-20",
+     "South",
+     "Cabinet",
+     5,
+     322,
+     "=D117*E117"
+    ],
+    [
+     "2026-03-22",
+     "North",
+     "Chair",
+     8,
+     187,
+     "=D118*E118"
+    ],
+    [
+     "2026-03-26",
+     "North",
+     "Shelf",
+     10,
+     146,
+     "=D119*E119"
+    ],
+    [
+     "2026-04-03",
+     "West",
+     "Desk",
+     8,
+     437,
+     "=D120*E120"
+    ],
+    [
+     "2026-04-04",
+     "North",
+     "Cabinet",
+     5,
+     322,
+     "=D121*E121"
+    ],
+    [
+     "2026-04-07",
+     "South",
+     "Shelf",
+     4,
+     146,
+     "=D122*E122"
+    ],
+    [
+     "2026-04-12",
+     "North",
+     "Lamp",
+     10,
+     62,
+     "=D123*E123"
+    ],
+    [
+     "2026-04-14",
+     "South",
+     "Chair",
+     5,
+     187,
+     "=D124*E124"
+    ],
+    [
+     "2026-04-25",
+     "North",
+     "Chair",
+     10,
+     187,
+     "=D125*E125"
+    ],
+    [
+     "2026-04-25",
+     "South",
+     "Desk",
+     15,
+     437,
+     "=D126*E126"
+    ],
+    [
+     "2026-04-26",
+     "North",
+     "Lamp",
+     2,
+     62,
+     "=D127*E127"
+    ],
+    [
+     "2026-05-06",
+     "South",
+     "Desk",
+     4,
+     437,
+     "=D128*E128"
+    ],
+    [
+     "2026-05-07",
+     "North",
+     "Desk",
+     5,
+     437,
+     "=D129*E129"
+    ],
+    [
+     "2026-05-07",
+     "South",
+     "Chair",
+     10,
+     187,
+     "=D130*E130"
+    ],
+    [
+     "2026-05-13",
+     "North",
+     "Desk",
+     15,
+     437,
+     "=D131*E131"
+    ],
+    [
+     "2026-05-22",
+     "West",
+     "Cabinet",
+     4,
+     322,
+     "=D132*E132"
+    ],
+    [
+     "2026-05-22",
+     "East",
+     "Desk",
+     15,
+     437,
+     "=D133*E133"
+    ],
+    [
+     "2026-05-24",
+     "North",
+     "Chair",
+     10,
+     187,
+     "=D134*E134"
+    ],
+    [
+     "2026-05-28",
+     "North",
+     "Shelf",
+     6,
+     146,
+     "=D135*E135"
+    ],
+    [
+     "2026-06-03",
+     "South",
+     "Desk",
+     12,
+     437,
+     "=D136*E136"
+    ],
+    [
+     "2026-06-04",
+     "West",
+     "Chair",
+     5,
+     187,
+     "=D137*E137"
+    ],
+    [
+     "2026-06-11",
+     "West",
+     "Chair",
+     10,
+     187,
+     "=D138*E138"
+    ],
+    [
+     "2026-06-11",
+     "East",
+     "Desk",
+     8,
+     437,
+     "=D139*E139"
+    ],
+    [
+     "2026-06-12",
+     "South",
+     "Desk",
+     2,
+     437,
+     "=D140*E140"
+    ],
+    [
+     "2026-06-13",
+     "West",
+     "Shelf",
+     6,
+     146,
+     "=D141*E141"
+    ],
+    [
+     "2026-06-19",
+     "East",
+     "Desk",
+     10,
+     437,
+     "=D142*E142"
+    ],
+    [
+     "2026-06-22",
+     "North",
+     "Cabinet",
+     8,
+     322,
+     "=D143*E143"
+    ],
+    [
+     "2026-07-04",
+     "West",
+     "Lamp",
+     15,
+     62,
+     "=D144*E144"
+    ],
+    [
+     "2026-07-08",
+     "North",
+     "Desk",
+     8,
+     437,
+     "=D145*E145"
+    ],
+    [
+     "2026-07-09",
+     "East",
+     "Desk",
+     8,
+     437,
+     "=D146*E146"
+    ],
+    [
+     "2026-07-16",
+     "South",
+     "Chair",
+     6,
+     187,
+     "=D147*E147"
+    ],
+    [
+     "2026-07-18",
+     "North",
+     "Chair",
+     12,
+     187,
+     "=D148*E148"
+    ],
+    [
+     "2026-07-19",
+     "South",
+     "Lamp",
+     5,
+     62,
+     "=D149*E149"
+    ],
+    [
+     "2026-07-19",
+     "East",
+     "Shelf",
+     2,
+     146,
+     "=D150*E150"
+    ],
+    [
+     "2026-07-25",
+     "South",
+     "Chair",
+     6,
+     187,
+     "=D151*E151"
+    ],
+    [
+     "2026-08-10",
+     "South",
+     "Chair",
+     12,
+     187,
+     "=D152*E152"
+    ],
+    [
+     "2026-08-10",
+     "East",
+     "Chair",
+     15,
+     187,
+     "=D153*E153"
+    ],
+    [
+     "2026-08-10",
+     "East",
+     "Lamp",
+     8,
+     62,
+     "=D154*E154"
+    ],
+    [
+     "2026-08-13",
+     "South",
+     "Cabinet",
+     15,
+     322,
+     "=D155*E155"
+    ],
+    [
+     "2026-08-18",
+     "West",
+     "Cabinet",
+     2,
+     322,
+     "=D156*E156"
+    ],
+    [
+     "2026-08-19",
+     "North",
+     "Shelf",
+     2,
+     146,
+     "=D157*E157"
+    ],
+    [
+     "2026-08-20",
+     "West",
+     "Desk",
+     2,
+     437,
+     "=D158*E158"
+    ],
+    [
+     "2026-08-22",
+     "East",
+     "Chair",
+     12,
+     187,
+     "=D159*E159"
+    ],
+    [
+     "2026-09-02",
+     "North",
+     "Shelf",
+     4,
+     146,
+     "=D160*E160"
+    ],
+    [
+     "2026-09-04",
+     "North",
+     "Chair",
+     6,
+     187,
+     "=D161*E161"
+    ],
+    [
+     "2026-09-05",
+     "West",
+     "Chair",
+     4,
+     187,
+     "=D162*E162"
+    ],
+    [
+     "2026-09-11",
+     "East",
+     "Shelf",
+     4,
+     146,
+     "=D163*E163"
+    ],
+    [
+     "2026-09-13",
+     "North",
+     "Chair",
+     2,
+     187,
+     "=D164*E164"
+    ],
+    [
+     "2026-09-14",
+     "South",
+     "Desk",
+     15,
+     437,
+     "=D165*E165"
+    ],
+    [
+     "2026-09-15",
+     "West",
+     "Shelf",
+     5,
+     146,
+     "=D166*E166"
+    ],
+    [
+     "2026-09-20",
+     "West",
+     "Shelf",
+     4,
+     146,
+     "=D167*E167"
+    ],
+    [
+     "2026-09-22",
+     "East",
+     "Lamp",
+     12,
+     62,
+     "=D168*E168"
+    ],
+    [
+     "2026-09-24",
+     "West",
+     "Desk",
+     15,
+     437,
+     "=D169*E169"
+    ],
+    [
+     "2026-10-07",
+     "East",
+     "Shelf",
+     6,
+     146,
+     "=D170*E170"
+    ],
+    [
+     "2026-10-07",
+     "South",
+     "Lamp",
+     2,
+     62,
+     "=D171*E171"
+    ],
+    [
+     "2026-10-08",
+     "West",
+     "Shelf",
+     15,
+     146,
+     "=D172*E172"
+    ],
+    [
+     "2026-10-08",
+     "North",
+     "Desk",
+     8,
+     437,
+     "=D173*E173"
+    ],
+    [
+     "2026-10-09",
+     "East",
+     "Desk",
+     12,
+     437,
+     "=D174*E174"
+    ],
+    [
+     "2026-10-12",
+     "South",
+     "Lamp",
+     15,
+     62,
+     "=D175*E175"
+    ],
+    [
+     "2026-10-22",
+     "North",
+     "Desk",
+     5,
+     437,
+     "=D176*E176"
+    ],
+    [
+     "2026-10-24",
+     "North",
+     "Lamp",
+     6,
+     62,
+     "=D177*E177"
+    ],
+    [
+     "2026-10-26",
+     "North",
+     "Cabinet",
+     10,
+     322,
+     "=D178*E178"
+    ],
+    [
+     "2026-10-27",
+     "South",
+     "Shelf",
+     5,
+     146,
+     "=D179*E179"
+    ],
+    [
+     "2026-11-03",
+     "West",
+     "Cabinet",
+     4,
+     322,
+     "=D180*E180"
+    ],
+    [
+     "2026-11-03",
+     "West",
+     "Desk",
+     12,
+     437,
+     "=D181*E181"
+    ],
+    [
+     "2026-11-03",
+     "North",
+     "Shelf",
+     8,
+     146,
+     "=D182*E182"
+    ],
+    [
+     "2026-11-04",
+     "South",
+     "Chair",
+     15,
+     187,
+     "=D183*E183"
+    ],
+    [
+     "2026-11-11",
+     "South",
+     "Desk",
+     15,
+     437,
+     "=D184*E184"
+    ],
+    [
+     "2026-11-13",
+     "South",
+     "Shelf",
+     5,
+     146,
+     "=D185*E185"
+    ],
+    [
+     "2026-11-20",
+     "South",
+     "Lamp",
+     10,
+     62,
+     "=D186*E186"
+    ],
+    [
+     "2026-11-22",
+     "East",
+     "Chair",
+     15,
+     187,
+     "=D187*E187"
+    ],
+    [
+     "2026-11-27",
+     "South",
+     "Cabinet",
+     6,
+     322,
+     "=D188*E188"
+    ],
+    [
+     "2026-11-27",
+     "North",
+     "Shelf",
+     5,
+     146,
+     "=D189*E189"
+    ],
+    [
+     "2026-12-01",
+     "North",
+     "Cabinet",
+     10,
+     322,
+     "=D190*E190"
+    ],
+    [
+     "2026-12-03",
+     "North",
+     "Lamp",
+     8,
+     62,
+     "=D191*E191"
+    ],
+    [
+     "2026-12-10",
+     "South",
+     "Shelf",
+     15,
+     146,
+     "=D192*E192"
+    ],
+    [
+     "2026-12-11",
+     "South",
+     "Shelf",
+     8,
+     146,
+     "=D193*E193"
+    ],
+    [
+     "2026-12-22",
+     "West",
+     "Desk",
+     10,
+     437,
+     "=D194*E194"
+    ],
+    [
+     "2026-12-22",
+     "East",
+     "Cabinet",
+     8,
+     322,
+     "=D195*E195"
+    ],
+    [
+     "2026-12-23",
+     "South",
+     "Desk",
+     15,
+     437,
+     "=D196*E196"
+    ],
+    [
+     "2026-12-24",
+     "North",
+     "Chair",
+     6,
+     187,
+     "=D197*E197"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Dashboard'!A1:G33",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Dashboard'!A:A",
+   "width": 18
+  },
+  {
+   "op": "columns",
+   "columns": "'Dashboard'!B:D",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Dashboard'!E:N",
+   "width": 11
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Dashboard",
+   "gridlines": false,
+   "tab_color": "#5B3A8C"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#5B3A8C"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A2:G2",
+   "color": "#5B6472"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B2",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B2",
+   "align": "center",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!E2",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!E2",
+   "align": "center",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!D2",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!G2",
+   "indent": 1
+  },
+  {
+   "op": "validation",
+   "range": "'Dashboard'!B2",
+   "type": "list",
+   "list": [
+    "2025",
+    "2026"
+   ],
+   "error": "Choose a year from the list."
+  },
+  {
+   "op": "validation",
+   "range": "'Dashboard'!E2",
+   "type": "list",
+   "list": [
+    "All",
+    "North",
+    "South",
+    "East",
+    "West"
+   ],
+   "error": "Choose a region from the list."
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!A4:B4"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A4:B4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!A5:B5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A5:B5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#5B3A8C",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!C4:D4"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!C4:D4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!C5:D5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!C5:D5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#5B3A8C",
+   "number_format": "+0%;[Red]-0%;0%"
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!E4:F4"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!E4:F4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!E5:F5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!E5:F5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#5B3A8C",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!5:5",
+   "height": 30
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!G4:H4"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!G4:H4",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 9,
+   "color": "#5B6472"
+  },
+  {
+   "op": "merge",
+   "range": "'Dashboard'!G5:H5"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!G5:H5",
+   "fill": "#F3F5F8",
+   "align": "left",
+   "indent": 1,
+   "valign": "center",
+   "size": 18,
+   "bold": true,
+   "color": "#5B3A8C",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!4:4",
+   "height": 20
+  },
+  {
+   "op": "rows",
+   "rows": "'Dashboard'!5:5",
+   "height": 30
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A7:D7",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#5B3A8C",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B7:D7",
+   "align": "right",
+   "number_format": "0"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A8:D20",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A22:D22",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#5B3A8C",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B22:D22",
+   "align": "right",
+   "number_format": "0"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A23:D27",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A29:D29",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#5B3A8C",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B29:D29",
+   "align": "right",
+   "number_format": "0"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A30:D33",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A8:A19",
+   "number_format": "mmm",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B8:D20",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!A20:D20",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #5B3A8C"
+   }
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Dashboard'!D8:D20",
+   "rule": {
+    "type": "cell",
+    "operator": ">",
+    "value": 0
+   },
+   "format": {
+    "color": "#0B6B4F"
+   }
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Dashboard'!D8:D20",
+   "rule": {
+    "type": "cell",
+    "operator": "<",
+    "value": 0
+   },
+   "format": {
+    "color": "#B42318"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B23:B27",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!C23:C27",
+   "number_format": "0%"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!D23:D27",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Dashboard'!C23:C27",
+   "rule": {
+    "type": "data_bar",
+    "color": "#C9B8E4",
+    "gradient": false,
+    "min": {
+     "type": "number",
+     "value": 0
+    },
+    "max": {
+     "type": "number",
+     "value": 1
+    }
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!B30:B33",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!C30:C33",
+   "number_format": "0%"
+  },
+  {
+   "op": "format",
+   "range": "'Dashboard'!D30:D33",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Dashboard'!C30:C33",
+   "rule": {
+    "type": "data_bar",
+    "color": "#C9B8E4",
+    "gradient": false,
+    "min": {
+     "type": "number",
+     "value": 0
+    },
+    "max": {
+     "type": "number",
+     "value": 1
+    }
+   }
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "type": "column",
+   "title": "Revenue by month, to the year before",
+   "categories": "'Dashboard'!$A$8:$A$19",
+   "at": "F7",
+   "width": 520,
+   "height": 215,
+   "series": [
+    {
+     "name": "'Dashboard'!$C$7",
+     "values": "'Dashboard'!$C$8:$C$19",
+     "color": "#CFC6DC"
+    },
+    {
+     "name": "'Dashboard'!$B$7",
+     "values": "'Dashboard'!$B$8:$B$19",
+     "color": "#5B3A8C"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "#,##0,\"k\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "#,##0,\"k\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Months",
+   "part": "x_axis",
+   "number_format": "mmm"
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "type": "bar",
+   "title": "Revenue by product",
+   "categories": "'Dashboard'!$A$23:$A$27",
+   "at": "F22",
+   "width": 255,
+   "height": 185,
+   "series": [
+    {
+     "name": "'Dashboard'!$B$22",
+     "values": "'Dashboard'!$B$23:$B$27",
+     "color": "#5B3A8C"
+    }
+   ],
+   "legend": "none",
+   "labels": true,
+   "number_format": "#,##0,\"k\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "part": "y_axis",
+   "hidden": true,
+   "gridlines": false
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Products",
+   "part": "x_axis",
+   "reversed": true
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "type": "bar",
+   "title": "Revenue by region",
+   "categories": "'Dashboard'!$A$30:$A$33",
+   "at": "K22",
+   "width": 230,
+   "height": 185,
+   "series": [
+    {
+     "name": "'Dashboard'!$B$29",
+     "values": "'Dashboard'!$B$30:$B$33",
+     "color": "#5B3A8C"
+    }
+   ],
+   "legend": "none",
+   "labels": true,
+   "number_format": "#,##0,\"k\""
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "part": "y_axis",
+   "hidden": true,
+   "gridlines": false
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Dashboard",
+   "name": "Regions",
+   "part": "x_axis",
+   "reversed": true
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Dashboard",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Pivot'!A1:A2",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Pivot'!A:A",
+   "width": 18
+  },
+  {
+   "op": "columns",
+   "columns": "'Pivot'!B:H",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Pivot",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Pivot'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#5B3A8C"
+  },
+  {
+   "op": "format",
+   "range": "'Pivot'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!A1:F197",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Sales'!A:A",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Sales'!B:B",
+   "width": 14
+  },
+  {
+   "op": "columns",
+   "columns": "'Sales'!C:C",
+   "width": 18
+  },
+  {
+   "op": "columns",
+   "columns": "'Sales'!D:F",
+   "width": 11
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Sales",
+   "gridlines": false
+  },
+  {
+   "op": "add_table",
+   "range": "'Sales'!A1:F197",
+   "name": "Sales",
+   "style": "TableStyleLight1"
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!A1:F1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#5B3A8C",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!D1:F1",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!A2:A197",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!D2:D197",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Sales'!E2:F197",
+   "number_format": "#,##0;[Red]-#,##0;\"-\""
+  },
+  {
+   "op": "validation",
+   "range": "'Sales'!B2:B197",
+   "type": "list",
+   "list": [
+    "North",
+    "South",
+    "East",
+    "West"
+   ],
+   "error": "Choose a name from the list."
+  },
+  {
+   "op": "validation",
+   "range": "'Sales'!C2:C197",
+   "type": "list",
+   "list": [
+    "Desk",
+    "Chair",
+    "Lamp",
+    "Shelf",
+    "Cabinet"
+   ],
+   "error": "Choose a name from the list."
+  },
+  {
+   "op": "freeze",
+   "sheet": "Sales",
+   "rows": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Sales",
+   "orientation": "portrait",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N",
+   "repeat_rows": "1:1"
+  },
+  {
+   "op": "create_pivot",
+   "source": "'Sales'!A1:F197",
+   "at": "Pivot!A4",
+   "name": "Explore",
+   "rows": [
+    "Product"
+   ],
+   "columns": [
+    "Region"
+   ],
+   "values": [
+    {
+     "field": "Revenue",
+     "number_format": "#,##0;[Red]-#,##0;\"-\""
+    }
+   ]
+  },
+  {
+   "op": "add_slicer",
+   "pivot": "Explore",
+   "sheet": "Pivot",
+   "field": "Region",
+   "at": "A14"
+  },
+  {
+   "op": "document_properties",
+   "title": "Sales dashboard"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Dashboard",
+   "active": true
+  }
+ ]
+}

@@ -1,0 +1,89 @@
+{
+  "title": "Live in one day",
+  "subtitle": "Harbor makes the setup of business software something customers do by themselves",
+  "footer": "Harbor · Seed round · Example data",
+  "title_notes": "Ten minutes. Stop after the proof slide and ask what they have seen in their own companies.",
+  "problem": {
+    "title": "Software is bought in a week and used after two months",
+    "numbers": [
+      {"value": "58 days", "label": "from signing to first use, on average, in the 40 companies we asked"},
+      {"value": "1 in 5", "label": "customers cancel before they ever go live"},
+      {"value": "$11K", "label": "is what a vendor spends on each setup, mostly on waiting and moving data"}
+    ],
+    "point": "Nobody is paid until the customer is live, and nobody owns the way there.",
+    "source": "our interviews with 40 software vendors, March to May 2026."
+  },
+  "solution": {
+    "title": "Harbor turns a setup project into a checklist",
+    "items": [
+      {"heading": "Reads the old system", "body": "Customers upload an export or connect their account. Harbor finds the fields and maps them."},
+      {"heading": "Asks only what is open", "body": "Nine questions on average, in the words of the customer's own trade."},
+      {"heading": "Shows who is next", "body": "Vendor and customer see what is done, what is missing, and who has the next step."}
+    ],
+    "point": "The vendor keeps its own product. Harbor is the way into it."
+  },
+  "how": {
+    "title": "From contract to first use in four steps",
+    "steps": [
+      {"heading": "Invite", "body": "The vendor sends one link when the contract is signed."},
+      {"heading": "Connect", "body": "The customer uploads or links the old data."},
+      {"heading": "Confirm", "body": "Harbor asks about what it could not match."},
+      {"heading": "Go live", "body": "The data is loaded, and the vendor gets a report."}
+    ],
+    "point": "The longest setup of the pilot took 26 hours, and the customer worked on it for 40 minutes."
+  },
+  "market": {
+    "title": "We start with the vendors that feel it most",
+    "name": "Vendors",
+    "categories": ["Logistics", "Accounting", "Health care", "Field service"],
+    "values": [900, 1400, 2100, 3800],
+    "strong": 4,
+    "number_format": "#,##0",
+    "alt_text": "Number of software vendors by field: logistics 900, accounting 1,400, health care 2,100, and field service 3,800.",
+    "number": "$114M",
+    "label": "a year from field service alone: 3,800 vendors that set up 100 customers a year, at $300 each",
+    "source": "our count of vendors in public directories, June 2026."
+  },
+  "proof": {
+    "title": "Six pilot vendors brought 340 customers live",
+    "name": "Customers live",
+    "categories": ["Apr", "May", "Jun", "Jul", "Aug", "Sep"],
+    "values": [12, 35, 80, 150, 235, 340],
+    "number_format": "#,##0",
+    "alt_text": "Customers who went live through Harbor, in total, by month. It grows from 12 in April to 340 in September.",
+    "quote": "We stopped hiring for setup. The queue is gone.",
+    "who": "Head of operations, pilot vendor",
+    "source": "Harbor usage data, 30 September 2026. Customers in total."
+  },
+  "model": {
+    "title": "Vendors pay for each customer who goes live",
+    "header": ["Plan", "For", "Price per customer", "Share of cost saved"],
+    "widths": [2, 4, 2.4, 2.6],
+    "number_columns": [3, 4],
+    "rows": [
+      ["Start", "Up to 10 setups a month", "$400", "96%"],
+      ["Grow", "11 to 100 setups a month", "$300", "97%"],
+      ["Scale", "More than 100 setups a month", "$220", "98%"]
+    ],
+    "points": ["No fee until the customer is live, so a trial costs nothing", "Hosting and support cost us $38 for each setup"]
+  },
+  "team": {
+    "title": "We have set up software for a living",
+    "people": [
+      {"name": "Ada Example", "role": "Chief executive", "about": "Ran setup for 1,200 customers at a field service vendor."},
+      {"name": "Bo Sample", "role": "Technology", "about": "Built the data import of two accounting products."},
+      {"name": "Cem Muster", "role": "Design", "about": "Made forms for a tax office that 2 million people use."}
+    ]
+  },
+  "ask": {
+    "title": "We are raising $2.5M to reach 100 vendors",
+    "number": "$2.5M",
+    "label": "for 18 months. It takes us to 100 vendors and $3M of revenue a year.",
+    "name": "Use of the money",
+    "categories": ["Reserve", "Sales", "Product"],
+    "values": [0.4, 0.7, 1.4],
+    "number_format": "$0.0\"M\"",
+    "alt_text": "Use of the 2.5 million dollars: product 1.4, sales 0.7, and a reserve of 0.4.",
+    "point": "We decide on a lead investor by 30 November."
+  }
+}

@@ -44,7 +44,7 @@ fn lay_out(folder: str) needs { std.sys.Fs, tool_core.Host } fails { tool_core.E
         ("report.pdf", letter_paper(["Our renewal date is in May" for _ in 0..12])?), ("scan.pdf", letter_paper(["one", "two", "three"])?), ("appendix.pdf", letter_paper(["Appendix"])?),
         ("draft.pdf", letter_paper(["This is subject to approval"])?), ("offer.pdf", letter_paper(["Offer for 2025"])?), ("contract.pdf", letter_paper(["Ada Example, ada@example.com"])?),
         ("table.pdf", letter_paper(["Region|Units|Sales\nNorth|12|120\nSouth|9|90\nWest|7|70"])?), ("photo.png", unpacked_file(DOT_PNG)?),
-        ("chime.wav", silence()), ("data.csv", std.bytes.of_str("a,b\n1,2\n")), ("open.txt", std.bytes.of_str("sesame\n")), ("owner.txt", std.bytes.of_str("boss\n")),
+        ("signup-page.pdf", letter_paper(["Sign up"])?), ("signup.fields.json", std.sys.Fs.read("../skills/pdfs/templates/form.fields.json")?), ("chime.wav", silence()), ("data.csv", std.bytes.of_str("a,b\n1,2\n")), ("open.txt", std.bytes.of_str("sesame\n")), ("owner.txt", std.bytes.of_str("boss\n")),
     ]
     for (name, bytes) in put { std.sys.Fs.write(std.path.join(folder, name), bytes)? }
     let form = open_pdf(letter_paper(["Form"])?)?
@@ -58,7 +58,7 @@ test "every example in the skill for PDFs works" {
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, TestRecognition } {
         let problems = ""
         let seen: std.BTreeSet<str> = std.BTreeSet.new()
-        for file in ["SKILL.md", "references/operations.md"] {
+        for file in ["SKILL.md", "references/operations.md", "references/templates.md"] {
             let tmp = std.r#test.TempDir.with_prefix("pdf-skill")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let sandbox = tool_core.Context.local(std.path.join(tmp.path(), "ws"), std.path.join(tmp.path(), "home"))
@@ -66,13 +66,14 @@ test "every example in the skill for PDFs works" {
             std.sys.Fs.make_dir_all(ctx.cwd)?
             lay_out(ctx.cwd)?
             for line in std.sys.Fs.read_text("../skills/pdfs/$file")?.split("\n") {
-                let space = line.find(" {") ?? continue
-                let name = line[..space].clone()
+                let call_line = line.trim_start()
+                let space = call_line.find(" {") ?? continue
+                let name = call_line[..space].clone()
                 for d in definitions() {
                     if d.name != name { continue }
                     let done = try {
                         // The id of the first mark or link stands in for the made-up one.
-                        let text = "${line[space + 1..]}"
+                        let text = "${call_line[space + 1..]}"
                         if text.contains("\"12 0\"") {
                             let links = text.contains("_link")
                             let listed = open_pdf(std.sys.Fs.read(std.path.join(ctx.cwd, string(example_args(text), "file"))) catch { _ => fail tool_core.error("no file") })?

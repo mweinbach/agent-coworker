@@ -285,10 +285,10 @@ pub fn read_block(v: std.json.Value) -> BlockSpec fails { Error } {
             .List(ListSpec { ordered: bit_at(v, "ordered", false)?, items: list_of(needed(v, "items")?) { item => try list_item(item) }?, start: whole_at(v, "start")? })
         }
         "table" => {
-            known(v, "type", ["rows", "header", "widths", "column_align", "style", "caption"])?
+            known(v, "type", ["rows", "header", "widths", "column_align", "style", "caption", "banded", "keep_together", "heights"])?
             needed(v, "rows")?
             let column_align: Vec<Align> = if v.get_view("column_align") is .Some(list) { list_of(list) { item => try align_of(item) }? } else { [] }
-            .Table(TableSpec { rows: lines_at(v, "rows")?, header: bit_at(v, "header", true)?, widths: numbers_at(v, "widths")?, column_align, style: text_at(v, "style")?, caption: text_at(v, "caption")? })
+            .Table(TableSpec { rows: lines_at(v, "rows")?, header: bit_at(v, "header", true)?, widths: numbers_at(v, "widths")?, column_align, style: text_at(v, "style")?, caption: text_at(v, "caption")?, banded: bit_at(v, "banded", true)?, keep_together: bit_at(v, "keep_together", false)?, heights: numbers_at(v, "heights")? })
         }
         "image" => {
             known(v, "type", ["path", "width", "height", "alt", "align", "caption", "title"])?

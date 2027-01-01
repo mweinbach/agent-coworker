@@ -1,0 +1,1091 @@
+{
+ "theme": "midnight",
+ "title": "Live in one day",
+ "colors": {
+  "accent1": "#5EEAD4",
+  "accent2": "#FDBA74",
+  "accent6": "#94A3B8"
+ },
+ "footer": "Harbor · Seed round · Example data",
+ "slides": [
+  {
+   "layout": "title",
+   "subtitle": "Harbor makes the setup of business software something customers do by themselves",
+   "title": "Live in one day",
+   "notes": "Ten minutes. Stop after the proof slide and ask what they have seen in their own companies."
+  },
+  {
+   "layout": "title_only",
+   "title": "Software is bought in a week and used after two months",
+   "add": [
+    {
+     "op": "add_text_box",
+     "x": 61.0,
+     "y": 142,
+     "width": 252.7,
+     "text": "58 days",
+     "size": 66,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent2",
+     "height": 94,
+     "autofit": "none",
+     "ref": "s2_text_box1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61.0,
+     "y": 242,
+     "width": 252.7,
+     "text": "from signing to first use, on average, in the 40 companies we asked",
+     "size": 18,
+     "margins": 0,
+     "height": 90,
+     "autofit": "none",
+     "ref": "s2_text_box2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 353.7,
+     "y": 142,
+     "width": 252.7,
+     "text": "1 in 5",
+     "size": 66,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent2",
+     "height": 94,
+     "autofit": "none",
+     "ref": "s2_text_box3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 353.7,
+     "y": 242,
+     "width": 252.7,
+     "text": "customers cancel before they ever go live",
+     "size": 18,
+     "margins": 0,
+     "height": 90,
+     "autofit": "none",
+     "ref": "s2_text_box4"
+    },
+    {
+     "op": "add_text_box",
+     "x": 646.3,
+     "y": 142,
+     "width": 252.7,
+     "text": "$11K",
+     "size": 66,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent2",
+     "height": 94,
+     "autofit": "none",
+     "ref": "s2_text_box5"
+    },
+    {
+     "op": "add_text_box",
+     "x": 646.3,
+     "y": 242,
+     "width": 252.7,
+     "text": "is what a vendor spends on each setup, mostly on waiting and moving data",
+     "size": 18,
+     "margins": 0,
+     "height": 90,
+     "autofit": "none",
+     "ref": "s2_text_box6"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 368,
+     "width": 838,
+     "text": "Nobody is paid until the customer is live, and nobody owns the way there.",
+     "size": 22,
+     "margins": 0,
+     "height": 70,
+     "autofit": "none",
+     "ref": "s2_text_box7"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: our interviews with 40 software vendors, March to May 2026.",
+     "size": 12,
+     "margins": 0,
+     "color": "text2",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s2_text_box8"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Harbor turns a setup project into a checklist",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 142,
+     "width": 266.0,
+     "height": 176,
+     "text": [
+      {
+       "text": "Reads the old system",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Customers upload an export or connect their account. Harbor finds the fields and maps them.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s3_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 347.0,
+     "y": 142,
+     "width": 266.0,
+     "height": 176,
+     "text": [
+      {
+       "text": "Asks only what is open",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Nine questions on average, in the words of the customer's own trade.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s3_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 633.0,
+     "y": 142,
+     "width": 266.0,
+     "height": 176,
+     "text": [
+      {
+       "text": "Shows who is next",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 8
+      },
+      {
+       "text": "Vendor and customer see what is done, what is missing, and who has the next step.",
+       "bullet": false,
+       "size": 18
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s3_shape3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 350,
+     "width": 838,
+     "text": "The vendor keeps its own product. Harbor is the way into it.",
+     "size": 22,
+     "margins": 0,
+     "height": 60,
+     "autofit": "none",
+     "ref": "s3_text_box4"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "From contract to first use in four steps",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 61.0,
+     "y": 158,
+     "width": 176.5,
+     "height": 164,
+     "text": [
+      {
+       "text": "1. Invite",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "The vendor sends one link when the contract is signed.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 281.5,
+     "y": 158,
+     "width": 176.5,
+     "height": 164,
+     "text": [
+      {
+       "text": "2. Connect",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "The customer uploads or links the old data.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 502.0,
+     "y": 158,
+     "width": 176.5,
+     "height": 164,
+     "text": [
+      {
+       "text": "3. Confirm",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "Harbor asks about what it could not match.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 722.5,
+     "y": 158,
+     "width": 176.5,
+     "height": 164,
+     "text": [
+      {
+       "text": "4. Go live",
+       "bullet": false,
+       "bold": true,
+       "size": 18,
+       "space_after": 8
+      },
+      {
+       "text": "The data is loaded, and the vendor gets a report.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      18,
+      16,
+      18,
+      14
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s4_shape4"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s4_shape1",
+     "to_shape": "s4_shape2",
+     "end_arrow": "triangle",
+     "color": "accent1",
+     "thickness": 2,
+     "ref": "s4_line5"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s4_shape2",
+     "to_shape": "s4_shape3",
+     "end_arrow": "triangle",
+     "color": "accent1",
+     "thickness": 2,
+     "ref": "s4_line6"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s4_shape3",
+     "to_shape": "s4_shape4",
+     "end_arrow": "triangle",
+     "color": "accent1",
+     "thickness": 2,
+     "ref": "s4_line7"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 354,
+     "width": 838,
+     "text": "The longest setup of the pilot took 26 hours, and the customer worked on it for 40 minutes.",
+     "size": 16,
+     "margins": 0,
+     "color": "text2",
+     "height": 40,
+     "autofit": "none",
+     "ref": "s4_text_box8"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "We start with the vendors that feel it most",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "bar",
+     "series": [
+      {
+       "name": "Vendors",
+       "values": [
+        900,
+        1400,
+        2100,
+        3800
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 520,
+     "height": 340,
+     "alt_text": "Number of software vendors by field: logistics 900, accounting 1,400, health care 2,100, and field service 3,800.",
+     "categories": [
+      "Logistics",
+      "Accounting",
+      "Health care",
+      "Field service"
+     ],
+     "number_format": "#,##0",
+     "legend": "none",
+     "ref": "s5_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 1,
+     "point": 4,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 4370.0
+    },
+    {
+     "op": "add_text_box",
+     "x": 620,
+     "y": 150,
+     "width": 279,
+     "text": "$114M",
+     "size": 66,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent1",
+     "height": 94,
+     "autofit": "none",
+     "ref": "s5_text_box2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 620,
+     "y": 252,
+     "width": 279,
+     "text": "a year from field service alone: 3,800 vendors that set up 100 customers a year, at $300 each",
+     "size": 18,
+     "margins": 0,
+     "height": 120,
+     "autofit": "none",
+     "ref": "s5_text_box3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: our count of vendors in public directories, June 2026.",
+     "size": 12,
+     "margins": 0,
+     "color": "text2",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s5_text_box4"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Six pilot vendors brought 340 customers live",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "column",
+     "series": [
+      {
+       "name": "Customers live",
+       "values": [
+        12,
+        35,
+        80,
+        150,
+        235,
+        340
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 520,
+     "height": 340,
+     "alt_text": "Customers who went live through Harbor, in total, by month. It grows from 12 in April to 340 in September.",
+     "categories": [
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep"
+     ],
+     "number_format": "#,##0",
+     "legend": "none",
+     "ref": "s6_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s6_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 391.0
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 620,
+     "y": 142,
+     "width": 279,
+     "height": 230,
+     "text": [
+      {
+       "text": "“We stopped hiring for setup. The queue is gone.”",
+       "bullet": false,
+       "size": 20,
+       "space_after": 14
+      },
+      {
+       "text": "Head of operations, pilot vendor",
+       "bullet": false,
+       "size": 14,
+       "color": "text2"
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "top",
+     "align": "left",
+     "margins": [
+      22,
+      22,
+      22,
+      18
+     ],
+     "color": "text1",
+     "size": 16,
+     "ref": "s6_shape2"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: Harbor usage data, 30 September 2026. Customers in total.",
+     "size": 12,
+     "margins": 0,
+     "color": "text2",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s6_text_box3"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "Vendors pay for each customer who goes live",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 126,
+     "width": 838,
+     "height": 208,
+     "rows": [
+      [
+       {
+        "text": "Plan",
+        "align": "left"
+       },
+       {
+        "text": "For",
+        "align": "left"
+       },
+       {
+        "text": "Price per customer",
+        "align": "right"
+       },
+       {
+        "text": "Share of cost saved",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Start",
+        "align": "left"
+       },
+       {
+        "text": "Up to 10 setups a month",
+        "align": "left"
+       },
+       {
+        "text": "$400",
+        "align": "right"
+       },
+       {
+        "text": "96%",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Grow",
+        "align": "left"
+       },
+       {
+        "text": "11 to 100 setups a month",
+        "align": "left"
+       },
+       {
+        "text": "$300",
+        "align": "right"
+       },
+       {
+        "text": "97%",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "Scale",
+        "align": "left"
+       },
+       {
+        "text": "More than 100 setups a month",
+        "align": "left"
+       },
+       {
+        "text": "$220",
+        "align": "right"
+       },
+       {
+        "text": "98%",
+        "align": "right"
+       }
+      ]
+     ],
+     "size": 18,
+     "vertical_align": "middle",
+     "column_widths": [
+      152.4,
+      304.7,
+      182.8,
+      198.1
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s7_table1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 360,
+     "width": 838,
+     "text": [
+      {
+       "text": "No fee until the customer is live, so a trial costs nothing",
+       "bullet": true,
+       "size": 18,
+       "space_after": 10
+      },
+      {
+       "text": "Hosting and support cost us $38 for each setup",
+       "bullet": true,
+       "size": 18,
+       "space_after": 10
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 90,
+     "autofit": "none",
+     "ref": "s7_text_box2"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "We have set up software for a living",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "oval",
+     "x": 61.0,
+     "y": 148,
+     "width": 84,
+     "height": 84,
+     "text": "AE",
+     "size": 28,
+     "bold": true,
+     "fill": "accent1",
+     "color": "background1",
+     "line": "none",
+     "ref": "s8_shape1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61.0,
+     "y": 250,
+     "width": 260.7,
+     "text": [
+      {
+       "text": "Ada Example",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "Chief executive",
+       "bullet": false,
+       "size": 16,
+       "color": "accent1",
+       "space_after": 10
+      },
+      {
+       "text": "Ran setup for 1,200 customers at a field service vendor.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 150,
+     "autofit": "none",
+     "ref": "s8_text_box2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "oval",
+     "x": 349.7,
+     "y": 148,
+     "width": 84,
+     "height": 84,
+     "text": "BS",
+     "size": 28,
+     "bold": true,
+     "fill": "accent1",
+     "color": "background1",
+     "line": "none",
+     "ref": "s8_shape3"
+    },
+    {
+     "op": "add_text_box",
+     "x": 349.7,
+     "y": 250,
+     "width": 260.7,
+     "text": [
+      {
+       "text": "Bo Sample",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "Technology",
+       "bullet": false,
+       "size": 16,
+       "color": "accent1",
+       "space_after": 10
+      },
+      {
+       "text": "Built the data import of two accounting products.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 150,
+     "autofit": "none",
+     "ref": "s8_text_box4"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "oval",
+     "x": 638.3,
+     "y": 148,
+     "width": 84,
+     "height": 84,
+     "text": "CM",
+     "size": 28,
+     "bold": true,
+     "fill": "accent1",
+     "color": "background1",
+     "line": "none",
+     "ref": "s8_shape5"
+    },
+    {
+     "op": "add_text_box",
+     "x": 638.3,
+     "y": 250,
+     "width": 260.7,
+     "text": [
+      {
+       "text": "Cem Muster",
+       "bullet": false,
+       "bold": true,
+       "size": 20,
+       "space_after": 4
+      },
+      {
+       "text": "Design",
+       "bullet": false,
+       "size": 16,
+       "color": "accent1",
+       "space_after": 10
+      },
+      {
+       "text": "Made forms for a tax office that 2 million people use.",
+       "bullet": false,
+       "size": 16
+      }
+     ],
+     "size": 16,
+     "margins": 0,
+     "height": 150,
+     "autofit": "none",
+     "ref": "s8_text_box6"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "We are raising $2.5M to reach 100 vendors",
+   "add": [
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 130,
+     "width": 330,
+     "text": "$2.5M",
+     "size": 80,
+     "margins": 0,
+     "bold": true,
+     "font": "heading",
+     "color": "accent1",
+     "height": 114,
+     "autofit": "none",
+     "ref": "s9_text_box1"
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 248,
+     "width": 330,
+     "text": "for 18 months. It takes us to 100 vendors and $3M of revenue a year.",
+     "size": 18,
+     "margins": 0,
+     "height": 110,
+     "autofit": "none",
+     "ref": "s9_text_box2"
+    },
+    {
+     "op": "add_chart",
+     "type": "bar",
+     "series": [
+      {
+       "name": "Use of the money",
+       "values": [
+        0.4,
+        0.7,
+        1.4
+       ]
+      }
+     ],
+     "x": 430,
+     "y": 118,
+     "width": 469,
+     "height": 250,
+     "alt_text": "Use of the 2.5 million dollars: product 1.4, sales 0.7, and a reserve of 0.4.",
+     "categories": [
+      "Reserve",
+      "Sales",
+      "Product"
+     ],
+     "number_format": "$0.0\"M\"",
+     "legend": "none",
+     "ref": "s9_chart3"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s9_chart3",
+     "part": "series",
+     "series": 1,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s9_chart3",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s9_chart3",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s9_chart3",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s9_chart3",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 1.61
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 398,
+     "width": 838,
+     "text": "We decide on a lead investor by 30 November.",
+     "size": 22,
+     "margins": 0,
+     "height": 60,
+     "autofit": "none",
+     "ref": "s9_text_box4"
+    }
+   ]
+  }
+ ]
+}

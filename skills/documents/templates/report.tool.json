@@ -1,0 +1,1099 @@
+{
+ "title": "Electric vans in city delivery",
+ "subtitle": "What 48 depots learned in their first year",
+ "author": "Fleet Research Desk",
+ "date": "9 February 2027",
+ "look": "modern",
+ "page": {
+  "size": "letter"
+ },
+ "header": {
+  "left": "Electric vans in city delivery",
+  "right": "9 February 2027"
+ },
+ "footer": {
+  "left": "Fleet Research Desk",
+  "right": "Page {PAGE} of {NUMPAGES}"
+ },
+ "blocks": [
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Summary"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Depots that moved to electric vans in 2026 paid "
+    },
+    {
+     "text": "18% less for each parcel",
+     "bold": true
+    },
+    {
+     "text": " by the end of the year. Most of the saving comes from energy and from shorter tours, and nearly all of the trouble came from charging."
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The depots that did best changed their routes before they bought the vans. We recommend that order to everyone who starts in 2027."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "18%",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     },
+     {
+      "text": "7 months",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     },
+     {
+      "text": "31 of 48",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     }
+    ],
+    [
+     {
+      "text": "lower cost for each parcel, after twelve months",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     },
+     {
+      "text": "until the average depot paid less than before",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     },
+     {
+      "text": "depots had trouble with charging in the first winter",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     }
+    ]
+   ],
+   "widths": [
+    1,
+    1,
+    1
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left"
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Costs fell, but not at once"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "In the first three months, costs rose at most depots. Drivers were new to the vans, and some tours had to be shared between two vehicles. From the seventh month on, the average depot paid less than in the year before."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Cost for each parcel"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Diesel, 2025"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Electric, Dec 2026"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Change"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Energy"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.41"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.19"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-54%"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Repairs and tires"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.22"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.14"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-36%"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Vehicle"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.38"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$0.47"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "+24%"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Driver"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$1.24"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "$1.05"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-15%"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Total"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     },
+     {
+      "runs": [
+       {
+        "text": "$2.25"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     },
+     {
+      "runs": [
+       {
+        "text": "$1.85"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     },
+     {
+      "runs": [
+       {
+        "text": "-18%"
+       }
+      ],
+      "text_format": {
+       "bold": true
+      },
+      "border": {
+       "sides": [
+        "top"
+       ],
+       "style": "single",
+       "color": "BFC7D1",
+       "width": 1
+      }
+     }
+    ]
+   ],
+   "widths": [
+    3,
+    1.6,
+    2,
+    1.2
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right",
+    "right"
+   ],
+   "keep_together": true,
+   "caption": "Table 1. Average of 48 depots. Parcels of up to 30 kg."
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The cost of drivers fell because tours became shorter, not because of the vans. Depots that kept their old tours saved only 6% in total."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Charging was the weak point"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Two out of three depots had at least one morning on which vans could not leave on time. The causes were ordinary ones, and most could have been found before the first van arrived."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "Too little power",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 40
+     },
+     {
+      "text": "17",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 6
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 47,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Broken charger",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 19
+     },
+     {
+      "text": "8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 27
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 47,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Van not plugged in",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 9
+     },
+     {
+      "text": "4",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 37
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 47,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Cold batteries",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 5
+     },
+     {
+      "text": "2",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 41
+     }
+    ]
+   ],
+   "widths": [
+    14,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ],
+   "caption": "Figure 1. Main cause of trouble with charging, number of depots"
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "What prevented it"
+  },
+  {
+   "type": "list",
+   "ordered": false,
+   "items": [
+    {
+     "runs": [
+      {
+       "text": "A test of the power supply in the evening hours, with all chargers on"
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "One spare charger for every ten vans"
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "A person who checks the plugs at the end of the shift"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "callout",
+   "title": "Check first",
+   "runs": [
+    {
+     "text": "Ask the power company about the connection "
+    },
+    {
+     "text": "before",
+     "bold": true
+    },
+    {
+     "text": " ordering vans. At 17 depots the upgrade took longer than the delivery of the vehicles."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Large depots gain more"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "The more vans a depot has, the more it saves. Large depots can move a tour to another van when one is late, and they pay less for each charger."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Size of the depot"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Depots"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Change in cost"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Months to pay less"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "10 to 19 vans"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "14"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-9%"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "10"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "20 to 49 vans"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "22"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-19%"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "7"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "50 vans or more"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "12"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "-26%"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "5"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    3,
+    1.2,
+    1.8,
+    2
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right",
+    "right"
+   ],
+   "keep_together": true,
+   "caption": "Table 2. Results by size of the depot, December 2026"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Small depots can still gain. The four best ones in this group shared chargers with a neighbor and saved 16%."
+    }
+   ]
+  },
+  {
+   "type": "quote",
+   "text": "We had planned for the vans. We had not planned for the evening, when all of them come home at once."
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "What we recommend"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "For a depot that starts this year, we suggest this order:"
+    }
+   ]
+  },
+  {
+   "type": "list",
+   "ordered": true,
+   "start": 1,
+   "items": [
+    {
+     "runs": [
+      {
+       "text": "Measure the power supply, and order the upgrade if one is needed."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Plan tours of up to 110 km, and drive them for a month with the old vans."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Start with a quarter of the fleet in spring, not in winter."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Move the rest after three months without a late morning."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "A depot with 20 vans should expect higher costs of about "
+    },
+    {
+     "text": "$14,000",
+     "bold": true
+    },
+    {
+     "text": " in the first three months, and savings of about "
+    },
+    {
+     "text": "$9,000",
+     "bold": true
+    },
+    {
+     "text": " a month after the seventh."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "How we did it"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "We followed 48 depots of six companies from January to December 2026. Each sent us its costs every month, and we visited twelve of them. Depots with fewer than ten vans and those outside of cities are not part of this report, so the results may not apply to them."
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Sources"
+  },
+  {
+   "type": "list",
+   "ordered": false,
+   "items": [
+    {
+     "runs": [
+      {
+       "text": "Monthly cost reports of 48 depots, January 2025 to December 2026."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "Visits to twelve depots, March and November 2026."
+      }
+     ]
+    },
+    {
+     "runs": [
+      {
+       "text": "All names and numbers in this example are made up."
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

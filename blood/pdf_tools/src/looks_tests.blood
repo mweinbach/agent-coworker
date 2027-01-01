@@ -10,7 +10,7 @@ fn Book.look_code(mut d: Book, id: u64, state: str) -> str fails { tool_core.Err
     std.text.from_utf8_lossy(d.unpack(normal)?)
 }
 
-priv fn Book.only_widget(d: Book, name: str) -> u64 fails { tool_core.Error } {
+fn Book.only_widget(d: Book, name: str) -> u64 fails { tool_core.Error } {
     let index = d.form_index()?
     let id = index.named(name)?
     let .Some(widgets) = index.widgets.get_cloned(id) else { return id }

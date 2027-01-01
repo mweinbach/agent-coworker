@@ -265,6 +265,8 @@ fn Book.field_result(d: Book, f: u64, kind: str) -> std.json.Value fails { tool_
     loose.object([(kind.clone(), jn(1)), ("field", value)])
 }
 
+const MAX_NEW_FIELDS: u64 = 1000
+
 fn Book.add_field(mut d: Book, args: std.json.Value, scripts: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
     let name = required(args, "name")?
     if name.contains(".") || name.len() > 1000 { fail tool_core.error("Give a short, unique field name without dots.") }
@@ -444,6 +446,17 @@ fn Book.forms(mut d: Book, op: str, args: std.json.Value, files: Inputs) -> std.
     if op != "list" { d.leave_xfa() }
     match op {
         "list" => d.list_fields(index)?,
+        "add" if args_present(args, "fields") => {
+            if args_present(args, "field") { fail tool_core.error("Give 'field' for one field, or 'fields' for several, not both.") }
+            let list = require_list(args, "fields", MAX_NEW_FIELDS)?
+            let names: Vec<std.json.Value> = []
+            for i in 0..list.len() {
+                if !(list[i] is .Object { .. }) { fail tool_core.error("fields[$i] has to be an object such as {\"name\": \"email\", \"page\": 1, \"kind\": \"text\", \"rect\": [200, 100, 400, 120]}.") }
+                let _ = d.add_field(list[i], field(list[i], "scripts"), files) catch { tool_core.Error { message } => fail tool_core.error("fields[$i]: $message") }
+                names.push(field(list[i], "name"))
+            }
+            loose.object([("added", jn(list.len())), ("names", loose.list(names))])
+        },
         "add" => {
             let spec = field(args, "field")
             let scripts = if args_present(spec, "scripts") { field(spec, "scripts") } else { field(args, "scripts") }

@@ -125,6 +125,12 @@ What an app has to do:
 
 A model copies the examples, so tests run each of them: `skill_examples_tests.blood` in `office_tools`, `pdf_tools`, `memory_tools` and `workflow_tools`. They also fail when an operation of the Word, PowerPoint or PDF tools has no example. When you add one, add its example to the page in `references/`, and then run `blood/builtin_files/embed.sh`.
 
+Each of the four skills also has finished files to start from, in `templates/`. A template has four parts: a script (`pitch.py`), its texts and numbers (`pitch.content.json`), the input of the tool that the script writes (`pitch.tool.json`), and the finished file (`pitch.pptx`). The scripts need only Python's standard library. A model writes its own content file, runs the script, and passes the result to the tool as `json_file`. `references/templates.md` explains that, and `references/design.md` has sizes, colors and recipes for what no template covers.
+
+- After a change to a script, a content file, or what a tool draws, run `scripts/build_skill_templates.sh`, with names of templates or for all. It stops at text that does not fit and at cells with errors. It uses only the fonts that come with Cowork. Their lines are taller than those of Arial, so what fits with them fits elsewhere too. Look at the pages, then run `blood/builtin_files/embed.sh`.
+- `test/skill-templates.test.ts` runs the scripts and compares what they write with the files here. `office_tools/src/skill_templates_tests.blood` makes each file from its input and runs every step and recipe of the guides.
+- All content is made up. Never put real names or numbers of a user into a template.
+
 ## Rules
 
 The rules of [blood-port.md](blood-port.md) apply. These matter most here:

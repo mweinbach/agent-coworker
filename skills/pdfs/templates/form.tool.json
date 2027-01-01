@@ -1,0 +1,922 @@
+{
+ "look": "minimal",
+ "page": {
+  "size": "letter",
+  "margin_top": 54,
+  "margin_bottom": 40,
+  "margin_left": 54,
+  "margin_right": 54
+ },
+ "footer": {
+  "left": "Example Studio",
+  "right": "{PAGE} / {NUMPAGES}"
+ },
+ "blocks": [
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "rows": [
+    [
+     {
+      "column_span": 12,
+      "text": "Registration for the summer workshop",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": 0,
+      "vertical_align": "top",
+      "text_format": {
+       "size": 20,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "Please fill in this form on your screen, save it, and send it to workshop@example.com by 30 April 2027. Fields with a star are required.",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": 0,
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "1. About you",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 6,
+      "runs": [
+       {
+        "text": "First name"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     },
+     {
+      "column_span": 6,
+      "runs": [
+       {
+        "text": "Last name"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 7,
+      "runs": [
+       {
+        "text": "Email"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     },
+     {
+      "column_span": 5,
+      "runs": [
+       {
+        "text": "Phone"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 7,
+      "runs": [
+       {
+        "text": "Company or school"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     },
+     {
+      "column_span": 5,
+      "runs": [
+       {
+        "text": "Country"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "2. The workshop",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "Which week suits you?"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 4,
+      "text": "7 to 11 June",
+      "border": {
+       "sides": [
+        "bottom",
+        "left"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "14 to 18 June",
+      "border": {
+       "sides": [
+        "bottom"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "Both are fine",
+      "border": {
+       "sides": [
+        "bottom",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "How much experience do you have?"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 4,
+      "text": "None",
+      "border": {
+       "sides": [
+        "bottom",
+        "left"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "Some",
+      "border": {
+       "sides": [
+        "bottom"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "A lot",
+      "border": {
+       "sides": [
+        "bottom",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "What would you like to learn?"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "3. Food and access",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "I eat vegetarian food",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       20
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "I have allergies (please tell us below)",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       20
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "Allergies, or anything that you need from us"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "4. Agreement",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "I agree that Example Studio keeps these details until the workshop is over",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       20
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 8,
+      "runs": [
+       {
+        "text": "Name, as a signature"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     },
+     {
+      "column_span": 4,
+      "runs": [
+       {
+        "text": "Date (YYYY-MM-DD)"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ]
+   ],
+   "heights": [
+    30,
+    32,
+    12,
+    22,
+    36,
+    36,
+    36,
+    12,
+    22,
+    15,
+    23,
+    15,
+    23,
+    84,
+    12,
+    22,
+    20,
+    20,
+    56,
+    12,
+    22,
+    20,
+    36
+   ],
+   "widths": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ]
+  }
+ ]
+}

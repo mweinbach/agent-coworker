@@ -25,6 +25,26 @@ If the `sheet_*` tools are not in your tool list, search for them first. Some to
 
 Ranges look like `Budget!A1:F40`, `Budget!A:C`, or `'Q1 plan'!B2`, with single quotes around names that have spaces. Rows count from 1.
 
+## Start from a template
+
+For a new workbook, look first whether one of the finished workbooks in the `templates` folder of this skill fits:
+
+| Template | For |
+| --- | --- |
+| `budget` | Plan and spending over a year, with a summary and charts |
+| `forecast_model` | Several years ahead, with assumptions and three scenarios |
+| `sales_dashboard` | Many rows of sales by month, region, and product, with a pivot table |
+
+Each comes as a finished `.xlsx` with formulas, the script that builds it, and a file with its texts and numbers. You write your own version of that file, run the script, and get the input of `sheet_create`:
+
+```bash
+python3 "SKILL/templates/budget.py" --content team.content.json --output team.json
+```
+
+`SKILL` stands for the skill directory. Then call `sheet_create` with `"json_file": "team.json"`. Without Python, or when your tool has no `json_file`, edit a copy of the finished workbook. [references/templates.md](references/templates.md) has the steps, every field, and a whole example from the request to the finished workbook.
+
+For anything larger than a list that fits no template, read [references/design.md](references/design.md) first: which sheets to make, sizes, number formats, colors, formulas that last, and ready operations to copy, such as a header and total, input cells, key figures, or checks.
+
 ## Create
 
 ```text

@@ -1,0 +1,66 @@
+{
+  "title": "New customer portal",
+  "subtitle": "Project plan for the steering group · 12 January 2027",
+  "footer": "Customer portal · Project plan · Example data",
+  "title_notes": "Aim: agreement on the scope and the two dates. Details of the work packages are in the plan document.",
+  "goal": {
+    "title": "By June, customers handle five requests by themselves",
+    "text": "Today every change of an address, a contract, or a bill needs a call. Five kinds of request make up most of them.",
+    "numbers": [
+      {"value": "6,200", "label": "Calls a month now"},
+      {"value": "68%", "label": "Share of five requests"},
+      {"value": "2,500", "label": "Calls a month, our goal"}
+    ],
+    "points": ["Success is fewer calls, not more visitors", "We measure it every week from the first day of the pilot"]
+  },
+  "scope": {
+    "title": "Five requests are in, everything else waits",
+    "in": {"heading": "In the first version", "items": ["Change an address", "See and download bills", "Change the payment method", "Extend a contract", "Report a fault and follow it"]},
+    "out": {"heading": "Not in the first version", "items": ["Ordering new products", "An app for phones", "Other languages than English", "Accounts for resellers"]}
+  },
+  "timeline": {
+    "title": "The pilot starts in April, and all customers follow in June",
+    "periods": ["Jan", "Feb", "Mar", "Apr", "May", "Jun"],
+    "bars": [
+      {"name": "Interviews and design", "start": 0.4, "end": 2.0, "when": "12 Jan to 28 Feb"},
+      {"name": "Link to billing", "start": 1.0, "end": 3.2, "when": "1 Feb to 6 Apr", "strong": true},
+      {"name": "Portal pages", "start": 1.5, "end": 4.0, "when": "15 Feb to 30 Apr"},
+      {"name": "Security review", "start": 2.6, "end": 3.4, "when": "18 Mar to 12 Apr"},
+      {"name": "Pilot, 500 customers", "start": 3.5, "end": 5.0, "when": "15 Apr to 31 May"},
+      {"name": "Training of the hotline", "start": 4.0, "end": 5.3, "when": "1 May to 9 Jun"}
+    ],
+    "milestones": [{"name": "Pilot starts, 15 April", "at": 3.5}, {"name": "For everyone, 10 June", "at": 5.33}],
+    "notes": "The blue bar decides the date. Each week that the link to billing is late moves the pilot by a week."
+  },
+  "work": {
+    "title": "Five work packages, each with one owner",
+    "header": ["Work package", "Result", "Owner", "Days"],
+    "widths": [2.6, 4.6, 1.8, 0.9],
+    "number_columns": [4],
+    "rows": [
+      ["Design", "Tested drafts of all pages", "Ada Example", "45"],
+      ["Link to billing", "Bills and payments in real time", "Bo Sample", "70"],
+      ["Portal", "Pages for the five requests", "Cem Muster", "95"],
+      ["Security", "Review passed, findings fixed", "Dana Probe", "20"],
+      ["Start", "Pilot, training, and announcement", "Eli Demo", "40"]
+    ]
+  },
+  "risks": {
+    "title": "Two risks can move the date",
+    "items": [
+      {"risk": "Billing cannot answer in real time", "likely": 2, "bad": 3, "answer": "Test with real data by 12 February. Otherwise show bills from the night before."},
+      {"risk": "Security review finds something late", "likely": 2, "bad": 2, "answer": "A first look at the design in February."},
+      {"risk": "Customers keep calling", "likely": 1, "bad": 3, "answer": "The hotline sends a link during the call."},
+      {"risk": "The designer is shared with another project", "likely": 3, "bad": 1, "answer": "Design of the two smallest pages can slip to March."}
+    ]
+  },
+  "next": {
+    "title": "What we need in the next two weeks",
+    "rows": [
+      ["Agree on the five requests and the two dates", "Steering group", "12 January"],
+      ["Access to the test system of billing", "Head of finance", "20 January"],
+      ["Ten customers for interviews", "Head of support", "22 January"],
+      ["First test of the link to billing", "Bo Sample", "26 January"]
+    ]
+  }
+}

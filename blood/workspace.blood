@@ -113,6 +113,7 @@ Workspace {
         "mcp_tools",
         "workflow_tools",
         "office_tools",
+        "office_run",
         "macro_tools",
         "web_tools",
         "file_tools",

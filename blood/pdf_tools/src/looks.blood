@@ -298,13 +298,24 @@ fn Book.say(mut d: Book, id: u64, g: Geometry, text: str) fails { tool_core.Erro
 
 /// How a field that this program adds looks, or what an edit changes about it.
 fn Book.dress_widget(mut d: Book, f: u64, id: u64, look: std.json.Value, is_new: bool) fails { tool_core.Error } {
-    if is_new || args_present(look, "fill") {
+    if look is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if !(key is "fill" | "color" | "font_size" | "border" | "border_width") { fail tool_core.error("The look of a field has no '$key'. It takes: fill, color, font_size, border, border_width.") }
+        }
+    }
+    let has_edge = args_present(look, "border") || args_present(look, "border_width")
+    if is_new || args_present(look, "fill") || has_edge {
         let mk = d.child(id, "MK")?
-        d.put_numbers(mk, "BG", colors(color(look, "fill", drawing.WHITE)?))
-        if is_new {
-            d.put_numbers(mk, "BC", colors(drawing.BLACK))
-            let border = d.child(id, "BS")?
-            d.put_num(border, "W", 0.8)
+        if is_new || args_present(look, "fill") { d.put_numbers(mk, "BG", colors(color(look, "fill", drawing.WHITE)?)) }
+        if string(look, "border") == "none" {
+            d.set(mk, "BC", 0)
+            d.put_num(d.child(id, "BS")?, "W", 0.0)
+        } else if is_new || has_edge {
+            if is_new || args_present(look, "border") { d.put_numbers(mk, "BC", colors(color(look, "border", drawing.BLACK)?)) }
+            let width = scalar(look, "border_width", 0.8)
+            if !(width >= 0.0 && width <= 12.0) { fail tool_core.error("'border_width' is between 0 and 12 points.") }
+            if is_new || args_present(look, "border_width") { d.put_num(d.child(id, "BS")?, "W", width) }
         }
     }
     if args_present(look, "color") || args_present(look, "font_size") {

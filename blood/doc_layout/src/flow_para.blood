@@ -65,7 +65,7 @@ fn Pages.flow_para(
     p.ensure(mut fonts, s, b, left.width)?
     let edges = p.edges_at(s, at, b, end)
     if !at.is_fresh {
-        let need = edges.gap + p.kept_height(mut fonts, s, b, end, para, edges, left.width)?
+        let need = edges.gap + p.kept_height(mut fonts, s, b, end, para, edges, left.width, p.page_room(at))?
         if need > p.limit(at) - at.y + 0.01 && need <= p.page_room(at) {
             p.advance(mut fonts, s, mut at)?
             edges = p.edges_at(s, at, b, end)
@@ -236,9 +236,9 @@ fn has_breaks(s: ParaSize) -> bool {
 }
 
 /// The height that has to stay together from the top of a paragraph on. With "keep with next" that is up to the first lines of
-/// a paragraph without it.
+/// a paragraph without it. `room` is the height of a whole page.
 fn Pages.kept_height(
-    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, b: BlockAt, end: u64, para: doc_files.Para, edges: Edges, width: f64,
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, b: BlockAt, end: u64, para: doc_files.Para, edges: Edges, width: f64, room: f64,
 ) -> f64 needs { drawing_fonts.FontFiles } fails { Halt } {
     if para.props.keep_next != .Some(true) { return 0.0 }
     let first = p.para_at(b)
@@ -275,7 +275,11 @@ fn Pages.kept_height(
             let headers = count_headers(t)
             let rows = std.num.min(std.num.max(headers, 1) + (if headers > 0 { 1 } else { 0 }), t.rows.len())
             let after = if blocks[above].para() is .Some(l) { space_after(l.props) } else { 0.0 }
-            return height + after + p.table_at(here).top_of(rows)
+            let least = height + after + p.table_at(here).top_of(rows)
+            // Rows that stay with the next one come along, unless they are too many for a page.
+            while rows < t.rows.len() && p.table_at(here).is_kept_with_next(rows - 1) { rows += 1 }
+            let whole = height + after + p.table_at(here).top_of(rows)
+            return if whole <= room { whole } else { least }
         }
     }
     height

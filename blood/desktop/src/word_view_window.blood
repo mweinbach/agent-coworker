@@ -32,7 +32,7 @@ fn State.word_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
 
 /// One turn for the open document. True if the window has to be drawn again.
 fn State.word_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bool
-    needs { ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock }
 {
     for id in std.mem.take(mut s.word.unused) { win.release_image(id) }
     if s.word.doc.is_empty() && s.word.todo.is_empty() { return false }
@@ -43,7 +43,6 @@ fn State.word_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> b
     let is_changed = s.word_measure(w,device)
     provide { system_fonts.Files } {
         if s.word_turn(word_time(std.sys.Clock.wall())) { is_changed = true }
-        if s.word_clipboard(mut win) { let _ = s.word_turn(word_time(std.sys.Clock.wall())); is_changed = true }
         s.word.has_work = true
         while std.sys.Clock.now()-began < WORD_SLICE { if !s.word_work() { s.word.has_work = false; break } }
     }
@@ -60,12 +59,24 @@ fn State.word_upload(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 }
 
 /// Copies and pastes what the last turn asked for. True if something was pasted.
-priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host } {
+fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System } {
     if std.mem.take(mut s.word.to_clipboard) is .Some(text) {
-        if !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
+        let html = if s.word.clip is .Some(clip) { clip_html(clip) ?? "" } else { "" }
+        s.word.is_clip_rich = copy_as_html(text,html)
+        if !s.word.is_clip_rich && !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
     }
     let .Some(is_plain) = std.mem.take(mut s.word.paste) else { return false }
-    if win.clipboard_read() is .Some(text) && text != "" { s.word_action(.Pasted { text: text.clone(), is_plain }); return true }
+    let text = win.clipboard_read() ?? ""
+    if !is_plain {
+        let html = copied_html()
+        let is_marked = s.word.is_clip_rich
+        // HTML of a picture on the web has only its address. The picture itself is on the clipboard then.
+        if text != "" || (html != "" && rich_of(html).is_some()) {
+            if html != "" || is_marked { s.word_action(.PastedRich { text, html, is_marked }) } else { s.word_action(.Pasted { text, is_plain }) }
+            return true
+        }
+    }
+    if text != "" { s.word_action(.Pasted { text, is_plain }); return true }
     if is_plain { return false }
     let .Ok(picture) = try ui_desktop.clipboard_read_png() else { return false }
     let .Some(bytes) = move picture else { return false }

@@ -29,27 +29,35 @@ fn Slides.paste_text(mut d: Slides, text: str, to: PasteAs) {
     if d.notes.focused { d.notes.type_text(text); return }
     if d.typing is .Some(_) { d.type_text(text); return }
     if to is .Own { d.ask(.Paste { slide: d.current.clone(), at: d.place() }); return }
-    let words = typed_letters(text)
-    while words.ends_with("\n") { words = words[0..words.len()-1].clone() }
+    let words = pasted_words(text)
     if words.trim() == "" { return }
     if !d.has_slide() { d.error = "Add a slide to paste on first."; return }
-    let n = chars_in(words)
-    if n > MAX_PASTED_TEXT { d.error = "This is too much text for one slide."; return }
+    if chars_in(words) > MAX_PASTED_TEXT { d.error = "This is too much text for one slide."; return }
+    d.run(plain_paste_ops(text,to,d.current,d.facts.w,d.facts.h),.SelectNew)
+}
+
+priv fn pasted_words(text: str) -> str {
+    let words = typed_letters(text)
+    while words.ends_with("\n") { words = words[0..words.len()-1].clone() }
+    words
+}
+
+/// What puts text on a slide of this size: a table when it has cells, or else a text box.
+fn plain_paste_ops(text: str, to: PasteAs, slide: str, w: f64, h: f64) -> Vec<std.json.Value> {
+    let words = pasted_words(text)
+    if words.trim() == "" || chars_in(words) > MAX_PASTED_TEXT { return [] }
     let rows = words.split("\n")
     let table: Option<Vec<Vec<str>>> = if to is .Cells { table_rows(rows) } else { .None }
     if table is .Some(cells) {
         let high = std.f64.clamp(cells.len().to_f64()*0.08,0.1,0.8)
-        let fields = d.middle(0.7,high)
-        fields.push(("rows",loose.list([text_list(r) for r in cells])))
-        d.run([slide_op("add_table",d.current,fields)],.SelectNew)
-        return
+        return [slide_op("add_table",slide,[("x",exact(w*0.15)),("y",exact(h*(1.0-high)/2.0)),("width",exact(w*0.7)),("height",exact(h*high)),
+            ("rows",loose.list([text_list(r) for r in cells]))])]
     }
     // About how many lines the text takes, so that the box starts high enough on the slide.
     let lines: u64 = 0
     for r in rows { lines += chars_in(r)/60 + 1 }
-    let fields: Vec<(str,std.json.Value)> = [("text",text_list(rows))]
-    for (key,value) in d.middle(0.6,std.f64.clamp(lines.to_f64()*0.05,0.1,0.9)) { if key != "height" { fields.push((key.clone(),value.clone())) } }
-    d.run([slide_op("add_text_box",d.current,fields)],.SelectNew)
+    let high = std.f64.clamp(lines.to_f64()*0.05,0.1,0.9)
+    [slide_op("add_text_box",slide,[("text",text_list(rows)),("x",exact(w*0.2)),("y",exact(h*(1.0-high)/2.0)),("width",exact(w*0.6))])]
 }
 
 /// Cells that were copied from a sheet: rows with the same number of tabs.
@@ -111,14 +119,9 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
     d.ask(.Change { ops: [op], files: [(name.clone(),move bytes)], at: d.place(), tag: "", then: .SelectNew })
 }
 
-/// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
-fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Process, std.sys.Env } {
-    if !s.slides.wants_window() { return false }
-    let changed = s.slides.textures(mut win)
-    if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
-    let scale = win.ui_scale().to_f64()
-    if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
-    if s.marks.pointer != .ResizeEW { win.set_cursor(s.slides.pointer) }
+/// Copies and pastes what was asked for. Returns whether something changed.
+fn State.slides_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System } {
+    let changed = false
     if std.mem.take(mut s.slides.clip.write) is .Some(text) {
         if win.clipboard_write(text) { s.slides.clip.text = text } else { s.slides.error = "The system clipboard is unavailable." }
         changed = true
@@ -127,12 +130,25 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
         let text = win.clipboard_read() ?? ""
         let own = s.slides.clip.token > 0 && text == s.slides.clip.text
         let files = if own || plain { [] } else { ui_desktop.clipboard_read_files() ?? [] }
-        let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() { .None } else { ui_desktop.clipboard_read_png() ?? .None }
+        let rich: Option<office_html.Rich> = if own || plain || !files.is_empty() || !s.slides.takes_rich() { .None } else { rich_of(copied_html()) }
+        let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() || rich.is_some() { .None } else { ui_desktop.clipboard_read_png() ?? .None }
         if !files.is_empty() { s.slides.act(.PastedFiles(files)) }
+        else if std.mem.take(mut rich) is .Some(content) { s.slides.act(.PastedRich(text,move content)) }
         else if picture is .Some(png) { s.slides.act(.PastedPicture(png)) }
         else { s.slides.act(.Pasted(text,if plain { .Words } else if own { .Own } else { .Cells })) }
         changed = true
     }
+    changed
+}
+
+/// What needs the window: textures, the cursor and dialogs. Returns whether something changed.
+fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Process, std.sys.Env } {
+    if !s.slides.wants_window() { return false }
+    let changed = s.slides.textures(mut win)
+    if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
+    let scale = win.ui_scale().to_f64()
+    if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
+    if s.marks.pointer != .ResizeEW { win.set_cursor(s.slides.pointer) }
     if std.mem.take(mut s.slides.clip.choose_for) is .Some(goal) {
         changed = true
         let title = match goal { .Picture => "Add a picture", .Media => "Add a video or sound", .Sound(_) => "Choose a WAV sound", .Captions(_) => "Choose captions (.vtt)" }

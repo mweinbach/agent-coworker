@@ -6,6 +6,7 @@ slides-editor
 slides-select
 slides-type
 slides-insert
+slides-paste
 slides-layout
 slides-fill
 slides-arrange
@@ -87,6 +88,15 @@ fn State.fill_slides_scene(mut s: State, name: str, mut stand: SlideStand) needs
     s.slides.go_to(if name == "slides-chart" { 2 } else { 1 })
     s.answer_slides(mut stand)
     if name == "slides-transitions" { s.slides.fill_gallery(mut stand); return }
+    if name == "slides-paste" {
+        s.slides.act(.SelectAll)
+        s.slides.act(.Delete)
+        s.answer_slides(mut stand)
+        let rich = office_html.read(WEB_ARTICLE)
+        s.slides.act(.PastedRich(rich.text(),rich.clone()))
+        s.answer_slides(mut stand)
+        s.slides.selected = []
+    }
     s.pose_slides(name)
     s.answer_slides(mut stand)
     s.finish_slides_pose(name)

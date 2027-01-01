@@ -1,0 +1,238 @@
+/// Formatted text, tables and pictures from web pages and other programs, pasted on a slide.
+namespace desktop
+
+/// The largest table that is made. The text of a longer one is pasted instead.
+priv const MAX_PASTED_ROWS: u64 = 200
+priv const MAX_PASTED_COLUMNS: u64 = 50
+/// Fewer than the operations that one edit takes.
+priv const MAX_PASTED_OPS: u64 = 900
+/// Points between two things that are pasted together.
+priv const PASTE_GAP: f64 = 16.0
+priv const PASTE_TEXT_SIZE: f64 = 18.0
+
+/// Whether this paste goes onto the slide itself, where formatting can come along.
+fn Slides.takes_rich(d: Slides) -> bool { !d.file.locked && !d.notes.focused && d.typing.is_none() }
+
+/// Pastes what another program copied with its formatting, or else its text.
+fn Slides.paste_formatted(mut d: Slides, text: str, move rich: office_html.Rich) {
+    if !d.takes_rich() { d.paste_text(text,.Cells); return }
+    if !d.has_slide() { d.error = "Add a slide to paste on first."; return }
+    let words = rich.text()
+    if chars_in(words) > MAX_PASTED_TEXT { d.error = "This is too much text for one slide."; return }
+    let plain = plain_paste_ops(if text.trim() == "" { words.clone() } else { text.clone() },.Cells,d.current,d.facts.w,d.facts.h)
+    d.ask(.PasteRich { slide: d.current.clone(), rich, plain, at: d.place() })
+}
+
+/// Where text goes on a slide.
+@derive(Copy,Eq)
+priv enum RichPlace { Box, Cell, FilledCell }
+
+/// Fonts and sizes stay those of the deck, as do the grays that most pages use for their text.
+priv fn slide_color(look: office_html.Look, place: RichPlace) -> Option<str> {
+    let .Some(c) = look.color else { return .None }
+    let is_gray = std.num.max(c.r,std.num.max(c.g,c.b))-std.num.min(c.r,std.num.min(c.g,c.b)) < 24
+    if place == .FilledCell || !is_gray { .Some(rich_hex(c)) } else { .None }
+}
+
+/// The text of a paragraph as the operations take it. Nothing when it has no text.
+priv fn rich_paragraph(p: office_html.Paragraph, place: RichPlace) -> Option<std.json.Value> {
+    let in_box = place == .Box
+    let is_heading = p.kind is .Title | .Heading(_)
+    let runs: Vec<std.json.Value> = []
+    for inline in p.inlines {
+        let .Text(span) = inline else { continue }
+        let words = typed_letters(span.text)
+        if words == "" { continue }
+        let look = span.look
+        let run = std.json.object()
+        run.push("text",loose.text(words))
+        if look.bold || (is_heading && in_box) { run.push("bold",loose.flag(true)) }
+        if look.italic || p.kind == .Quote { run.push("italic",loose.flag(true)) }
+        if look.underline { run.push("underline",loose.flag(true)) }
+        if look.strike { run.push("strike",loose.flag(true)) }
+        if look.superscript || look.subscript { run.push("script",loose.text(if look.superscript { "super" } else { "sub" })) }
+        if look.code || p.kind == .Code { run.push("font",loose.text("Courier New")) }
+        if slide_color(look,place) is .Some(color) { run.push("color",loose.text(color)) }
+        // White is what is behind the text of most pages.
+        if look.highlight is .Some(c) && !is_white(c) { run.push("highlight",loose.text(rich_hex(c))) }
+        if span.link is .Some(link) && is_outside_link(link) { run.push("link",loose.text(link)) }
+        runs.push(run.finish())
+    }
+    if runs.is_empty() { return .None }
+    let out = std.json.object()
+    out.push("runs",loose.list(runs))
+    if in_box && (p.kind == .Title || p.kind == .Heading(1) || p.kind == .Heading(2)) { out.push("size",exact(24.0)) }
+    if p.list is .Some(mark) {
+        out.push("level",std.json.Value.from_u64(std.num.min(mark.level.to_u64(),8)+1))
+        out.push("bullet",if mark.continues { loose.flag(false) } else if mark.ordered { loose.text("number") } else { loose.flag(true) })
+    }
+    if p.align is .Some(a) && a != .Left { out.push("align",loose.text(rich_align(a))) }
+    .Some(out.finish())
+}
+
+/// The text of a cell. Tables inside it become lines.
+priv fn rich_cell_text(blocks: Vec<office_html.Block>, place: RichPlace, mut out: Vec<std.json.Value>) {
+    for block in blocks {
+        match block {
+            .Paragraph(p) => if rich_paragraph(p,place) is .Some(own) { out.push(own.clone()) }
+            .Table(table) => for row in table.rows { for cell in row { rich_cell_text(cell.blocks,place,mut out) } }
+            .Rule => {}
+        }
+    }
+}
+
+priv fn rich_fill(cell: office_html.Cell) -> Option<drawing.Color> { if cell.fill is .Some(f) && !is_white(f) { .Some(f) } else { .None } }
+
+priv fn is_bold_row(row: Vec<office_html.Cell>) -> bool {
+    let any = false
+    for cell in row { for block in cell.blocks {
+        let .Paragraph(p) = block else { continue }
+        for inline in p.inlines {
+            if inline is .Text(span) && span.text.trim() != "" {
+                if !span.look.bold { return false }
+                any = true
+            }
+        }
+    } }
+    any
+}
+
+/// Whether the first row looks like headings: all bold, and the next one is not.
+priv fn has_rich_header(table: office_html.Table) -> bool {
+    table.header_rows > 0 || (table.rows.len() > 1 && is_bold_row(table.rows[0]) && !is_bold_row(table.rows[1]))
+}
+
+/// What puts content on a slide: the operations and the pictures they name.
+struct RichOnSlide {
+    slide: str
+    w: f64, h: f64
+    y: f64 = 0.0
+    /// The width of the text, which lines up with a table in the same paste.
+    text_width: f64
+    ops: Vec<std.json.Value> = []
+    /// Which operations have a place, and how far down.
+    placed: Vec<(u64,f64)> = []
+    files: Vec<(str,Vec<u8>)> = []
+    /// Pictures that couldn't be read.
+    lost: u64 = 0
+}
+
+priv fn RichOnSlide.put(mut page: RichOnSlide, name: str, move fields: Vec<(str,std.json.Value)>, width: f64, height: f64) {
+    fields.push(("x",exact((page.w-width)/2.0)))
+    fields.push(("width",exact(width)))
+    page.placed.push((page.ops.len(),page.y))
+    page.ops.push(slide_op(name,page.slide,fields))
+    page.y += height+PASTE_GAP
+}
+
+priv fn RichOnSlide.put_text(mut page: RichOnSlide, mut text: Vec<std.json.Value>, mut lines: u64) {
+    if text.is_empty() { return }
+    // About how many lines the text takes. The box itself grows with its text.
+    let height = lines.to_f64()*PASTE_TEXT_SIZE*1.2+8.0
+    let fields: Vec<(str,std.json.Value)> = [("text",loose.list(std.mem.take(mut text)))]
+    lines = 0
+    page.put("add_text_box",move fields,page.text_width,height)
+}
+
+priv fn RichOnSlide.put_table(mut page: RichOnSlide, table: office_html.Table) -> bool {
+    let height = table.rows.len()
+    if height > MAX_PASTED_ROWS { return false }
+    let .Some(spots) = table_spots(table,MAX_PASTED_ROWS*MAX_PASTED_COLUMNS,MAX_PASTED_COLUMNS) else { return false }
+    let columns: u64 = 0
+    for at in spots { columns = std.num.max(columns,at.col+at.cols) }
+    if columns == 0 { return true }
+    let name = "pasted table ${page.ops.len()}"
+    let has_fills = false
+    let rows: Vec<std.json.Value> = []
+    let merges: Vec<std.json.Value> = []
+    let i: u64 = 0
+    for row in table.rows {
+        let cells: Vec<std.json.Value> = []
+        for cell in row {
+            let at = spots[i]
+            i += 1
+            while cells.len() < at.col { cells.push(loose.text("")) }
+            let fill = rich_fill(cell)
+            let text: Vec<std.json.Value> = []
+            rich_cell_text(cell.blocks,if fill.is_some() { .FilledCell } else { .Cell },mut text)
+            let own = std.json.object()
+            own.push("text",if text.is_empty() { loose.text("") } else { loose.list(text) })
+            if fill is .Some(f) { has_fills = true; own.push("fill",loose.text(rich_hex(f))) }
+            if cell.align is .Some(a) { own.push("align",loose.text(rich_align(a))) }
+            cells.push(own.finish())
+            if at.rows > 1 || at.cols > 1 {
+                merges.push(slide_op("merge_table_cells",page.slide,[("shape",loose.text(name)),("row",std.json.Value.from_u64(at.row+1)),
+                    ("column",std.json.Value.from_u64(at.col+1)),("rows",std.json.Value.from_u64(at.rows)),("columns",std.json.Value.from_u64(at.cols))]))
+            }
+        }
+        while cells.len() < columns { cells.push(loose.text("")) }
+        rows.push(loose.list(cells))
+    }
+    let size = if height <= 12 { 14.0 } else if height <= 20 { 11.0 } else { 9.0 }
+    let natural = 0.0
+    let has_widths = table.widths.len() == columns
+    for w in table.widths { natural += w; if !(w >= 1.0) { has_widths = false } }
+    let width = if has_widths { std.f64.clamp(natural,page.w*0.3,page.w*0.9) } else { page.w*0.8 }
+    let fields: Vec<(str,std.json.Value)> = [("ref",loose.text(name)),("rows",loose.list(rows)),("size",exact(size)),("header_row",loose.flag(has_rich_header(table)))]
+    if has_widths {
+        let widths: Vec<std.json.Value> = [exact(std.f64.max(w*width/natural,1.0)) for w in table.widths]
+        fields.push(("column_widths",loose.list(widths)))
+    }
+    // Its own colors would not go with those of the deck's style.
+    if has_fills { fields.push(("style",loose.text(if table.has_borders { "grid" } else { "none" }))) }
+    page.put("add_table",move fields,width,height.to_f64()*(size*1.2+10.0))
+    page.ops.append_move(move merges)
+    true
+}
+
+priv fn RichOnSlide.put_picture(mut page: RichOnSlide, picture: office_html.Picture) {
+    if picture.bytes.len() > MAX_PICTURE_FILE { page.lost += 1; return }
+    let .Ok(read) = try drawing_raster.decode(picture.bytes) else { page.lost += 1; return }
+    let (pw,ph) = (std.num.max(read.width.to_f64(),1.0),std.num.max(read.height.to_f64(),1.0))
+    let ratio = if drawing_raster.orientation(picture.bytes).is_sideways() { ph/pw } else { pw/ph }
+    let width = picture.width ?? if picture.height is .Some(h) { h*ratio } else { page.w*0.4 }
+    let height = picture.height ?? width/ratio
+    if !(width > 0.0 && height > 0.0) { width = page.w*0.4; height = width/ratio }
+    // No picture goes over the edge of the slide.
+    let scale = 0.8/std.f64.max(std.f64.max(width/page.w,height/page.h),0.8)
+    width = std.f64.max(width*scale,1.0)
+    height = std.f64.max(height*scale,1.0)
+    let name = "Pasted picture ${page.files.len()+1}"
+    let fields: Vec<(str,std.json.Value)> = [("path",loose.text(name)),("height",exact(height))]
+    if picture.alt.trim() != "" { fields.push(("alt_text",loose.text(typed_letters(picture.alt)))) }
+    page.files.push((name.clone(),picture.bytes.clone()))
+    page.put("add_picture",move fields,width,height)
+}
+
+/// Text in one box, each table as a table, and each picture as a picture, under each other in the middle of the slide.
+/// Nothing when a table is too large, or there is nothing to put on the slide.
+fn rich_on_slide(rich: office_html.Rich, slide: str, w: f64, h: f64) -> Option<RichOnSlide> {
+    if !(w > 0.0 && h > 0.0) { return .None }
+    let has_table = rich.blocks.any({ b => b is .Table(_) })
+    let page = RichOnSlide { slide: slide.clone(), w, h, text_width: w*(if has_table { 0.8 } else { 0.6 }) }
+    let text: Vec<std.json.Value> = []
+    let lines: u64 = 0
+    for block in rich.blocks {
+        match block {
+            .Paragraph(p) => {
+                if rich_paragraph(p,.Box) is .Some(own) { text.push(own.clone()); lines += chars_in(p.text())/60+1 }
+                if p.inlines.any({ i => i is .Picture(_) }) {
+                    page.put_text(mut text,mut lines)
+                    for inline in p.inlines { if inline is .Picture(picture) { page.put_picture(picture) } }
+                }
+            }
+            .Table(table) => {
+                page.put_text(mut text,mut lines)
+                if !page.put_table(table) { return .None }
+            }
+            .Rule => {}
+        }
+        if page.ops.len() > MAX_PASTED_OPS { return .None }
+    }
+    page.put_text(mut text,mut lines)
+    if page.ops.is_empty() { return .None }
+    // All of it together goes in the middle, or from the top when it is long.
+    let top = std.f64.max((h-(page.y-PASTE_GAP))/2.0,h*0.05)
+    for (i,y) in page.placed { add_fields(mut page.ops[i],[("y",exact(std.f64.min(y+top,19_000.0)))]) }
+    .Some(move page)
+}

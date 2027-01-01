@@ -263,8 +263,6 @@ fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> 
         let ratio = std.num.clamp(pixels.w.to_f64()/vp.w.to_f64(),0.5,4.0)
         if ratio != s.sheet.pixels { s.sheet.pixels = ratio; s.sheet.stamp += 1; let _ = s.sheet.drop_tiles(mut win,0) }
     }
-    if std.mem.take(mut s.sheet.clipboard) is .Some(text) && !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
-    if std.mem.replace(mut s.sheet.paste_wanted,.None) is .Some(plain) { s.paste_cells(win.clipboard_read() ?? "",plain); changed = true }
     if std.mem.replace(mut s.sheet.macros.paste,.None) is .Some(place) { s.paste_text(place,win.clipboard_read() ?? ""); changed = true }
     if s.sheet.size.w <= 0.0 || (s.sheet.text_file && s.sheet.raw) { return changed }
     if s.sheet.forget_tiles { s.sheet.forget_tiles = false; let _ = s.sheet.drop_tiles(mut win,0) }

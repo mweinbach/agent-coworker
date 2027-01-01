@@ -30,6 +30,7 @@ sheet-view-pivot-filter
 sheet-view-pivot-new
 sheet-view-note
 sheet-view-link
+sheet-view-paste
 sheet-view-protect
 sheet-view-restricted
 sheet-view-old
@@ -243,6 +244,13 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
             s.sheet_do(.Note)
         }
         "link" => s.sheet_do(.Link)
+        "paste" => {
+            s.sheet_action(.Tab(1))
+            let _ = s.sheet_change(r##"{"op":"columns","columns":"Notes!A:D","width":16}"##)
+            s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
+            s.paste_cells(office_html.read(WEB_TABLE).text(),false,WEB_TABLE)
+            s.sheet.choose(CellSpot { row: 10, col: 0 },CellSpot { row: 10, col: 0 })
+        }
         "protect" => s.sheet_do(.Protect)
         "restricted" => {
             let _ = s.sheet_change(sheet_op("protect_sheet").text("sheet","Budget").done())

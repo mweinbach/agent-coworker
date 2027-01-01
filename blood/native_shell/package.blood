@@ -1,5 +1,5 @@
 /// `native_shell`: what a desktop app has around its windows, which `ui` lacks: files dropped on a window, where a
-/// window is, a system menu bar, a tray icon, web pages inside a window, and pictures and files on the Linux clipboard.
+/// window is, a system menu bar, a tray icon, web pages inside a window, HTML on the clipboard, and pictures and files on the Linux clipboard.
 Package {
     name: "native_shell"
     src: "src"

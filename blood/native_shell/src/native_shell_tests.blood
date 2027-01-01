@@ -44,5 +44,22 @@ test "without a desktop everything answers and nothing happens" {
         assert !System.adopt(1, 0, "Cowork") && System.next().is_none() && System.frame(0).is_none() && System.areas().is_empty()
         assert !System.hosts_pages() && !System.open_page(0, 1, WebPage { url: "", theme: "", background: "" })
         assert System.tray(false, []) && !System.tray(true, []) && System.clipboard_files().is_empty()
+        assert System.clipboard_html().is_none() && !System.copy_html("a", "<b>a</b>")
     }
+}
+
+test "HTML from the clipboard is read in UTF-8 and UTF-16" {
+    assert read_html(b"<b>a</b>") == "<b>a</b>" && read_html(b"<b>a</b>\x00\x00") == "<b>a</b>" && read_html(b"") == ""
+    assert read_html(b"\xff\xfe<\x00b\x00>\x00") == "<b>" && read_html(b"\xfe\xff\x00<\x00b\x00>") == "<b>"
+    assert read_html(b"<\x00b\x00>\x00\x00\x00") == "<b>" && read_html(b"\x00<\x00b\x00>") == "<b>"
+    assert with_charset("<b>a</b>") == "<meta charset=\"utf-8\"><b>a</b>" && with_charset(with_charset("<i>a</i>")) == with_charset("<i>a</i>")
+}
+
+test "the header that Windows puts before HTML names the right places and is taken off" {
+    let sent = with_header("<b>é</b>")
+    let from = header_place(sent, "StartFragment:") ?? 0
+    let to = header_place(sent, "EndFragment:") ?? 0
+    assert sent[from..to] == "<b>é</b>" && (header_place(sent, "EndHTML:") ?? 0) == sent.len()
+    assert read_html(sent) == "<html><head><meta charset=\"utf-8\"></head><body><!--StartFragment--><b>é</b><!--EndFragment--></body></html>"
+    assert read_html(b"Version:1.0\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:9999\r\n<p>a</p>") == "<p>a</p>"
 }

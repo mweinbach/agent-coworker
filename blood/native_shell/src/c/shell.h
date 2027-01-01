@@ -24,7 +24,9 @@
 
 enum { COWORK_NORMAL = 0, COWORK_MAXIMIZED = 1, COWORK_FULL = 2, COWORK_AWAY = 3 };
 enum { COWORK_FRONT = 0, COWORK_MINIMIZE = 1, COWORK_ZOOM = 2, COWORK_FULL_SCREEN = 3, COWORK_CLOSE = 4 };
-enum { COWORK_CLIP_FILES = 0, COWORK_CLIP_PNG = 1 };
+enum { COWORK_CLIP_FILES = 0, COWORK_CLIP_PNG = 1, COWORK_CLIP_HTML = 2 };
+// More HTML than this is neither put on the clipboard nor read from it.
+#define COWORK_MAX_HTML (32u * 1024u * 1024u)
 
 // `host` is the handle that `ui` gave, `window` the number that events get. Answers 1 once the window was found.
 uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len);
@@ -53,8 +55,11 @@ void cowork_shell_resized(void);
 uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
 // Rows are "number TAB label" lines, and an empty line is a rule. Answers 0 while there is no place for an icon.
 uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len);
-// Copies the paths of files, with NUL bytes between them, or a PNG off the clipboard when no text comes with it. Answers the whole length, also when `cap` is too small.
+// Copies the paths of files, with NUL bytes between them, a PNG off the clipboard when no text comes with it, or the HTML
+// on it as the system keeps it. Answers the whole length, also when `cap` is too small.
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap);
+// Puts text and the same as HTML on the clipboard. Answers 0 when it can't, and then leaves the clipboard alone or empty.
+uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len);
 // Writes a photo, such as the HEIC of a phone, as an upright JPEG. Answers its length, or 0 when the system can't read it or
 // `cap` is too small. Only macOS reads any. This one may run on any thread.
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap);

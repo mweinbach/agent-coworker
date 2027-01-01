@@ -296,17 +296,24 @@ fn paste_area(area: sheet_model.Area, rows: u32, cols: u32) -> sheet_model.Area 
     sheet_model.Area.new(area.top,area.left,std.num.min(area.top+high-1,sheet_model.MAX_ROWS-1),std.num.min(area.left+wide-1,sheet_model.MAX_COLS-1))
 }
 
+/// Whether the text on the clipboard is of cells that were copied in this workbook.
+fn SheetView.has_copied(v: SheetView, text: str) -> bool {
+    if v.copied is .Some(c) { c.path == v.path && c.text == text.replace("\r\n","\n") && v.book().sheet_index(c.sheet).is_some() } else { false }
+}
+
 /// Puts copied cells, or text of another program, where the selection is. `plain` leaves out looks and formulas.
-fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts.FontFiles } {
+/// Tables in the `html` beside the text come with their formatting.
+fn State.paste_cells(mut s: State, text: str, plain: bool, html: str = "") needs { drawing_fonts.FontFiles } {
     if s.sheet.read_only { return }
     if !(s.sheet.entry is .None) { let _ = s.sheet.field.paste(text); s.sheet.typed(); return }
     if s.paste_drawing(text) { return }
     if !s.sheet.has_cells() { return }
     let area = s.sheet.area()
-    let own = if s.sheet.copied is .Some(c) { c.path == s.sheet.path && c.text == text.replace("\r\n","\n") && s.sheet.book().sheet_index(c.sheet).is_some() } else { false }
+    let own = s.sheet.has_copied(text)
     if !own {
-        if text == "" { return }
-        let rows = cells_from_text(text)
+        let rich: Option<RichCells> = if plain { .None } else { rich_cells(html) }
+        if text == "" && rich.is_none() { return }
+        let rows = if rich is .Some(cells) { cells.rows.clone() } else { cells_from_text(text) }
         let cols: u64 = 1
         let count: u64 = 0
         for row in rows { cols = std.num.max(cols,row.len()) }
@@ -328,7 +335,20 @@ fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts
                 if values[r][c] != "" && s.sheet.page().merge_at(row,col) is .Some(m) && (m.top != row || m.left != col) { lost = true }
             } }
         }
-        if s.sheet_change(s.sheet.set_op(to,values)) {
+        let set = s.sheet.set_op(to,values)
+        let looks: Vec<str> = if rich is .Some(cells) { cells.look_ops(s.sheet,to) } else { [] }
+        let done = false
+        if looks.is_empty() { done = s.sheet_change(set) } else {
+            let ops: Vec<str> = [set.clone()]
+            ops.append_move(move looks)
+            done = s.sheet_changes(ops)
+            // Where the looks don't fit, the values still may.
+            if !done && s.sheet.ask != .Restricted {
+                done = s.sheet_change(set)
+                if done { s.sheet.notice = "Only the values were pasted, because their formatting doesn't fit here." }
+            }
+        }
+        if done {
             s.sheet.choose(CellSpot { row: to.top, col: to.left },CellSpot { row: to.bottom, col: to.right })
             if lost { s.sheet.notice = "Values that belong under merged cells were not pasted." }
         }

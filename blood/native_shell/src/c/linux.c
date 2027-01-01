@@ -12,6 +12,7 @@ CoworkQueue cowork_queue;
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -34,8 +35,9 @@ extern char **environ;
     X(_NET_WM_STATE_MAXIMIZED_HORZ)
 #define ATOM_ID(name) A_##name,
 #define ATOM_NAME(name) #name,
-enum { ATOMS(ATOM_ID) A_uri_list, A_png, A_COUNT };
-static const char *const ATOM_NAMES[] = { ATOMS(ATOM_NAME) "text/uri-list", "image/png" };
+enum { ATOMS(ATOM_ID) A_uri_list, A_png, A_html, A_html_utf8, A_plain, A_plain_utf8, A_COUNT };
+static const char *const ATOM_NAMES[] = { ATOMS(ATOM_NAME) "text/uri-list", "image/png",
+    "text/html", "text/html;charset=utf-8", "text/plain", "text/plain;charset=utf-8" };
 
 static xcb_connection_t *g_x;
 static xcb_screen_t *g_screen;
@@ -503,6 +505,122 @@ static bool from_wayland(char *type, Bytes *out) {
     return ok;
 }
 
+// Text and HTML that this app put on the clipboard. `ui` waits for an answer on the thread that would have to give it,
+// so a thread of its own answers here, over a connection of its own.
+
+static xcb_connection_t *g_serve;
+static xcb_window_t g_holder;
+static pthread_mutex_t g_held_lock = PTHREAD_MUTEX_INITIALIZER;
+static Bytes g_held_text, g_held_html;
+
+static xcb_window_t holder_on(xcb_connection_t *x) {
+    xcb_get_selection_owner_reply_t *owner = xcb_get_selection_owner_reply(x, xcb_get_selection_owner(x, g_atoms[A_CLIPBOARD]), NULL);
+    xcb_window_t holder = owner ? owner->owner : XCB_NONE;
+    free(owner);
+    return holder;
+}
+
+static Bytes copied(const uint8_t *bytes, size_t len) {
+    uint8_t *own = malloc(len + 1);
+    if (!own) return (Bytes){ NULL, 0 };
+    if (len) memcpy(own, bytes, len);
+    own[len] = 0;
+    return (Bytes){ own, len };
+}
+
+static void hold(Bytes text, Bytes html) {
+    free(g_held_text.bytes);
+    free(g_held_html.bytes);
+    g_held_text = text;
+    g_held_html = html;
+}
+
+static void answer(const xcb_selection_request_event_t *ask) {
+    xcb_selection_notify_event_t note = { .response_type = XCB_SELECTION_NOTIFY, .time = ask->time, .requestor = ask->requestor,
+                                          .selection = ask->selection, .target = ask->target, .property = XCB_ATOM_NONE };
+    xcb_atom_t place = ask->property ? ask->property : ask->target, type = ask->target;
+    pthread_mutex_lock(&g_held_lock);
+    if (ask->selection == g_atoms[A_CLIPBOARD] && g_held_html.bytes) {
+        if (type == g_atoms[A_TARGETS]) {
+            xcb_atom_t all[] = { g_atoms[A_TARGETS], g_atoms[A_html], g_atoms[A_UTF8_STRING], g_atoms[A_plain_utf8], g_atoms[A_plain], XCB_ATOM_STRING };
+            xcb_change_property(g_serve, XCB_PROP_MODE_REPLACE, ask->requestor, place, XCB_ATOM_ATOM, 32, sizeof all / sizeof all[0], all);
+            note.property = place;
+        } else {
+            const Bytes *b = NULL;
+            if (type == g_atoms[A_html] || type == g_atoms[A_html_utf8]) b = &g_held_html;
+            else if (type == g_atoms[A_UTF8_STRING] || type == g_atoms[A_plain] || type == g_atoms[A_plain_utf8] || type == XCB_ATOM_STRING) b = &g_held_text;
+            if (b) {
+                xcb_change_property(g_serve, XCB_PROP_MODE_REPLACE, ask->requestor, place, type, 8, (uint32_t)b->len, b->bytes);
+                note.property = place;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_held_lock);
+    xcb_send_event(g_serve, 0, ask->requestor, XCB_EVENT_MASK_NO_EVENT, (const char *)&note);
+    xcb_flush(g_serve);
+}
+
+static void *serve(void *unused) {
+    (void)unused;
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_wait_for_event(g_serve))) {
+        int type = ev->response_type & 0x7f;
+        if (type == XCB_SELECTION_REQUEST) answer((const xcb_selection_request_event_t *)ev);
+        else if (type == XCB_SELECTION_CLEAR) {
+            pthread_mutex_lock(&g_held_lock);
+            // It may be ours again by now.
+            if (holder_on(g_serve) != g_holder) hold((Bytes){ NULL, 0 }, (Bytes){ NULL, 0 });
+            pthread_mutex_unlock(&g_held_lock);
+        }
+        free(ev);
+    }
+    return NULL;
+}
+
+static bool serving(void) {
+    static bool tried;
+    if (tried) return g_serve && !xcb_connection_has_error(g_serve);
+    tried = true;
+    int at = 0;
+    xcb_connection_t *x = xcb_connect(NULL, &at);
+    if (!x || xcb_connection_has_error(x)) { if (x) xcb_disconnect(x); return false; }
+    fcntl(xcb_get_file_descriptor(x), F_SETFD, FD_CLOEXEC);
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(x));
+    while (at-- > 0 && it.rem > 1) xcb_screen_next(&it);
+    if (!it.data) { xcb_disconnect(x); return false; }
+    g_holder = xcb_generate_id(x);
+    xcb_create_window(x, XCB_COPY_FROM_PARENT, g_holder, it.data->root, -10, -10, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
+                      it.data->root_visual, 0, NULL);
+    xcb_flush(x);
+    g_serve = x;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, serve, NULL) != 0) {
+        xcb_disconnect(x);
+        g_serve = NULL;
+        g_holder = XCB_NONE;
+        return false;
+    }
+    pthread_detach(thread);
+    return true;
+}
+
+uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) {
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    if ((wayland && *wayland) || !text_len || !html_len || html_len > COWORK_MAX_HTML || !connected() || !serving()) return 0;
+    // Each goes in one piece.
+    size_t most = (size_t)xcb_get_maximum_request_length(g_serve) * 4;
+    if (most < 4096 || text_len > most - 1024 || html_len > most - 1024) return 0;
+    Bytes t = copied(text, text_len), h = copied(html, html_len);
+    if (!t.bytes || !h.bytes) { free(t.bytes); free(h.bytes); return 0; }
+    pthread_mutex_lock(&g_held_lock);
+    hold(t, h);
+    xcb_set_selection_owner(g_serve, g_holder, g_atoms[A_CLIPBOARD], XCB_CURRENT_TIME);
+    bool ok = holder_on(g_serve) == g_holder;
+    if (!ok) hold((Bytes){ NULL, 0 }, (Bytes){ NULL, 0 });
+    pthread_mutex_unlock(&g_held_lock);
+    return ok;
+}
+
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) {
     // The second call, with enough room, gets what the first one read.
     static Bytes kept;
@@ -516,24 +634,32 @@ uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) {
     }
     free(kept.bytes);
     kept = (Bytes){ NULL, 0 };
-    int type = kind == COWORK_CLIP_FILES ? A_uri_list : A_png;
+    int type = kind == COWORK_CLIP_FILES ? A_uri_list : kind == COWORK_CLIP_HTML ? A_html : A_png;
     bool ok = false, asked = false;
     if (connected()) {
-        xcb_get_selection_owner_reply_t *owner = xcb_get_selection_owner_reply(g_x, xcb_get_selection_owner(g_x, g_atoms[A_CLIPBOARD]), NULL);
-        xcb_window_t holder = owner ? owner->owner : XCB_NONE;
-        free(owner);
+        xcb_window_t holder = holder_on(g_x);
         uint32_t pid;
+        if (holder && holder == g_holder) {
+            if (type != A_html) return 0;
+            pthread_mutex_lock(&g_held_lock);
+            if (g_held_html.bytes) kept = copied(g_held_html.bytes, g_held_html.len);
+            pthread_mutex_unlock(&g_held_lock);
+            ok = asked = kept.bytes != NULL;
+            holder = XCB_NONE;
+        }
         // `ui` puts only text there, and couldn't answer while this waits.
         if (holder && numbers(holder, g_atoms[A__NET_WM_PID], &pid, 1) && pid == (uint32_t)getpid()) return 0;
         Bytes offered;
         if (holder && selection(A_CLIPBOARD, g_atoms[A_TARGETS], XCB_CURRENT_TIME, &offered)) {
             asked = true;
             const xcb_atom_t *atoms = (const xcb_atom_t *)(const void *)offered.bytes;
-            bool has = false, text = false;
+            bool has = false, text = false, utf8 = false;
             for (size_t i = 0; i < offered.len / 4; i++) {
                 has |= atoms[i] == g_atoms[type];
+                utf8 |= atoms[i] == g_atoms[A_html_utf8];
                 text |= atoms[i] == g_atoms[A_UTF8_STRING] || atoms[i] == XCB_ATOM_STRING;
             }
+            if (!has && utf8 && type == A_html) { type = A_html_utf8; has = true; }
             // Cells of a sheet also come as a picture, but their text is worth more.
             if (has && !(text && type == A_png)) ok = selection(A_CLIPBOARD, g_atoms[type], XCB_CURRENT_TIME, &kept);
             free(offered.bytes);
@@ -543,14 +669,14 @@ uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) {
     if (!asked && wayland && *wayland) {
         Bytes types;
         if (from_wayland(NULL, &types)) {
-            char *wanted = kind == COWORK_CLIP_FILES ? "text/uri-list" : "image/png";
+            char *wanted = kind == COWORK_CLIP_FILES ? "text/uri-list" : kind == COWORK_CLIP_HTML ? "text/html" : "image/png";
             bool text = memmem(types.bytes, types.len, "text/plain", 10) != NULL;
             if (memmem(types.bytes, types.len, wanted, strlen(wanted)) && !(text && type == A_png)) ok = from_wayland(wanted, &kept);
             free(types.bytes);
         }
     }
     if (ok && kind == COWORK_CLIP_FILES) paths_in(&kept);
-    if (!ok || !kept.len) { free(kept.bytes); kept = (Bytes){ NULL, 0 }; return 0; }
+    if (!ok || !kept.len || (kind == COWORK_CLIP_HTML && kept.len > COWORK_MAX_HTML)) { free(kept.bytes); kept = (Bytes){ NULL, 0 }; return 0; }
     kept_kind = kind;
     if (kept.len > cap) return kept.len;
     return cowork_shell_clipboard(kind, out, cap);
@@ -566,6 +692,7 @@ uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, in
 uint64_t cowork_shell_areas(int64_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 uint64_t cowork_shell_order(uint64_t window, uint64_t what) { (void)window; (void)what; return 0; }
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
+uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) { (void)text; (void)text_len; (void)html; (void)html_len; return 0; }
 
 #endif
 

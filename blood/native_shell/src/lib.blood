@@ -95,6 +95,11 @@ pub service System {
     fn clipboard_files() -> Vec<str>
     /// A picture that comes without text.
     fn clipboard_png() -> Option<Vec<u8>>
+    /// The HTML on the clipboard, which browsers and office programs put beside their text.
+    fn clipboard_html() -> Option<str>
+    /// Puts text and the same as HTML on the clipboard. False where that can't be done, as on Wayland: then `ui` has to take
+    /// the text alone.
+    fn copy_html(text: str, html: str) -> bool
     /// Lets another process of this app come to the front.
     fn yield_front()
     /// Whether pages can show inside a window. Only macOS can so far.
@@ -159,6 +164,8 @@ pub shareable extern service SystemSys {
     fn tray(on: u64, rows: [u8]) -> u64 = "cowork_shell_tray"
     @target(os = "macos", os = "linux", os = "windows")
     fn clipboard(kind: u64, mut out: [u8]) -> u64 = "cowork_shell_clipboard"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn copy_html(text: [u8], html: [u8]) -> u64 = "cowork_shell_copy_html"
     @target(os = "macos", os = "linux", os = "windows")
     fn photo(bytes: [u8], mut out: [u8]) -> u64 = "cowork_shell_photo"
     @target(os = "macos", os = "linux", os = "windows")
@@ -240,6 +247,16 @@ pub layer System.Live: System needs { SystemSys } {
         if png.is_empty() { .None } else { .Some(move png) }
     }
 
+    fn clipboard_html() -> Option<str> {
+        let html = read_html(clipboard(2).view_of())
+        if html == "" { .None } else { .Some(move html) }
+    }
+
+    fn copy_html(text: str, html: str) -> bool {
+        if text == "" || html == "" { return false }
+        SystemSys.copy_html(text, if std.os.windows() { with_header(html) } else { with_charset(html) }) == 1
+    }
+
     fn yield_front() { SystemSys.yield_front() }
 
     fn hosts_pages() -> bool { SystemSys.pages_live() == 1 }
@@ -283,6 +300,8 @@ pub layer System.Nothing: System {
     fn tray(on: bool, _rows: Vec<Option<(u64, str)>>) -> bool { !on }
     fn clipboard_files() -> Vec<str> { [] }
     fn clipboard_png() -> Option<Vec<u8>> { .None }
+    fn clipboard_html() -> Option<str> { .None }
+    fn copy_html(_text: str, _html: str) -> bool { false }
     fn yield_front() {}
     fn hosts_pages() -> bool { false }
     fn hold_pages(_on: bool) {}

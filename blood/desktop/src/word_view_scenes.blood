@@ -222,7 +222,7 @@ priv fn WordDoc.paste_sample(mut d: WordDoc) needs { drawing_fonts.FontFiles } f
     d.session.go(mut d.fonts,.Document(.Back),.Caret)
     d.session.enter_key()?
     d.session.go(mut d.fonts,.Document(.Back),.Caret)
-    let _ = d.session.paste_rich(office_html.read(WEB_PAGE))?
+    d.paste_formatted(office_html.read(WEB_PAGE).text(),WEB_PAGE,.Unmarked,.None)?
 }
 
 /// Lays out and draws the pages after the first look at the window. True if that has to be drawn again.

@@ -6,6 +6,8 @@
 #include <shlobj.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "mark.h"
 #include "shell.h"
 
@@ -409,8 +411,91 @@ uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
     return 0;
 }
 
-// `ui.desktop` reads the clipboard here.
-uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
+// `ui.desktop` reads files and pictures off the clipboard here. This reads HTML, in the form that Windows gives it.
+
+static HWND g_clip_owner;
+static UINT g_html;
+
+static UINT html_format(void) {
+    if (!g_html) g_html = RegisterClipboardFormatW(L"HTML Format");
+    return g_html;
+}
+
+// Another program may have it open for a moment.
+static bool open_clipboard(HWND owner) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(5);
+    }
+    return false;
+}
+
+uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) {
+    if (kind != COWORK_CLIP_HTML) return 0;
+    // The second call, with enough room, gets what the first one read.
+    static uint8_t *kept;
+    static size_t kept_len;
+    if (!kept || cap < kept_len) {
+        free(kept);
+        kept = NULL;
+        kept_len = 0;
+        UINT format = html_format();
+        if (!format || !IsClipboardFormatAvailable(format) || !open_clipboard(NULL)) return 0;
+        HANDLE data = GetClipboardData(format);
+        size_t size = data ? GlobalSize(data) : 0;
+        const char *bytes = size && size <= COWORK_MAX_HTML ? GlobalLock(data) : NULL;
+        if (bytes) {
+            size_t len = strnlen(bytes, size);
+            kept = len ? malloc(len) : NULL;
+            if (kept) { memcpy(kept, bytes, len); kept_len = len; }
+            GlobalUnlock(data);
+        }
+        CloseClipboard();
+        if (!kept) return 0;
+        if (kept_len > cap) return kept_len;
+    }
+    size_t len = kept_len;
+    memcpy(out, kept, len);
+    free(kept);
+    kept = NULL;
+    kept_len = 0;
+    return len;
+}
+
+static bool give(UINT format, HGLOBAL data) {
+    if (SetClipboardData(format, data)) return true;
+    GlobalFree(data);
+    return false;
+}
+
+uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) {
+    UINT format = html_format();
+    if (!format || !text_len || !html_len || text_len > COWORK_MAX_HTML || html_len > COWORK_MAX_HTML) return 0;
+    // The clipboard needs a window as its owner.
+    if (!g_clip_owner) g_clip_owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_clip_owner) return 0;
+    int wide = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)text_len, NULL, 0);
+    if (wide <= 0) return 0;
+    HGLOBAL words = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, ((size_t)wide + 1) * sizeof(wchar_t));
+    HGLOBAL page = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, html_len + 1);
+    wchar_t *w = words ? GlobalLock(words) : NULL;
+    void *p = page ? GlobalLock(page) : NULL;
+    bool ok = w && p && MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)text_len, w, wide) > 0;
+    if (ok) memcpy(p, html, html_len);
+    if (w) GlobalUnlock(words);
+    if (p) GlobalUnlock(page);
+    if (!ok || !open_clipboard(g_clip_owner)) {
+        if (words) GlobalFree(words);
+        if (page) GlobalFree(page);
+        return 0;
+    }
+    EmptyClipboard();
+    ok = give(CF_UNICODETEXT, words);
+    if (ok) ok = give(format, page);
+    else GlobalFree(page);
+    CloseClipboard();
+    return ok;
+}
 
 void cowork_shell_yield(void) { AllowSetForegroundWindow(ASFW_ANY); }
 

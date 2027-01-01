@@ -119,7 +119,7 @@ enum SlidesAction {
     Resume { of: slide_files.WordsOf, anchor: u64, focus: u64 },
     NotesText(str), NotesComposing { text: str, caret: u64 }, NotesKey { key: ui.KeyIn, mods: ui.Mods },
     NotesPress { at: u64, clicks: u32, extend: bool }, NotesDrag(u64), NotesUp, NotesTo { at: u64, extend: bool }, NotesRow(u64), NotesFocus(bool),
-    Copy(bool), CopySlides(bool), Paste(bool), Pasted(str,PasteAs), PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
+    Copy(bool), CopySlides(bool), Paste(bool), Pasted(str,PasteAs), PastedRich(str,office_html.Rich), PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
     ChoosePicture, ChooseMedia,
     Zoom(i32), DismissError, Escape,
     File(SlidesFileAction),
@@ -262,7 +262,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
     // A command from a menu needs the words that were typed before it.
     if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
         | .Paint { .. } | .TurnRight | .NewSlide | .NewSlideAs(_) | .SetLayout(_) | .SetSize(_) | .CopySlides(_) | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
-        | .Extend(_) | .Choose(_) | .Go(_) | .MotionColor(_) | .Rehearse(_) | .MotionPanel | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete | .Present {
+        | .Extend(_) | .Choose(_) | .Go(_) | .MotionColor(_) | .Rehearse(_) | .MotionPanel | .Undo | .Redo | .Copy(_) | .PastedRich(_,_) | .PastedPicture(_) | .PastedFiles(_) | .Delete | .Present {
         if !d.finish(a.clone()) { return }
     }
     if a is .Motion(own) && !(own is .Edit(_) | .Type(_) | .Step(_) | .Done | .Cancel | .Volume { done: false, .. }) && !d.finish(a.clone()) { return }
@@ -329,6 +329,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .CopySlides(cut) => { d.selected = []; d.copy_chosen(cut) }
         .Paste(plain) => d.clip.read = .Some(plain)
         .Pasted(text,to) => d.paste_text(text,to)
+        .PastedRich(text,rich) => d.paste_formatted(text,move rich)
         .PastedPicture(bytes) => d.place_picture("Pasted picture.png",move bytes)
         .PastedFiles(paths) => d.paste_files(paths)
         .ChoosePicture => d.clip.choose_for = .Some(.Picture)
@@ -642,8 +643,8 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
 
 priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
     match move answer {
-        .Changed { facts, at, then, made, renamed, animation } => {
-            d.error = ""
+        .Changed { facts, at, then, made, renamed, animation, note } => {
+            d.error = note
             d.file.outcome = ""
             if d.ending { d.ending = false; d.typing = .None }
             if std.mem.take(mut d.committing) && d.typing.is_some() { let .Some(t) = std.mem.take(mut d.typing) else { return }; t.commit(); d.typing = .Some(t) }

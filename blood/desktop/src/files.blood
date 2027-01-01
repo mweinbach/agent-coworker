@@ -142,6 +142,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     s.browser.busy = false
     if s.is_beside_the_point() { return }
     if status != 200 && s.browser.again != "" { s.not_read_again(status); return }
+    if status == 404 && s.file_stayed_away(q.value,q.stamp) { return }
     if status != 200 { s.stop_reloading(); s.error = file_problem(status); return }
     let is_pdf = format(q.value) == .Pdf
     let most = most_bytes(q.value)
@@ -194,7 +195,7 @@ priv fn State.got_folder(mut s: State, q: Pending, status: u16, move body: Vec<u
         if path != host_path.join(q.value,name) || !allowed(s.root,path) || (host_path.file_name(path) ?? "") != name { continue }
         entries.push(Entry { path, name, folder: get(items[i],"isDirectory").as_bool() ?? false, bytes: loose.count_at(items[i],"sizeBytes") ?? 0 })
     }
-    if q.value == s.root { s.browser.folder = q.value.clone(); s.browser.items = move entries }
+    if q.value == s.root { s.browser.folder = q.value.clone(); s.browser.items = move entries; s.list_unfolded() }
     else { s.browser.inside.insert(q.value.clone(),move entries) }
 }
 

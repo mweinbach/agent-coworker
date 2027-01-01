@@ -1,0 +1,287 @@
+namespace desktop
+
+/// A window as the app opens it from the Finder.
+priv fn session_launch(home: str) -> State needs { std.sys.Fs, std.sys.Random } {
+    let s = State { home: home.clone() }
+    s.restore_preferences()
+    s.restore_known()
+    s.recall_session()
+    s.prepare_project(s.session_folder(""),false)
+    s.connect_for_session()
+    s.recall_drafts()
+    s.resume_session()
+    s
+}
+
+priv fn State.session_ends(mut s: State) needs { std.sys.Fs } {
+    s.store_preferences()
+    s.store_known()
+    s.keep_session()
+}
+
+priv fn State.session_connects(mut s: State) {
+    s.reconnect = false
+    s.ready()
+}
+
+priv fn State.session_asked(mut s: State, method: str) -> Pending {
+    for key in s.pending.keys_cloned() {
+        if s.pending.get_cloned(key) is .Some(p) && p.method == method && !is_whole_rpc(p) && !p.value.starts_with("usage-") {
+            let _ = s.pending.remove(key)
+            return p
+        }
+    }
+    Pending { method: "" }
+}
+
+priv fn session_row(id: str, title: str) -> std.json.Value {
+    loose.object([("id",loose.text(id)),("title",loose.text(title)),("model",loose.text("m")),("modelProvider",loose.text("openai")),("turns",loose.list([]))])
+}
+
+priv fn State.session_listed(mut s: State, move rows: Vec<std.json.Value>) {
+    let p = s.session_asked("thread/list")
+    let total = rows.len()
+    s.result(p,loose.object([("threads",loose.list(rows)),("total",number(total))]))
+}
+
+/// A home and a project with two files, one of them in a folder.
+priv fn session_home(base: str) -> (str,str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = host_path.join(base,"home")
+    let root = host_path.join(base,"work")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(host_path.join(root,"docs"))?
+    std.sys.Fs.write(host_path.join(root,"a.md"),std.bytes.of_str("# A"))?
+    std.sys.Fs.write(host_path.join(host_path.join(root,"docs"),"b.md"),std.bytes.of_str("# B"))?
+    let s = State { home: home.clone(), setup: Setup { status: .Completed } }
+    s.track_project(root)
+    s.store_preferences()
+    (home,root)
+}
+
+priv fn session_left(home: str, root: str) -> State needs { std.sys.Fs, std.sys.Random } {
+    let s = session_launch(home)
+    let docs = host_path.join(root,"docs")
+    let (a,b) = (host_path.join(root,"a.md"),host_path.join(docs,"b.md"))
+    s.chats = [Chat { id: "one", title: "One" },Chat { id: "two", title: "Two" }]
+    s.select("two")
+    s.files_open = true
+    s.chrome.rail = [.Files,.Context,.File(a),.File(b.clone())]
+    s.chrome.tab = .File(b)
+    s.browser.open.insert(docs,true)
+    s.session_ends()
+    s
+}
+
+test "the next launch goes back to the chat, the tabs, the file and the unfolded folders" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let docs = host_path.join(root,"docs")
+        let b = host_path.join(docs,"b.md")
+        let d = AllWindows { main: session_left(home,root) }
+        d.main.set_draft("Still to say")
+        let _ = d.keep_drafts(0,true)
+        if !std.os.windows() { assert std.sys.Fs.stat(host_path.join(home,SESSION_BASENAME))?.mode % 512 == 384 }
+
+        let s = session_launch(home)
+        assert s.root == root && s.active == "two" && s.title == "Two" && s.draft_text() == "Still to say"
+        assert s.project_nav.back.is_empty() && s.awaits_chat() && s.awaits_file()
+        assert s.files_open && s.chrome.rail == d.main.chrome.rail && s.chrome.tab == .File(b.clone())
+        // Quitting before the server is there loses nothing.
+        s.keep_session()
+        assert s.session.stored == d.main.session.stored
+        assert !s.session_turn() && !s.browser.busy
+
+        s.session_connects()
+        s.session_listed([session_row("two","Two, renamed"),session_row("one","One")])
+        let p = s.session_asked("thread/read")
+        s.result(p,loose.object([("thread",session_row("two","Two, renamed"))]))
+        assert s.active == "two" && s.title == "Two, renamed" && s.model == "m" && s.session.chat == "" && s.error == ""
+
+        for key in s.pending.keys_cloned() { if s.pending.get_view(key) is .Some(q) && q.method == "fs/list" { s.got_file(key,200,std.bytes.of_str("[]")) } }
+        assert s.browser.asked.contains(docs)
+        assert s.session_turn() && s.browser.busy
+        s.answer_read("# B")
+        s.finish_reading()
+        assert s.showing_file(b) && s.chrome.rail.len() == 4
+        let _ = s.session_turn()
+        assert s.session.file == "" && s.showing_file(b)
+    }
+}
+
+test "a chat that is gone or archived gives way to a new one and hands over its draft" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let _ = session_left(home,root)
+
+        let s = session_launch(home)
+        s.info = "Cowork was updated."
+        s.set_draft("Typed meanwhile")
+        s.session_connects()
+        s.session_listed([session_row("one","One")])
+        let p = s.session_asked("thread/read")
+        s.failed(p,"Thread not found")
+        assert s.active == "" && s.title == "New chat" && s.error == "" && s.info == "Cowork was updated."
+        assert s.draft_text() == "Typed meanwhile" && s.drafts.is_empty() && s.chat_at("two").is_none() && !s.loading
+
+        let old = session_launch(home)
+        old.session_connects()
+        old.screen = .Settings
+        let q = old.session_asked("thread/read")
+        old.result(q,loose.object([("thread",loose.object([("id",loose.text("two")),("title",loose.text("Two")),("archived",loose.flag(true)),("turns",loose.list([]))]))]))
+        assert old.active == "" && old.screen == .Settings && old.error == ""
+
+        // Another problem is told, and the draft waits in its chat.
+        let busy = session_launch(home)
+        busy.set_draft("For two")
+        busy.session_connects()
+        busy.session_listed([session_row("two","Two")])
+        let r = busy.session_asked("thread/read")
+        busy.failed(r,"Could not save or read session state.")
+        assert busy.active == "" && busy.error.contains("couldn't be opened again") && busy.drafts.len() == 1
+
+        // Later failures are as before.
+        busy.select("two")
+        let again = busy.session_asked("thread/read")
+        busy.failed(again,"Thread not found")
+        assert busy.active == "two" && busy.error == "Thread not found"
+    }
+}
+
+test "a chat that the known list lacks comes back too, and files that are gone stay away" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let _ = session_left(home,root)
+        std.sys.Fs.remove(host_path.join(home,KNOWN_BASENAME))?
+        let a = host_path.join(root,"a.md")
+        std.sys.Fs.remove(a)?
+        let s = session_launch(home)
+        assert s.active == "two" && s.title == "Two" && s.chrome.rail.len() == 3
+        s.session_connects()
+        let _ = s.session_turn()
+        s.got_file("desktop-file-${s.browser.stamp}",404,[])
+        assert s.error == "" && s.chrome.rail == [RailTab.Files,RailTab.Context] && s.chrome.tab == .Files && s.files_open
+    }
+}
+
+test "going elsewhere while the file comes back leaves the user there" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let _ = session_left(home,root)
+        let s = session_launch(home)
+        s.session_connects()
+        let _ = s.session_turn()
+        let id = "desktop-file-${s.browser.stamp}"
+        s.act(.Rail(.Show(.Context)))
+        assert s.session_turn() && !s.browser.busy
+        s.got_file(id,200,std.bytes.of_str("# B"))
+        s.finish_reading()
+        assert s.chrome.tab == .Context && s.open_path() == ""
+
+        let other = session_launch(home)
+        other.act(.Inspector)
+        other.session_connects()
+        let _ = other.session_turn()
+        assert !other.browser.busy && !other.files_open && other.session.file == ""
+    }
+}
+
+test "after a crash the chat and the tabs come back and the file waits for a click" {
+    let s = State { previous_exit_unclean: true, info: "Closed unexpectedly.", chats: [Chat { id: "one", title: "One" }] }
+    let root = if std.os.windows() { "C:\\work" } else { "/work" }
+    s.root = root.clone()
+    let file = RailTab.File(host_path.join(root,"a.md"))
+    s.go_back_to(LastPlace { folder: root.clone(), chat: "one", open: true, tabs: [.Files,file.clone()], tab: file.clone() })
+    assert s.active == "one" && s.info == "Closed unexpectedly." && s.chrome.tab == .Files && s.chrome.rail.len() == 2 && s.session.file == ""
+    s.active = ""
+    s.go_back_to(LastPlace { folder: root.clone(), open: true, tabs: [file.clone()], tab: file.clone() })
+    assert !s.files_open && s.chrome.rail == [file.clone()]
+}
+
+test "a chat without a project comes back in its own folder" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let s = session_launch(home)
+        s.open_quick_home()
+        assert s.one_off
+        s.chats = [Chat { id: "q", title: "Quick" }]
+        s.select("q")
+        s.session_ends()
+        let next = session_launch(home)
+        assert next.one_off && next.active == "q" && next.title == "Quick"
+        // A launch inside a known project stays there.
+        let inside = State { home: home.clone() }
+        inside.restore_preferences()
+        inside.recall_session()
+        assert inside.session_folder(root) == root
+        // Left at a new chat there, the last project opens as before.
+        next.select("")
+        next.session_ends()
+        let last = session_launch(home)
+        assert last.root == root && last.active == ""
+    }
+}
+
+test "turning it off forgets the place, and so does forgetting projects" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let (home,root) = session_home(tmp.path())?
+        let file = host_path.join(home,SESSION_BASENAME)
+        let s = session_left(home,root)
+        assert std.sys.Fs.exists(file)?
+        s.act(.Set(.Reopen))
+        s.session_ends()
+        assert !std.sys.Fs.exists(file)?
+        let off = session_launch(home)
+        assert !off.pages.options.reopen && off.active == "" && !off.files_open
+        s.act(.Set(.Reopen))
+        s.session_ends()
+        assert std.sys.Fs.exists(file)?
+        s.act(.ClearProjects)
+        s.session_ends()
+        assert !std.sys.Fs.exists(file)?
+
+        // Windows of their own neither read nor write it.
+        s.track_project(root)
+        s.session_ends()
+        let small = State { home: home.clone(), mode: .Quick, root: root.clone() }
+        small.recall_session()
+        small.keep_session()
+        assert !small.session.keeps && std.sys.Fs.exists(file)?
+    }
+}
+
+test "a damaged or foreign record is ignored or trimmed" {
+    assert LastPlace.read("nonsense").is_none()
+    assert LastPlace.read(r#"{"format":"other"}"#).is_none()
+    assert LastPlace.read(r#"{"format":"desktop-session-1","folder":"relative"}"#).is_none()
+    let root = if std.os.windows() { "C:\\work" } else { "/work" }
+    let body = loose.object([("format",loose.text(SESSION_FORMAT)),("folder",loose.text(root)),("open",loose.flag(true)),
+        ("tabs",loose.list([loose.text(host_path.join(host_path.parent(root) ?? "","secret")),loose.text("context"),loose.text("context")])),
+        ("tab",loose.text("what")),("folders",loose.list([loose.text(root),loose.text("x")]))]).encode()
+    let .Some(place) = LastPlace.read(body) else { assert false; return }
+    assert place.tabs == [RailTab.Context] && place.tab == .Context && place.folders.is_empty() && place.open
+
+    // A subagent comes back as the list of them, and a maximized file beside the chat.
+    let s = State { root: root.clone(), active: "one", title: "One", files_open: true }
+    s.chrome.rail = [.Context,.Agent { id: "h", name: "Helper" }]
+    s.chrome.tab = .Agent { id: "h", name: "Helper" }
+    let now = s.place_now()
+    assert now.tabs == [RailTab.Context] && now.tab == .Context
+    let file = RailTab.File(host_path.join(root,"a.md"))
+    s.chrome.rail = [file.clone()]
+    s.chrome.tab = file.clone()
+    s.screen = .Preview
+    s.files_open = false
+    assert s.place_now().open
+}

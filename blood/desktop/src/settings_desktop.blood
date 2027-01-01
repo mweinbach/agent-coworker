@@ -40,6 +40,11 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 
     section_header(mut v,p,"start","Projects","Cowork keeps the folder paths and unsent messages on this computer only.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"reopen",Setting { title: "Reopen the last project", about: "Otherwise the project picker shows at launch.", first: true }) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
+    let can = s.auto_start && s.persist_projects
+    setting(mut v,p,"session",Setting { title: "Reopen the last chat and files", about: "Go back to the chat and the files that were open. Otherwise Cowork starts with a new chat.",
+        meta: if can { "" } else { "Needs both reopening the last project and remembering recent projects." } }) { mut v =>
+        limited_switch(mut v,p,"session","Reopen the last chat and files",Flip { on: s.wants_session(), can },.Set(.Reopen))
+    }
     setting(mut v,p,"remember",Setting { title: "Remember recent projects", about: "Also keeps the messages that you haven't sent." }) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
     if !s.projects.is_empty() {
         setting(mut v,p,"forget",Setting { title: "Recent projects", about: counted(s.projects.len(),"folder") }) { mut v => press(mut v,p,"forget","","Clear",.Soft,true,.ClearProjects) }

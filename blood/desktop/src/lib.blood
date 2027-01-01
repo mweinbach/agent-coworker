@@ -16,6 +16,7 @@
 /// user action can grant access or send a draft from setup. The Rust reference
 /// can submit a starter directly and keep permission across launches.
 /// The choices for tools, MCP servers, memory and YOLO mode stay from one launch to the next, as in Rust.
+/// A launch goes back to the open chat, as in Rust, and also to the right column with its tabs, files and unfolded folders.
 /// Project defaults are separate from the model override for new chats. Spending
 /// totals cover recently opened root chats and preserve missing prices.
 /// The chat draws reports, charts, equations, handoffs and interactive blocks inside the message. Only a row that is
@@ -165,12 +166,14 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.pages.ease = system_ease()
     s.pages.zone = time_zone()
-    s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
-    s.connect_at_launch()
+    s.recall_session()
+    s.prepare_project(if explicit { folder } else { s.session_folder(folder) },explicit)
+    s.connect_for_session()
     s.recall_drafts()
     s.recall_rescue()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
+    s.resume_session()
     s.live_pages.hosts = native_shell.System.hosts_pages()
     let d = AllWindows { main: move s }
     if d.main.mode == .Main { d.native.restore(d.main.home) }
@@ -473,6 +476,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.settle_save_first() { dirty = true }
+    if s.session_turn() { dirty = true }
     if s.restart_if_due() { dirty = true }
     if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()

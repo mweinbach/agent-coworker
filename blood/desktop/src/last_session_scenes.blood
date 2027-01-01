@@ -1,0 +1,45 @@
+/// Scenes of a launch that goes back to where the last run was left.
+namespace desktop
+
+const SESSION_SCENES: str = """
+reopened-chat
+reopened-files
+reopened-tree
+"""
+
+fn State.session_scene(mut s: State, name: str) -> bool {
+    if !SESSION_SCENES.lines().contains(name) { return false }
+    let feed = std.mem.replace(mut s.feed,Feed {})
+    s.active = ""
+    s.title = "New chat"
+    let design = host_path.join(s.root,"Design")
+    let notes = host_path.join(design,"Launch notes.md")
+    let brief = host_path.join(s.root,"Launch brief.docx")
+    s.browser.folder = s.root.clone()
+    s.browser.items.push(Entry { path: design.clone(), name: "Design", bytes: 0, folder: true })
+    for (path,bytes) in [("Budget.xlsx",18400u64),("Launch brief.docx",42000),("Presentation.pptx",240000)] {
+        s.browser.items.push(Entry { path: host_path.join(s.root,path), name: path.clone(), folder: false, bytes })
+    }
+    let place = LastPlace { folder: s.root.clone(), chat: "thread", folders: [design.clone()] }
+    if name != "reopened-chat" {
+        place.open = true
+        place.tabs = [.Files,.File(brief),.File(notes.clone())]
+        place.tab = if name == "reopened-files" { RailTab.File(notes.clone()) } else { RailTab.Files }
+    }
+    let .Some(read) = LastPlace.read(place.body()) else { return true }
+    s.go_back_to(read)
+    s.feed = move feed
+    s.browser.inside.insert(design.clone(),[
+        Entry { path: notes.clone(), name: "Launch notes.md", bytes: 1852, folder: false },
+        Entry { path: host_path.join(design,"Logo.png"), name: "Logo.png", bytes: 52000, folder: false },
+    ])
+    if s.session.file != "" {
+        let content = "# Launch notes\n\nThe handoff is planned for **Friday**.\n\n## Before Thursday\n\n- Confirm the final copy with design\n- Book the validation slot\n- Share the revised timeline\n\n## Risks\n\nIf the design review moves, testing ends one day late."
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(notes,std.bytes.of_str(content)) })
+    }
+    s.session = LastSession {}
+    s.effects.clear()
+    s.pending.clear()
+    s.loading = false
+    true
+}

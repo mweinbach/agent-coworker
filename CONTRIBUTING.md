@@ -213,6 +213,7 @@ Key testing patterns:
 
 - **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`).
 - **Always run tests** before pushing: `cargo test --workspace && bun run test`
+- **CI**: CI does not run on pull requests or on single pushes, so test locally before merging. `.github/workflows/ci.yml`, `ci-macos.yml`, and `projections.yml` run on `main` every four hours. Each skips a scheduled run only when there are no new commits and its last run passed; after a failed run it tries again. To check a branch on demand, start one by hand with `gh workflow run ci.yml --ref <branch>`.
 - **Focused PRs**: Keep pull requests small and focused on a single concern.
 - **Code quality**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `bun run typecheck` (TypeScript strict, root + harness), `bun run check` (Biome), `bun run knip`, and `bun run docs:check` all run in CI.
 

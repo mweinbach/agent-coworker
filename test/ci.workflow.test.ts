@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const workflowPath = new URL("../.github/workflows/ci.yml", import.meta.url);
@@ -18,10 +18,14 @@ const rootPackage = JSON.parse(readFileSync(rootPackagePath, "utf8")) as {
 const setupBunAction = readFileSync(setupBunActionPath, "utf8");
 const bunVersion = readFileSync(bunVersionPath, "utf8").trim();
 type Workflow = {
+  on: Record<string, unknown>;
   concurrency: { group: string; "cancel-in-progress": string };
   jobs: Record<
     string,
     {
+      needs?: string | string[];
+      if?: string;
+      permissions?: Record<string, string>;
       strategy?: {
         matrix?: {
           include?: Array<{ group?: string; programs?: string }>;
@@ -234,22 +238,52 @@ describe("main CI workflow", () => {
     expect(remoteSmoke).toContain("https://mcp.grep.app");
   });
 
-  test("skips remote MCP smoke on fork pull requests", () => {
-    expect(workflow).toContain(
-      "if: needs.changes.outputs.rust == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)",
-    );
+  test("starts every check workflow only on a four-hour schedule or by hand", () => {
+    for (const name of ["ci.yml", "ci-macos.yml", "projections.yml"]) {
+      const parsed = Bun.YAML.parse(
+        readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8"),
+      ) as Workflow;
+      expect(Object.keys(parsed.on).sort(), name).toEqual(["schedule", "workflow_dispatch"]);
+      expect(parsed.on.schedule, name).toEqual([{ cron: "17 */4 * * *" }]);
+      expect(parsed.concurrency["cancel-in-progress"], name).toBe(
+        "${{ github.ref != 'refs/heads/main' }}",
+      );
+
+      const { gate, ...checks } = parsed.jobs;
+      expect(gate?.permissions?.actions, name).toBe("read");
+      expect(
+        gate?.steps.some((step) => step.uses === "./.github/actions/ci-schedule-gate"),
+        name,
+      ).toBe(true);
+      expect(Object.keys(checks).length, name).toBeGreaterThan(0);
+      for (const [id, job] of Object.entries(checks)) {
+        expect([job.needs].flat(), `${name}: ${id}`).toContain("gate");
+        expect(job.if, `${name}: ${id}`).toStartWith("needs.gate.outputs.run == 'true'");
+      }
+    }
   });
 
-  test("path-filters pull request jobs while running everything on push and dispatch", () => {
-    const mainChanges = (jobs as Record<string, { "runs-on"?: string }>).changes;
-    const macChanges = (mac.jobs as Record<string, { "runs-on"?: string }>).changes;
-    expect(mainChanges?.["runs-on"]).toBe("ubuntu-latest");
-    expect(macChanges?.["runs-on"]).toBe("ubuntu-latest");
-    expect(workflow).toContain("needs.changes.outputs.blood == 'true'");
-    expect(workflow).toContain("needs.changes.outputs.rust == 'true'");
-    expect(workflow).toContain("needs.changes.outputs.lint == 'true'");
-    expect(macWorkflow).toContain("needs.changes.outputs.macos_smoke == 'true'");
-    expect(macWorkflow).toContain("needs.changes.outputs.blood == 'true'");
+  test("leaves no workflow that starts on pull requests or pushes to main", () => {
+    const dir = new URL("../.github/workflows/", import.meta.url);
+    expect(existsSync(new URL("auto-update-pr-branches.yml", dir))).toBe(false);
+    for (const name of readdirSync(dir)) {
+      const { on } = Bun.YAML.parse(readFileSync(new URL(name, dir), "utf8")) as {
+        on: Record<string, Record<string, string[]> | null>;
+      };
+      expect(on, name).not.toHaveProperty("pull_request");
+      expect(on, name).not.toHaveProperty("pull_request_target");
+      expect(on, name).not.toHaveProperty("merge_group");
+      if (!("push" in on)) continue;
+      const push = on.push ?? {};
+      // Releases start from tags, and the icon builder only from other branches.
+      const tagsOnly = push.tags !== undefined && push.branches === undefined;
+      expect(tagsOnly || (push["branches-ignore"] ?? []).includes("main"), name).toBe(true);
+    }
+  });
+
+  test("keeps Blood unpinned in CI", () => {
+    expect(workflow).not.toContain("BLOOD_VERSION");
+    expect(macWorkflow).not.toContain("BLOOD_VERSION");
   });
 
   test("checks the Blood port and the schema it generates", () => {
@@ -521,7 +555,7 @@ describe("main CI workflow", () => {
     // Third-party actions stay pinned to immutable commit SHAs.
     expect(setupRustAction).toMatch(/uses: Swatinem\/rust-cache@[0-9a-f]{40}\b/);
     const expectedSaveExpr =
-      "inputs.save-cache == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testing')";
+      "inputs.save-cache == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'";
     expect(setupRustAction).toContain(`save-if: \${{ ${expectedSaveExpr} }}`);
     expect(setupRustAction).toContain(`cache-on-failure: \${{ ${expectedSaveExpr} }}`);
     expect(setupRustAction).toContain("rustup toolchain install");

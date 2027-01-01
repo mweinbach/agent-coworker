@@ -1,20 +1,18 @@
 name: CI (macOS)
 
 # GitHub gives us only a few macOS machines at a time, and these jobs need seven of them, some for over an hour.
-# So a run on another branch starts only from a pull request or by hand:
+# So main is checked every four hours at most, and any other branch only by hand:
 #   gh api -X POST repos/OWNER/REPO/actions/workflows/ci-macos.yml/dispatches -f ref=BRANCH
 on:
-  push:
-    branches:
-      - main
-      - testing
-  pull_request:
+  schedule:
+    # Every four hours. GitHub runs schedules on the default branch only.
+    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# At most one run on main at a time, which always finishes, and the newest push waits for it.
+# At most one run on main at a time, which always finishes, and the newest run waits for it.
 concurrency:
   group: ci-run-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -29,74 +27,32 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
-  changes:
-    name: Detect changed paths
+  # Skips a scheduled run only when there are no new commits and the last run passed.
+  gate:
+    name: Decide whether to run
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      macos_smoke: ${{ steps.filter.outputs.macos_smoke }}
-      blood: ${{ steps.filter.outputs.blood }}
+      run: ${{ steps.gate.outputs.run }}
     steps:
       - name: Checkout
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          persist-credentials: false
 
-      - name: Classify changed files
-        id: filter
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          emit_all_true() {
-            echo "macos_smoke=true" >> "$GITHUB_OUTPUT"
-            echo "blood=true" >> "$GITHUB_OUTPUT"
-          }
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            emit_all_true
-            exit 0
-          fi
-          # Only diff HEAD^1..HEAD when checkout produced a PR merge commit (has a second parent).
-          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1 || \
-             ! changed="$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null)"; then
-            emit_all_true
-            exit 0
-          fi
-          macos_smoke=false blood=false
-          while IFS= read -r file; do
-            [ -n "$file" ] || continue
-            case "$file" in
-              .github/workflows/ci-macos.yml)
-                emit_all_true
-                exit 0
-                ;;
-              .github/actions/setup-rust-cache/*|.github/actions/setup-bun/*)
-                macos_smoke=true ;;
-              .github/*)
-                ;;
-              blood/*)
-                blood=true ;;
-              crates/cowork-protocol/src/ws_jsonrpc_schema.json|crates/*/tests/fixtures/interop/*|crates/cowork-office/tests/fixtures/*)
-                macos_smoke=true; blood=true ;;
-              config/*|prompts/*|skills/*|workflows/*)
-                macos_smoke=true; blood=true ;;
-              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|src/*|packages/*|scripts/*|test/*|apps/mobile/*|package.json|bun.lock|.bun-version|tsconfig.json)
-                macos_smoke=true ;;
-              *.md|docs/*|agent_docs/*|.opencode/*|.codex/*|.claude/*|.agents/*|.gitignore|LICENSE*)
-                ;;
-              *)
-                macos_smoke=true ;;
-            esac
-          done <<< "$changed"
-          echo "macos_smoke=$macos_smoke" >> "$GITHUB_OUTPUT"
-          echo "blood=$blood" >> "$GITHUB_OUTPUT"
+      - name: Decide
+        id: gate
+        uses: ./.github/actions/ci-schedule-gate
+        with:
+          token: ${{ github.token }}
 
   macos-smoke:
     name: macOS ARM64 smoke
-    needs: changes
-    if: needs.changes.outputs.macos_smoke == 'true'
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -147,8 +103,8 @@ jobs:
 
   blood:
     name: Blood (macos-arm64)
-    needs: changes
-    if: needs.changes.outputs.blood == 'true'
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: xcode-27
     timeout-minutes: 35
     defaults:
@@ -180,8 +136,8 @@ jobs:
 
   blood-test:
     name: Blood tests (macos-arm64, ${{ matrix.part }})
-    needs: changes
-    if: needs.changes.outputs.blood == 'true'
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: xcode-27
     # Compiling the server and harness tests needs far more memory than the runner has, so it takes about three
     # times as long as on Linux.

@@ -7,7 +7,7 @@ inputs:
     required: false
     default: root
   save-cache:
-    description: Allow saving a new Cargo cache on pushes to main/testing (PRs and tag releases always restore only). Set to false for read-only or release jobs.
+    description: Allow saving a new Cargo cache in scheduled and manual runs on main (other branches and tag releases always restore only). Set to false for read-only or release jobs.
     required: false
     default: "true"
 
@@ -25,8 +25,8 @@ runs:
 
     # Keys on rustc version, Cargo.lock, every Cargo.toml / build.rs, and the
     # selected scope; prunes stale workspace artifacts before saving so the
-    # target cache does not grow without bound across restores. Save only on
-    # pushes to main/testing (including on failure) so PR builds do not thrash
+    # target cache does not grow without bound across restores. Save only in
+    # CI runs on main (including on failure) so other branches do not thrash
     # GitHub's 10 GB repo cache cap and failing default-branch runs do not freeze
     # caches at an older commit.
     - name: Restore Cargo caches
@@ -34,5 +34,5 @@ runs:
       with:
         shared-key: ${{ inputs.cache-scope }}
         workspaces: ". -> target"
-        save-if: ${{ inputs.save-cache == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testing') }}
-        cache-on-failure: ${{ inputs.save-cache == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testing') }}
+        save-if: ${{ inputs.save-cache == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
+        cache-on-failure: ${{ inputs.save-cache == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}

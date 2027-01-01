@@ -39,6 +39,29 @@ test "Strict base64 accepts pasted data URLs, whitespace and omitted padding" {
     }
 }
 
+test "Plain base64 decodes to the same bytes as base64 with whitespace" {
+    let all: Vec<u8> = [i.to_u8() for i in 0u64..256]
+    for n in [1u64, 2, 3, 4, 5, 6, 47, 48, 49, 255, 256] {
+        let want: Vec<u8> = [all[255 - i] for i in 0..n]
+        for alphabet in [std.enc.Base64.Standard, std.enc.Base64.StandardNoPad] {
+            let plain = std.enc.base64_str(want, alphabet)
+            assert inline_bytes(plain)? == want
+            assert inline_bytes("data:image/png;base64,$plain")? == want
+            assert inline_bytes("${plain[0..1]}\n${plain[1..plain.len()]} ")? == want
+        }
+    }
+}
+
+test "Plain base64 keeps the errors of the strict decoder" {
+    // Empty, bad lengths, stray padding, unused bits that are set, the URL alphabet and junk.
+    for bad in ["", "AAAAA", "AA=", "A===", "====", "AA=A", "Zh==", "Zh", "Zm9=", "Zm9", "-_8", "-_8=", "AAA\0", "AA\u{7f}A", "AA\u{a0}AA", "data:;base64,"] {
+        assert (try inline_bytes(bad)) is .Err(e) && e.message == "Invalid base64 file attachment."
+    }
+    // The longest encoded text holds two bytes more than the limit.
+    let over = std.text.repeat("AAAA", MAX_ENCODED / 4)
+    assert (try inline_bytes(over)) is .Err(e) && e.message == "File too large to send inline (max 25MB)"
+}
+
 fn fixture_data(dir: str) -> storage.SessionData {
     storage.SessionData { title: "Fixture", provider: .Openai, model: "local", working_directory: dir.clone(), created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }
 }

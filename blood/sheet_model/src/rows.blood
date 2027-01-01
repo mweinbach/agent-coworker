@@ -284,7 +284,7 @@ pub fn Rows.range(r: Rows, first: u32, last: u32) -> RowsIter {
 
 pub fn Rows.iter(r: Rows) -> RowsIter { RowsIter { rows: r, block: 0, at: 0, last: std.u32.MAX } }
 
-pub impl std.Iter<RowPlace> for RowsIter {
+impl std.Iter<RowPlace> for RowsIter {
     fn next(mut s: RowsIter) -> Option<RowPlace> {
         if s.block < s.rows.blocks.len() && s.at >= s.rows.blocks[s.block].numbers.len() {
             s.block += 1
@@ -364,7 +364,7 @@ fn joined(a: Option<Area>, b: Option<Area>) -> Option<Area> {
 }
 
 /// Whether two sheets have the same rows. The numbers of their texts can be different.
-pub impl std.Eq for Rows {
+impl std.Eq for Rows {
     fn eq(a: Rows, b: Rows) -> bool {
         if a.len() != b.len() || a.cell_count() != b.cell_count() { return false }
         let others = b.iter()

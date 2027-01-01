@@ -10,7 +10,7 @@ priv struct TestFont {
     size: Vec<u32> = []
 }
 
-pub impl Glyphs for TestFont {
+impl Glyphs for TestFont {
     fn glyph(f: TestFont, c: u32) -> u32 {
         let (low, high) = (0u64, f.cmap.len() / 2)
         while low < high {

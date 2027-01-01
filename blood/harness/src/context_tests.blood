@@ -126,7 +126,7 @@ priv fn session_patch(id: str, raw: str) -> protocol.SessionConfigSetParams fail
 }
 
 test "single tool calling changes merge over inherited and persisted thread settings and require an idle turn" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-tool-calling")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: config.join(tmp.path(),"work"), root: config.join(tmp.path(),"home"),

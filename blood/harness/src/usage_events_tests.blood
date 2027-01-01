@@ -41,7 +41,7 @@ priv fn WatchedTurn.methods(t: WatchedTurn) -> Vec<str> { [loose.string_at(f,"me
 priv fn WatchedTurn.params(t: WatchedTurn, at: u64) -> std.json.Value { loose.member(t.seen[at],"params") ?? .Null }
 
 test "a turn sends its totals after every model call and warns once, after the totals that reach the limit" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let t = budget_turn(.Some(0.00005),.None)?
         assert t.done.success
         assert t.methods() == [
@@ -59,7 +59,7 @@ test "a turn sends its totals after every model call and warns once, after the t
 }
 
 test "the hard limit stops the turn and the chat says why" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let t = budget_turn(.None,.Some(0.00001))?
         assert !t.done.success && t.done.usage is .Some(u) && u.total_tokens == 5
         let names = t.methods()

@@ -24,7 +24,7 @@ priv fn has_note(home: harness.Home) -> bool needs { harness.Disk, tool_files.Fi
 }
 
 test "a model learns from a finished turn, and again when the person asks, without holding up the socket" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("memory-runs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())

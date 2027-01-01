@@ -142,7 +142,7 @@ fn TextFonts.picture_of(f: TextFonts, face: drawing.FaceId, glyph: u32) -> Optio
     }
 }
 
-pub impl drawing_raster.GlyphSource for TextFonts {
+impl drawing_raster.GlyphSource for TextFonts {
     fn style(f: TextFonts, face: drawing.FaceId) -> Option<drawing_raster.FaceStyle> {
         let one = f.book.get(face)
         .Some(drawing_raster.FaceStyle {
@@ -159,7 +159,7 @@ pub impl drawing_raster.GlyphSource for TextFonts {
     }
 }
 
-pub impl drawing_pdf.Fonts for TextFonts {
+impl drawing_pdf.Fonts for TextFonts {
     fn face(f: TextFonts, id: drawing.FaceId) -> Option<drawing_pdf.Face> {
         let one = f.book.get(id)
         // A face that laid out no text has a number of its own.

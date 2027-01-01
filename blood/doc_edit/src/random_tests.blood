@@ -336,7 +336,7 @@ fn is_section_end(d: doc_files.Docx, op: str) -> bool {
     false
 }
 
-fn message_of(done: Result<Outcome, Error>) -> str { match done { .Ok(o) => "${o.summary}", .Err(Error { message }) => "$message" } }
+fn message_of(done: Result<Outcome, Error>) -> str { match done { .Ok(o) => "${o.summary}", .Err(Error { message, .. }) => "$message" } }
 
 test "random tracked changes can be accepted and rejected" {
     provide { std.sys.Host } {
@@ -397,7 +397,7 @@ fn random_clips(from: [u8], file: [u8], source: Source, seed: u64) -> str fails 
         if state_of(e) != before { return "seed $seed\n${log}Copying changes something. ${office_fixtures.difference(state_of(e), before)}" }
         let done: Result<Caret, Error> = if way == 0 { try e.paste_rich(at, offset, office_html.read(html)) } else {
             match copied {
-                .Err(Error { message }) => .Err(error("$message"))
+                .Err(Error { message, .. }) => .Err(error("$message"))
                 .Ok(c) => if way == 1 { try e.paste(at, offset, c, source) } else { try e.paste_rich(at, offset, c.rich()) }
             }
         }

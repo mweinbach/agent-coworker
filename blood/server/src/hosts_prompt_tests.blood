@@ -1,7 +1,7 @@
 namespace server
 
 test "only the main agent sees the checklist, and only if it can change it" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let temp = std.r#test.TempDir.with_prefix("isolated-host-state")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = config.canonicalize(temp.path())

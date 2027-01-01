@@ -287,7 +287,7 @@ fn differing_documents() -> str needs { std.sys.Fs } fails { Error, std.sys.IoEr
         }
         let differs = match move made {
             // Rust doesn't know `equations`.
-            .Err(Error { message }) => office_fixtures.difference(message.replace("`markdown`, `equations`", "`markdown`"), wanted)
+            .Err(Error { message, .. }) => office_fixtures.difference(message.replace("`markdown`, `equations`", "`markdown`"), wanted)
             .Ok(edited) => if wanted.is_empty() { "${difference_of_parts(before, edited.bytes, one.get("parts")?)?}${office_fixtures.difference(outcomes_text(edited), wanted_outcomes(one))}" } else { "It should fail: $wanted" }
         }
         if !differs.is_empty() { out.push("${one.get("spec")?.encode()}\n$differs\n") }
@@ -312,7 +312,7 @@ fn items_first(v: std.json.Value) -> str { if v.at_view(0) is .Some(id) { "${id.
 fn difference_of_paste(move e: Editor, end: Result<Caret, Error>, before: FileParts, wanted: std.json.Value) -> str fails { Error, doc_files.Error } {
     let failure = text_at_key(wanted, "error")
     match end {
-        .Err(Error { message }) => office_fixtures.difference(message, failure)
+        .Err(Error { message, .. }) => office_fixtures.difference(message, failure)
         .Ok(caret) => {
             if !failure.is_empty() { return "It should fail: $failure" }
             let .Some(parts) = wanted.get_view("parts") else { return "The case is incomplete." }

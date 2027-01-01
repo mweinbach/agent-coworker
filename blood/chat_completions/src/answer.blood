@@ -54,7 +54,7 @@ pub fn AnswerReader.new(quirks: Quirks, request: inference.StepRequest) -> Answe
     }
 }
 
-pub impl inference.AnswerReader for AnswerReader {
+impl inference.AnswerReader for AnswerReader {
     fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
         let trimmed = data.trim()
         if trimmed == "" { return false }

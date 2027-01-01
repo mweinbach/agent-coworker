@@ -45,7 +45,7 @@ pub struct AnswerReader {
 /// `turn_id` is in the names of the thinking.
 pub fn AnswerReader.new(model: str, turn_id: str) -> AnswerReader { AnswerReader { model: model.clone(), turn_id: turn_id.clone() } }
 
-pub impl inference.AnswerReader for AnswerReader {
+impl inference.AnswerReader for AnswerReader {
     fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
         let event = std.json.Value.parse(data) catch { bad => fail unreadable(bad.format()) }
         let std.json.Value.Object { keys, values } = event else { fail unreadable("an event isn't an object") }

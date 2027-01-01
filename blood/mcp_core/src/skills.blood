@@ -150,7 +150,7 @@ pub fn Skill.instructions(s: Skill, text: str) -> str fails { Error } {
         let end = text.find_from("\n", i) ?? text.len()
         let line = text[i..end]
         if line == "---" || line == "---\r" {
-            let head = yaml.parse_with(text[start..i], yaml.Options { max_depth: 32, max_nodes: 10_000, max_alias_expansions: 100, allow_duplicate_keys: false }) catch {
+            let head = yaml.Doc.parse(text[start..i], yaml.Options { max_depth: 32, max_nodes: 10_000, max_alias_expansions: 100, allow_duplicate_keys: false }) catch {
                 e => fail error("SKILL.md frontmatter is invalid: ${clean_line(e.msg, 200)} in line ${e.line}")
             }
             let left: u64 = 10_000

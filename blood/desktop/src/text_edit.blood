@@ -58,6 +58,8 @@ enum TextEdits {
     Toggle, Pane(PaneDo), Pasted(str),
     Save { overwrites: bool }, SaveUtf8, Reload, Stay, Leave { saves: bool }, Dismiss,
     Find(PdfFindStep), Words(str), With(str), Replace, ReplaceAll, Refocus,
+    /// For Markdown.
+    Format(MdFormat),
 }
 
 /// Whether a message only follows the pointer or the keyboard, so that an open menu stays.
@@ -388,6 +390,9 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
             // Files with this byte count as binary, so the next look would refuse the file.
             let clean = if text.contains("\u{0}") { text.replace("\u{0}","") } else { text }
             if s.preview.editing[0].pane.text.len()+clean.len() > EDIT_BYTES { s.error = "The file would get too long to edit here."; return }
+            let pane: view EditPane = s.preview.editing[0].pane
+            let link: Option<MdEdit> = if s.preview.kind is .Markdown { md_pasted_link(pane.text,pane.from(),pane.to(),clean) } else { .None }
+            if link is .Some(e) { s.rewrite_text(e); return }
             s.edit_text { mut p => let _ = p.act(.Type { text: clean.clone(), room: room.clone() }) }
         }
         .Save { overwrites } => { if overwrites { s.preview.editing[0].wants_focus = true }; s.save_text(overwrites) }
@@ -407,6 +412,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
         .With(words) => if std.mem.replace(mut s.preview.editing[0].find,.None) is .Some(find) { find.with = shorten(words,4096); s.preview.editing[0].find = .Some(move find) }
         .Replace => s.replace_one()
         .ReplaceAll => s.replace_all()
+        .Format(f) => s.format_text(f)
     }
 }
 
@@ -415,6 +421,17 @@ priv fn State.edit_text(mut s: State, body: (mut EditPane) -> ()) {
     let before = s.preview.editing[0].pane.text.clone()
     body(mut s.preview.editing[0].pane)
     if s.preview.editing[0].pane.text != before { s.text_changed() }
+}
+
+priv fn State.format_text(mut s: State, f: MdFormat) {
+    if !s.edit_open() || !(s.preview.kind is .Markdown) { return }
+    s.rewrite_text(md_edit(s.preview.editing[0].pane,f))
+    s.preview.editing[0].wants_focus = true
+}
+
+priv fn State.rewrite_text(mut s: State, e: MdEdit) {
+    if !md_fits(s.preview.editing[0].pane,e) { s.error = "The file would get too long to edit here."; return }
+    s.edit_text { mut p => md_apply(mut p,e) }
 }
 
 priv fn State.text_changed(mut s: State) {
@@ -439,9 +456,14 @@ priv fn State.edit_pane_action(mut s: State, move what: PaneDo) {
             let (from,to) = (s.preview.editing[0].pane.from(),s.preview.editing[0].pane.to())
             if at < from || at > to || from == to { s.preview.editing[0].pane.select(at,at) }
             s.popup = Popup { key: "context edit", at: ui.Rect.new(x,y,0.0,0.0), items: edit_menu(s.preview.editing[0]) }
+            if s.preview.kind is .Markdown { s.popup.items.push(md_menu(s.preview.editing[0].pane)) }
             return
         }
         .Type { text, .. } => if s.preview.editing[0].pane.text.len()+text.len() > EDIT_BYTES { s.error = "The file would get too long to edit here."; return }
+        .Key { key, mods, room } => if s.preview.kind is .Markdown {
+            if md_key(key,mods) is .Some(f) { s.preview.editing[0].pane.room = room.clone(); s.format_text(f); return }
+            if md_keyed(s.preview.editing[0].pane,key,mods) is .Some(e) { s.preview.editing[0].pane.room = room.clone(); s.rewrite_text(e); return }
+        }
         _ => {}
     }
     let is_menu = what is .Copy | .Cut | .Undo(_)

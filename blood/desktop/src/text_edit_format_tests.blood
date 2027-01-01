@@ -1,0 +1,236 @@
+/// Formatting Markdown in the text editor. In these texts `¦` is the caret, and what is between `«` and `»` is selected.
+namespace desktop
+
+priv fn md_sample(marked: str, path: str = "Notes.md") -> State {
+    let at = marked.find("¦") ?? marked.find("«") ?? 0
+    let end = if marked.contains("¦") { at } else { (marked.find("»") ?? at+2)-2 }
+    let s = written(path,marked.replace("¦","").replace("«","").replace("»",""))
+    s.act(.Edit(.Toggle))
+    s.screen = .Preview
+    s.preview.editing[0].pane.select(at,end)
+    s
+}
+
+priv fn md_seen(s: State) -> str {
+    let e: view TextEdit = s.preview.editing[0]
+    let (a,b) = (e.pane.from(),e.pane.to())
+    let t = e.pane.text.clone()
+    if a == b { "${t[0..a]}¦${t[a..]}" } else { "${t[0..a]}«${t[a..b]}»${t[b..]}" }
+}
+
+priv fn md_after(marked: str, f: MdFormat) -> str {
+    let s = md_sample(marked)
+    s.act(.Edit(.Format(f)))
+    md_seen(s)
+}
+
+priv fn md_press(mut s: State, key: ui.KeyIn, mods: ui.Mods) { s.act(.Edit(.Pane(.Key { key, mods, room: PaneRoom {} }))) }
+
+priv fn md_pressed(marked: str, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) -> str {
+    let s = md_sample(marked)
+    md_press(mut s,key,mods)
+    md_seen(s)
+}
+
+test "signs go around the selected words and come off again, each in one step" {
+    for (f,sign) in [(MdFormat.Bold,"**"),(.Italic,"*"),(.Strike,"~~"),(.Code,"`")] {
+        let s = md_sample("A «café» here")
+        assert !md_shows(s.preview.editing[0].pane,f)
+        s.act(.Edit(.Format(f)))
+        let once = "A $sign«café»$sign here"
+        assert md_seen(s) == once && s.preview.dirty && s.preview.editing[0].wants_focus
+        assert md_shows(s.preview.editing[0].pane,f)
+        s.act(.Edit(.Format(f)))
+        assert md_seen(s) == "A «café» here" && !s.preview.dirty
+        s.act(.UndoFile)
+        assert md_seen(s) == once
+        s.act(.RedoFile)
+        assert md_seen(s) == "A «café» here"
+    }
+}
+
+test "bold and italic keep apart, and spaces stay outside" {
+    assert md_after("**«word»**",.Italic) == "***«word»***"
+    assert md_after("***«word»***",.Italic) == "**«word»**"
+    assert md_after("***«word»***",.Bold) == "*«word»*"
+    assert md_after("«**word**»",.Bold) == "«word»"
+    assert md_after("one« two »three",.Bold) == "one **«two»** three"
+    assert md_after("«**a** and **b**»",.Bold) == "**«**a** and **b**»**"
+    assert md_after("**some w¦ords** here",.Bold) == "some w¦ords here"
+    assert md_after("**a** ¦**b**",.Bold) == "**a** **¦****b**"
+}
+
+test "without a selection the signs wait for words" {
+    assert md_after("a ¦",.Bold) == "a **¦**"
+    assert md_after("a **¦**",.Bold) == "a ¦"
+    assert md_after("a **¦**",.Italic) == "a ***¦***"
+    assert md_after("`¦`",.Code) == "¦"
+}
+
+test "several lines get signs of their own, and code a fence" {
+    assert md_after("«- one\n\n- two\n»three",.Bold) == "- **«one**\n\n- **two»**\nthree"
+    assert md_after("- **«one**\n\n- **two»**",.Bold) == "- «one\n\n- two»"
+    assert md_after("«**one**\ntwo»",.Bold) == "**«one**\n**two»**"
+    assert md_after("«- item\n»next",.Italic) == "- *«item»*\nnext"
+    assert md_after("«a\nb»",.Code) == "```\n«a\nb»\n```"
+    assert md_after("```\n«a\nb»\n```",.Code) == "«a\nb»"
+    assert md_after("«```\na\nb\n```»",.Code) == "«a\nb»"
+}
+
+test "a link asks for what is missing" {
+    assert md_after("See «this»",.Link) == "See [this](«https://»)"
+    assert md_after("See ¦",.Link) == "See [«text»](https://)"
+    assert md_after("«https://example.com»",.Link) == "[«text»](https://example.com)"
+    assert md_after("[th¦is](a/b)",.Link) == "[this](«a/b»)"
+    let s = md_sample("See «this»")
+    s.act(.Edit(.Pasted("https://example.com\n")))
+    assert md_seen(s) == "See [this](https://example.com)¦"
+    let t = md_sample("See «this»")
+    t.act(.Edit(.Pasted("that")))
+    assert md_seen(t) == "See that¦"
+}
+
+test "headings and lists replace the signs before a line" {
+    assert md_after("Ti¦tle",.Heading(2)) == "## Ti¦tle"
+    assert md_after("¦Title",.Heading(1)) == "# ¦Title"
+    assert md_after("a\n¦",.Heading(3)) == "a\n### ¦"
+    assert md_after("## Ti¦tle",.Heading(2)) == "## Ti¦tle"
+    assert md_after("## Ti¦tle",.Normal) == "Ti¦tle"
+    assert md_after("- it¦em",.Heading(1)) == "# it¦em"
+    assert md_after("  it¦em",.Bullets) == "  - it¦em"
+    assert md_after("* it¦em",.Bullets) == "it¦em"
+    assert md_after("«one\n\ntwo\n»three",.Numbers) == "«1. one\n\n2. two»\nthree"
+    assert md_after("4. four\nfive¦",.Numbers) == "4. four\n5. five¦"
+    assert md_after("«a\n  b\n  c\nd»",.Numbers) == "«1. a\n  1. b\n  2. c\n2. d»"
+    assert md_after("«- [x] done\nopen»",.Tasks) == "«- [x] done\n- [ ] open»"
+    assert md_after("> said¦",.Bullets) == "> - said¦"
+    assert md_after("«a\n\nb»",.Quote) == "«> a\n>\n> b»"
+    assert md_after("«> a\n>\n> b»",.Quote) == "«a\n\nb»"
+    assert md_after("> said¦",.Normal) == "said¦"
+}
+
+test "Enter goes on with lists and quotes, and ends them" {
+    for (line,next) in [("    - résumé","    - "),("- [x] done","- [ ] "),("  9. nine","  10. "),("3) item","4) "),("> quote","> ")] {
+        let s = md_sample("$line¦")
+        md_press(mut s,.Enter,ui.Mods {})
+        assert md_seen(s) == "$line\n$next¦"
+        md_press(mut s,.Enter,ui.Mods {})
+        assert md_seen(s) == "$line\n¦"
+        s.act(.UndoFile)
+        assert md_seen(s) == "$line\n$next¦"
+    }
+    assert md_pressed("- on¦e",.Enter) == "- on\n- ¦e"
+    assert md_pressed("> - a¦",.Enter) == "> - a\n> - ¦"
+    assert md_pressed("> - ¦",.Enter) == "> ¦"
+    assert md_pressed("> > ¦",.Enter) == "> ¦"
+    assert md_pressed("- a¦",.Enter,ui.Mods { shift: true }) == "- a\n¦"
+    assert md_pressed("¦- a",.Enter) == "\n¦- a"
+    assert md_pressed("* * *¦",.Enter) == "* * *\n¦"
+    assert md_pressed("```yaml\n- a¦\n```",.Enter) == "```yaml\n- a\n¦\n```"
+}
+
+test "Tab moves an item below the one before it and back" {
+    assert md_pressed("- a\n- b¦",.Tab) == "- a\n  - b¦"
+    assert md_pressed("1. a\n2. b¦",.Tab) == "1. a\n   2. b¦"
+    assert md_pressed("1. a\n   2. b¦",.Tab,ui.Mods { shift: true }) == "1. a\n2. b¦"
+    assert md_pressed("- a¦",.Tab) == "- a¦"
+    assert md_pressed("- a\n  - b\n  - c¦",.Tab) == "- a\n  - b\n    - c¦"
+    assert md_pressed("> - a\n> - b¦",.Tab) == "> - a\n>   - b¦"
+    assert md_pressed("  - a¦",.Tab,ui.Mods { shift: true }) == "- a¦"
+    assert md_pressed("a¦",.Tab) == "a  ¦"
+}
+
+test "keys format Markdown only" {
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
+    assert md_pressed("«a»",.Char { ch: 'b' },cmd) == "**«a»**"
+    assert md_pressed("«a»",.Char { ch: 'i' },cmd) == "*«a»*"
+    assert md_pressed("«a»",.Char { ch: 'k' },cmd) == "[a](«https://»)"
+    assert md_pressed("«a»",.Char { ch: 'X' },shifted) == "~~«a»~~"
+    assert md_pressed("a¦",.Char { ch: '&' },shifted) == "1. a¦"
+    assert md_pressed("a¦",.Char { ch: '8' },shifted) == "- a¦"
+    assert md_pressed("a¦",.Char { ch: '2' },ui.Mods { cmd: true, opt: true }) == "## a¦"
+    // These stay with the window.
+    assert md_key(.Char { ch: 'b' },shifted).is_none() && md_key(.Char { ch: 'k' },shifted).is_none()
+    assert md_key(.Char { ch: 'i' },ui.Mods { cmd: true, opt: true }).is_none() && md_key(.Char { ch: 'b' },ui.Mods {}).is_none()
+    let s = md_sample("- a¦","Notes.txt")
+    s.act(.Edit(.Format(.Bold)))
+    md_press(mut s,.Char { ch: 'b' },cmd)
+    md_press(mut s,.Enter,ui.Mods {})
+    assert md_seen(s) == "- a\n¦"
+}
+
+test "any place in a text can be formatted" {
+    let text = "# Héad\n> - [x] 日本 **語**\n\n1) `a` [b](c)\n***\n- \n>\n~~x~~ *y"
+    let all: Vec<MdFormat> = [.Bold,.Italic,.Strike,.Code,.Link,.Normal,.Heading(2),.Bullets,.Numbers,.Tasks,.Quote]
+    let p = EditPane {}
+    p.set(text)
+    let a: u64 = 0
+    let wrong: u64 = 0
+    while a <= text.len() {
+        let ends: Vec<u64> = [a,text.floor_char_boundary(std.num.min(a+9,text.len())),text.len()]
+        for b in ends {
+            p.select(a,b)
+            for f in all {
+                let e = md_edit(p,f)
+                let now = "${text[0..e.from]}${e.new}${text[e.to..]}"
+                if e.anchor > now.len() || e.caret > now.len() || !now.is_char_boundary(e.anchor) || !now.is_char_boundary(e.caret) { wrong += 1 }
+            }
+            for key in [ui.KeyIn.Enter,.Tab] {
+                if md_keyed(p,key,ui.Mods {}) is .Some(e) {
+                    let now = "${text[0..e.from]}${e.new}${text[e.to..]}"
+                    if e.caret > now.len() || !now.is_char_boundary(e.caret) { wrong += 1 }
+                }
+            }
+        }
+        if a == text.len() { break }
+        a = next_char(text,next_char(text,a))
+    }
+    assert wrong == 0
+}
+
+/// Draws the editor in a window of this width, and gives its text the keyboard.
+priv fn md_window(mut s: State, wide: f32) -> ui.Scene<Msg> {
+    s.word.window = wide
+    let w = ui.Scene.open<Msg>(8192,wide,800.0)
+    md_draw(s,mut w)
+    let _ = s.edit_measure(w)
+    md_draw(s,mut w)
+    if s.edit_focus(w) is .Some(key) { w.input_with(mut s,.Focus { id: key },draw,on_scene) }
+    md_draw(s,mut w)
+    w
+}
+
+priv fn md_draw(s: State, mut w: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    for _ in 0..3 { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
+}
+
+test "the buttons and keys of the window format the text" {
+    let s = md_sample("Some «words»")
+    let w = md_window(mut s,1180.0)
+    w.input_with(mut s,.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+    assert md_seen(s) == "Some [words](«https://»)" && !(s.chrome.sheet is .Palette)
+    md_draw(s,mut w)
+    w.input_with(mut s,.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+    assert md_seen(s) == "Some «words»"
+    md_draw(s,mut w)
+    s.preview.editing[0].wants_focus = false
+    let bar = preview_root(s).child("text-edit").child("edit-bar")
+    assert w.rect_of(bar.child("style")).is_some() && misplaced(w) == ""
+    assert press_named(mut w,mut s,"Bold")
+    assert md_seen(s) == "Some **«words»**"
+    let wanted = s.edit_key()
+    assert s.edit_focus(w) is .Some(key) && key == wanted
+}
+
+test "a narrow editor keeps its formats in reach" {
+    let s = md_sample("- a¦")
+    let w = md_window(mut s,520.0)
+    let bar = preview_root(s).child("text-edit").child("format-bar")
+    let box = w.rect_of(bar.child("quote")) ?? ui.Rect.zero()
+    assert w.rect_of(bar.child("style")).is_some() && box.w > 0.0 && box.x+box.w <= 520.0 && misplaced(w) == ""
+    let plain = md_sample("a¦","Notes.txt")
+    let other = md_window(mut plain,1180.0)
+    assert other.rect_of(plain.edit_key()).is_some() && !press_named(mut other,mut plain,"Bold")
+}

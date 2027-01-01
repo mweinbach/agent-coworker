@@ -1,0 +1,574 @@
+/// The formats of Markdown in the text editor: signs around words, links, headings, lists and quotes. Each is one step that can be
+/// undone. Enter goes on with a list or a quote, and ends it on an empty item.
+namespace desktop
+
+@derive(Copy,Eq)
+enum MdFormat { Bold, Italic, Strike, Code, Link, Normal, Heading(u64), Bullets, Numbers, Tasks, Quote }
+
+/// Longer lines aren't searched for the signs around the caret, since the toolbar does that with each frame.
+priv const MD_LOOK: u64 = 8000
+
+/// What takes the place of a stretch, and what is selected afterwards.
+priv struct MdEdit { from: u64, to: u64, new: str, anchor: u64, caret: u64 }
+
+/// How a line begins. Places count from the start of the line: `lead` ends the spaces before all else, `quoted` the signs of
+/// quotes, `start` the spaces after them, and `body` the sign of a heading or a list.
+priv struct MdLine {
+    lead: u64 = 0, quoted: u64 = 0, start: u64 = 0, body: u64 = 0,
+    kind: MdFormat = .Normal,
+    /// The number of an item, and the sign of its list.
+    number: u64 = 0, sign: u8 = 0,
+    /// Where the sign of the list ends, before the box of a task.
+    listed: u64 = 0,
+}
+
+/// Words between two signs: from the first byte of one to the end of the other.
+@derive(Copy)
+priv struct MdSpan { from: u64, to: u64, wide: u64, kind: MdFormat }
+
+priv fn md_blank(b: u8) -> bool { b is ' ' | '\t' }
+priv fn md_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn md_past_blanks(t: str, at: u64) -> u64 { let i = at; while i < t.len() && md_blank(t.byte(i)) { i += 1 }; i }
+priv fn md_is_blank(t: str) -> bool { md_past_blanks(t,0) == t.len() }
+
+/// How often the same byte comes from a place on, and before it.
+priv fn md_run(t: str, at: u64, b: u8) -> u64 { let i = at; while i < t.len() && t.byte(i) == b { i += 1 }; i-at }
+priv fn md_run_before(t: str, at: u64, b: u8) -> u64 { let i = at; while i > 0 && t.byte(i-1) == b { i -= 1 }; at-i }
+
+/// A line across the page, such as `---` or `* * *`.
+priv fn md_is_rule(t: str, at: u64) -> bool {
+    if at >= t.len() || !(t.byte(at) is '-' | '*' | '_') { return false }
+    let n: u64 = 0
+    for i in at..t.len() {
+        if t.byte(i) == t.byte(at) { n += 1 } else if !md_blank(t.byte(i)) { return false }
+    }
+    n >= 3
+}
+
+priv fn md_line(t: str) -> MdLine {
+    let l = MdLine { lead: md_past_blanks(t,0) }
+    let i = l.lead
+    while i < t.len() && t.byte(i) == '>' {
+        i += 1
+        if i < t.len() && t.byte(i) == ' ' { i += 1 }
+        l.quoted = i
+        i = md_past_blanks(t,i)
+    }
+    if l.quoted == 0 { l.quoted = l.lead }
+    l.start = md_past_blanks(t,l.quoted)
+    l.body = l.start
+    l.listed = l.start
+    let at = l.start
+    let n = t.len()
+    if at >= n || md_is_rule(t,at) { return l }
+    let b = t.byte(at)
+    if b == '#' {
+        let k = md_run(t,at,b)
+        if k <= 6 && (at+k == n || md_blank(t.byte(at+k))) { l.kind = .Heading(k); l.body = md_past_blanks(t,at+k) }
+        return l
+    }
+    if b is '-' | '*' | '+' {
+        if at+1 < n && md_blank(t.byte(at+1)) { l.kind = .Bullets; l.sign = b; l.listed = at+2 }
+    } else if md_digit(b) {
+        let k = at
+        while k < n && md_digit(t.byte(k)) { k += 1 }
+        if k-at <= 9 && k+1 < n && t.byte(k) is '.' | ')' && md_blank(t.byte(k+1)) {
+            l.kind = .Numbers
+            l.number = std.num.parse_u64(t[at..k]) ?? 0
+            l.sign = t.byte(k)
+            l.listed = k+2
+        }
+    }
+    if l.kind == .Normal { return l }
+    l.body = l.listed
+    let c = l.listed
+    if c+3 <= n && t.byte(c) == '[' && t.byte(c+1) is ' ' | 'x' | 'X' && t.byte(c+2) == ']' && (c+3 == n || md_blank(t.byte(c+3))) {
+        l.kind = .Tasks
+        l.body = std.num.min(c+4,n)
+    }
+    l
+}
+
+priv fn MdLine.is_quoted(l: MdLine) -> bool { l.quoted > l.lead }
+priv fn MdLine.is_listed(l: MdLine) -> bool { l.kind is .Bullets | .Numbers | .Tasks }
+priv fn MdLine.depth(l: MdLine) -> u64 { l.start-l.quoted+l.lead }
+/// Where the spaces before the sign of a list begin.
+priv fn MdLine.base(l: MdLine) -> u64 { if l.is_quoted() { l.quoted } else { 0 } }
+
+/// Whether the line that begins here is in a block of code.
+priv fn md_in_code(text: str, line: u64) -> bool {
+    let fence: u8 = 0
+    let long: u64 = 0
+    let at: u64 = 0
+    while at < line {
+        let i = md_past_blanks(text,at)
+        if i < text.len() && text.byte(i) is '`' | '~' {
+            let b = text.byte(i)
+            let n = md_run(text,i,b)
+            if n >= 3 {
+                if fence == 0 { fence = b; long = n } else if b == fence && n >= long { fence = 0 }
+            }
+        }
+        at = (text.find_from("\n",i) ?? text.len())+1
+    }
+    fence != 0
+}
+
+// Signs around words
+
+priv fn md_sign(f: MdFormat) -> str { match f { .Bold => "**", .Italic => "*", .Strike => "~~", _ => "`" } }
+
+/// The end of the code that begins with `n` backticks here, or where they end if it has none.
+priv fn md_code_end(t: str, at: u64, n: u64) -> u64 {
+    let i = at+n
+    while i < t.len() {
+        if t.byte(i) != '`' { i += 1; continue }
+        let k = md_run(t,i,'`')
+        if k == n { return i+k }
+        i += k
+    }
+    at+n
+}
+
+/// The formatted words of a line.
+priv fn md_spans(t: str, from: u64) -> Vec<MdSpan> {
+    let out: Vec<MdSpan> = []
+    // Stars that wait for their end: where they end, and how many are left.
+    let stars: Vec<(u64,u64)> = []
+    let wave: Option<u64> = .None
+    let i = from
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let n = md_run(t,i,b)
+            let end = md_code_end(t,i,n)
+            if end > i+n { out.push(MdSpan { from: i, to: end, wide: n, kind: .Code }) }
+            i = end
+            continue
+        }
+        if b == '~' {
+            let n = md_run(t,i,b)
+            if n == 2 {
+                if wave is .Some(open) { out.push(MdSpan { from: open, to: i+2, wide: 2, kind: .Strike }); wave = .None } else { wave = .Some(i) }
+            }
+            i += n
+            continue
+        }
+        if b != '*' { i += 1; continue }
+        let n = md_run(t,i,b)
+        let end = i+n
+        if i > from && !md_blank(t.byte(i-1)) {
+            while n > 0 && !stars.is_empty() {
+                let (stop,left) = stars.pop() ?? (0,0)
+                let take: u64 = if n >= 2 && left >= 2 { 2 } else { 1 }
+                out.push(MdSpan { from: stop-take, to: i+take, wide: take, kind: if take == 2 { .Bold } else { .Italic } })
+                if left > take { stars.push((stop-take,left-take)) }
+                i += take
+                n -= take
+            }
+        }
+        if n > 0 && end < t.len() && !md_blank(t.byte(end)) { stars.push((end,n)) }
+        i = end
+    }
+    out
+}
+
+/// The signs of this format around a stretch of a line.
+priv fn md_around(t: str, a: u64, b: u64, f: MdFormat) -> Option<MdSpan> {
+    let sign = md_sign(f)
+    let c = sign.byte(0)
+    let w = sign.len()
+    // Signs that were just put in, with nothing between them yet.
+    if a == b {
+        let n = md_run_before(t,a,c)
+        let fits = match f { .Bold => n is 2 | 3, .Italic => n is 1 | 3, .Strike => n == 2, _ => n == 1 }
+        if fits && md_run(t,a,c) == n { return .Some(MdSpan { from: a-w, to: a+w, wide: w, kind: f }) }
+    }
+    let best: Option<MdSpan> = .None
+    for s in md_spans(t,md_line(t).body) {
+        if s.kind != f || a < s.from || b > s.to { continue }
+        let inside = if a == b { a >= s.from+s.wide && a <= s.to-s.wide } else { a < s.to-s.wide && b > s.from+s.wide }
+        if !inside { continue }
+        if best is .Some(old) && old.to-old.from < s.to-s.from { continue }
+        best = .Some(s)
+    }
+    best
+}
+
+/// Where a byte is once the signs of a span are gone.
+priv fn MdSpan.without(s: MdSpan, at: u64) -> u64 { std.num.clamp(at,s.from+s.wide,s.to-s.wide)-s.wide }
+
+/// A stretch of a line without the spaces at its ends and the signs before its words.
+priv fn md_words(t: str, a: u64, b: u64) -> (u64,u64) {
+    if a == b { return (a,b) }
+    let from = md_past_blanks(t,a)
+    let to = b
+    while to > from && md_blank(t.byte(to-1)) { to -= 1 }
+    if from >= to { return (a,b) }
+    let body = md_line(t).body
+    if from < body && body < to { from = md_past_blanks(t,body) }
+    if from >= to { (a,b) } else { (from,to) }
+}
+
+/// What is selected without spaces and breaks at its ends.
+priv fn md_trimmed(text: str, a: u64, b: u64) -> (u64,u64) {
+    let from = a
+    while from < b && text.byte(from) is ' ' | '\t' | '\n' { from += 1 }
+    let to = b
+    while to > from && text.byte(to-1) is ' ' | '\t' | '\n' { to -= 1 }
+    if from == to { (a,b) } else { (from,to) }
+}
+
+priv fn md_inline(text: str, a: u64, b: u64, f: MdFormat) -> MdEdit {
+    let (x,y) = md_trimmed(text,a,b)
+    let sign = md_sign(f)
+    let w = sign.len()
+    if x < y && text[x..y].contains("\n") {
+        if f != .Code { return md_each_line(text,x,y,f) }
+        let (from,to) = md_lines(text,x,y)
+        return md_fence(text,from,to)
+    }
+    let (start,end) = line_around(text,x)
+    if x == y && a != b {
+        // Only spaces are selected.
+        return MdEdit { from: a, to: b, new: "$sign${text[a..b]}$sign", anchor: a+w, caret: b+w }
+    }
+    let t = text[start..end].clone()
+    let (i,j) = md_words(t,x-start,y-start)
+    if md_around(t,i,j,f) is .Some(s) {
+        return MdEdit { from: start+s.from, to: start+s.to, new: t[s.from+s.wide..s.to-s.wide].clone(), anchor: start+s.without(i), caret: start+s.without(j) }
+    }
+    MdEdit { from: start+i, to: start+j, new: "$sign${t[i..j]}$sign", anchor: start+i+w, caret: start+j+w }
+}
+
+/// Signs can't go from one paragraph to the next, so each line gets its own.
+priv fn md_each_line(text: str, x: u64, y: u64, f: MdFormat) -> MdEdit {
+    let sign = md_sign(f)
+    let pieces: Vec<(u64,u64)> = []
+    let all = true
+    let at = x
+    while at < y {
+        let (start,end) = line_around(text,at)
+        let t = text[start..end].clone()
+        let (i,j) = (at-start,std.num.min(end,y)-start)
+        if !md_is_blank(t[i..j]) && !md_is_rule(t,md_past_blanks(t,0)) {
+            let (p,q) = md_words(t,i,j)
+            if p >= md_line(t).body {
+                pieces.push((start+p,start+q))
+                if all && md_around(t,p,q,f).is_none() { all = false }
+            }
+        }
+        at = end+1
+    }
+    if pieces.is_empty() { return MdEdit { from: x, to: y, new: text[x..y].clone(), anchor: x, caret: y } }
+    let from = line_around(text,x).0
+    let to = line_around(text,y).1
+    let out = ""
+    let done = from
+    let first = x
+    let last = y
+    for k in 0..pieces.len() {
+        let (p,q) = pieces[k]
+        let (start,end) = line_around(text,p)
+        let found = md_around(text[start..end].clone(),p-start,q-start,f)
+        let begins = from+out.len()+(p-done)
+        if found is .Some(s) {
+            if all {
+                out.push(text[done..start+s.from])
+                begins = from+out.len()
+                out.push(text[start+s.from+s.wide..start+s.to-s.wide])
+                done = start+s.to
+            } else { out.push(text[done..q]); done = q; begins = from+out.len()-(q-std.num.max(p,start+s.from+s.wide)) }
+        } else {
+            out.push(text[done..p])
+            out.push(sign)
+            begins = from+out.len()
+            out.push(text[p..q])
+            last = from+out.len()
+            out.push(sign)
+            done = q
+        }
+        if found.is_some() { last = from+out.len() }
+        if k == 0 { first = begins }
+    }
+    out.push(text[done..to])
+    MdEdit { from, to, new: out, anchor: first, caret: last }
+}
+
+/// Several lines of code go between fences, or come out of them.
+priv fn md_fence(text: str, from: u64, to: u64) -> MdEdit {
+    let block = text[from..to].clone()
+    let one = line_around(block,0).1
+    let last = line_around(block,block.len()).0
+    if block.starts_with("```") && last > one && block[last..].starts_with("```") {
+        let inner = if last-1 > one { block[one+1..last-1].clone() } else { "" }
+        return MdEdit { from, to, new: inner.clone(), anchor: from, caret: from+inner.len() }
+    }
+    // The fences are just outside of what is selected.
+    if from > 0 && to < text.len() && md_in_code(text,from) {
+        let above = line_around(text,from-1)
+        let below = line_around(text,to+1)
+        if text[above.0..above.1].starts_with("```") && text[below.0..below.1].starts_with("```") {
+            return MdEdit { from: above.0, to: below.1, new: block.clone(), anchor: above.0, caret: above.0+block.len() }
+        }
+    }
+    MdEdit { from, to, new: "```\n$block\n```", anchor: from+4, caret: from+4+block.len() }
+}
+
+// Links
+
+priv fn md_is_address(t: str) -> bool {
+    let low = std.text.ascii_lower_str(t)
+    (low.starts_with("https://") || low.starts_with("http://")) && !t.contains(" ") && !t.contains("\n") && !t.contains("\t")
+}
+
+/// Where the link around a stretch of a line leads.
+priv fn md_link_at(t: str, a: u64, b: u64) -> Option<(u64,u64)> {
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) != '[' { i += 1; continue }
+        let close = mark_from(t,"]",i+1,t.len())
+        if close+1 >= t.len() || t.byte(close+1) != '(' { i += 1; continue }
+        let end = close+2
+        let deep: u64 = 0
+        while end < t.len() && (t.byte(end) != ')' || deep > 0) {
+            if t.byte(end) == '(' { deep += 1 } else if t.byte(end) == ')' { deep -= 1 }
+            end += 1
+        }
+        if end >= t.len() { return .None }
+        let inside = if a == b { a > i && a <= end } else { a >= i && b <= end+1 }
+        if inside { return .Some((close+2,end)) }
+        i = end+1
+    }
+    .None
+}
+
+priv fn md_link(text: str, a: u64, b: u64) -> MdEdit {
+    let (x,y0) = md_trimmed(text,a,b)
+    let (start,end) = line_around(text,x)
+    let t = text[start..end].clone()
+    let (i,j) = md_words(t,x-start,std.num.min(y0,end)-start)
+    let (from,to) = (start+i,start+j)
+    // A link that is there already shows where it leads.
+    if md_link_at(t,i,j) is .Some((p,q)) { return MdEdit { from, to, new: text[from..to].clone(), anchor: start+p, caret: start+q } }
+    let chosen = text[from..to].clone()
+    if chosen == "" { return MdEdit { from, to, new: "[text](https://)", anchor: from+1, caret: from+5 } }
+    if md_is_address(chosen) { return MdEdit { from, to, new: "[text]($chosen)", anchor: from+1, caret: from+5 } }
+    let at = from+chosen.len()+3
+    MdEdit { from, to, new: "[$chosen](https://)", anchor: at, caret: at+8 }
+}
+
+/// An address that is pasted over words becomes their link.
+priv fn md_pasted_link(text: str, a: u64, b: u64, pasted: str) -> Option<MdEdit> {
+    let address = pasted.trim()
+    if a == b || !md_is_address(address) || address.len() <= 8 { return .None }
+    let chosen = text[a..b].clone()
+    if chosen.contains("\n") || chosen.contains("]") || chosen.trim() == "" || md_is_address(chosen.trim()) { return .None }
+    let (start,end) = line_around(text,a)
+    if md_in_code(text,start) || md_link_at(text[start..end].clone(),a-start,b-start).is_some() { return .None }
+    if md_around(text[start..end].clone(),a-start,b-start,.Code).is_some() { return .None }
+    let new = "[$chosen]($address)"
+    let after = a+new.len()
+    .Some(MdEdit { from: a, to: b, new, anchor: after, caret: after })
+}
+
+// Headings, lists and quotes
+
+/// The whole lines of a stretch. A break at its end doesn't bring the next line along.
+priv fn md_lines(text: str, a: u64, b: u64) -> (u64,u64) {
+    let last = if b > a && text.byte(b-1) == '\n' { b-1 } else { b }
+    (line_around(text,a).0,line_around(text,last).1)
+}
+
+/// The number after that of the item above at the same depth, or 1.
+priv fn md_next_number(text: str, line: u64, depth: u64) -> u64 {
+    let at = line
+    while at > 0 {
+        let (start,end) = line_around(text,at-1)
+        let t = text[start..end].clone()
+        let l = md_line(t)
+        if !l.is_listed() { return 1 }
+        if l.depth() < depth { return 1 }
+        if l.depth() == depth { return if l.kind == .Numbers { l.number+1 } else { 1 } }
+        at = start
+    }
+    1
+}
+
+priv fn md_has(l: MdLine, f: MdFormat) -> bool { if f == .Quote { l.is_quoted() } else { l.kind == f } }
+
+/// Where a line goes on after the first sign of its quote.
+priv fn md_unquoted(t: str, l: MdLine) -> u64 { if l.lead+1 < t.len() && t.byte(l.lead+1) == ' ' { l.lead+2 } else { l.lead+1 } }
+
+priv fn md_block(text: str, a: u64, b: u64, f: MdFormat) -> MdEdit {
+    let (from,to) = md_lines(text,a,b)
+    let lines = text[from..to].clone().split("\n")
+    let filled: u64 = 0
+    let having: u64 = 0
+    for t in lines {
+        if md_is_blank(t) { continue }
+        filled += 1
+        if md_has(md_line(t),f) { having += 1 }
+    }
+    let many = lines.len() > 1 && filled > 0
+    // The same list or quote once more takes it away. Headings come from a menu, which has a row for that.
+    let off = f is .Bullets | .Numbers | .Tasks | .Quote && having == filled && (filled > 0 || md_has(md_line(lines[0]),f))
+    let out: Vec<str> = []
+    // The numbers given so far, by depth.
+    let counts: Vec<(u64,u64)> = []
+    let caret = a
+    for t in lines {
+        let l = md_line(t)
+        if many && md_is_blank(t) { out.push(if f == .Quote && !off { ">" } else { t.clone() }); continue }
+        // What stays before the sign, the new sign, and where the rest begins.
+        let (head,cut) = (l.start,l.body)
+        let sign = ""
+        if f == .Quote {
+            head = l.lead
+            cut = if off { md_unquoted(t,l) } else { l.lead }
+            if !off && !l.is_quoted() { sign = "> " }
+        } else if f == .Normal && l.kind == .Normal && l.is_quoted() {
+            head = l.lead
+            cut = md_unquoted(t,l)
+        } else if off || f == .Normal {}
+        else if l.kind == f && f != .Numbers { cut = head }
+        else {
+            sign = match f {
+                .Heading(n) => "${std.text.repeat("#",n)} "
+                .Bullets => "- "
+                .Tasks => "- [ ] "
+                _ => {
+                    let depth = l.depth()
+                    while !counts.is_empty() && counts[counts.len()-1].0 > depth { let _ = counts.pop() ?? (0,0) }
+                    let n: u64 = 1
+                    if !counts.is_empty() && counts[counts.len()-1].0 == depth { n = (counts.pop() ?? (0,0)).1+1 }
+                    else if counts.is_empty() { n = md_next_number(text,from,depth) }
+                    counts.push((depth,n))
+                    "$n. "
+                }
+            }
+        }
+        // A caret alone stays at its letter.
+        if a == b { caret = from+head+sign.len()+(a-from).saturating_sub(cut) }
+        out.push("${t[0..head]}$sign${t[cut..]}")
+    }
+    let new = std.text.join(out,"\n")
+    if a == b { MdEdit { from, to, new, anchor: caret, caret } } else { let end = from+new.len(); MdEdit { from, to, new, anchor: from, caret: end } }
+}
+
+// Keys
+
+/// The format that a key with Command or Ctrl stands for. They are those of the Word editor.
+fn md_key(key: ui.KeyIn, m: ui.Mods) -> Option<MdFormat> {
+    let .Char { ch } = key else { return .None }
+    if !command(m) { return .None }
+    let c = if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch }
+    if m.opt {
+        if m.shift { return .None }
+        return match c { '0' => .Some(.Normal), '1' | '2' | '3' => .Some(.Heading((c-'0').to_u64())), _ => .None }
+    }
+    if m.shift { return match c { 'x' => .Some(.Strike), '7' | '&' => .Some(.Numbers), '8' | '*' => .Some(.Bullets), _ => .None } }
+    match c { 'b' => .Some(.Bold), 'i' => .Some(.Italic), 'k' => .Some(.Link), _ => .None }
+}
+
+/// What Enter does in a list or a quote.
+priv fn md_enter(text: str, a: u64, b: u64) -> Option<MdEdit> {
+    let (start,end) = line_around(text,a)
+    if b > end { return .None }
+    let t = text[start..end].clone()
+    let l = md_line(t)
+    if !(l.is_listed() || l.is_quoted() && l.kind == .Normal) { return .None }
+    let body = if l.is_listed() { l.body } else { l.quoted }
+    if a-start < body || md_in_code(text,start) { return .None }
+    let rest = "${t[body..a-start]}${t[b-start..]}"
+    if md_is_blank(rest) {
+        // An empty item ends the list, and an empty line of a quote ends one level of it.
+        let left = if l.is_listed() { if l.is_quoted() { t[0..l.quoted].clone() } else { "" } } else {
+            let k = l.quoted
+            while k > l.lead && t.byte(k-1) != '>' { k -= 1 }
+            let before = t[0..k-1].clone()
+            if before.contains(">") { before } else { "" }
+        }
+        let at = start+left.len()
+        return .Some(MdEdit { from: start, to: end, new: left, anchor: at, caret: at })
+    }
+    let next = "${t[0..l.quoted]}"
+    if l.is_quoted() && !next.ends_with(" ") && l.start == l.quoted { next.push(" ") }
+    if l.is_listed() {
+        next.push(t[l.quoted..l.start])
+        if l.sign is '.' | ')' { next.push("${l.number+1}${t[l.listed-2..l.listed-1]} ") } else { next.push("${t[l.start..l.start+1]} ") }
+        if l.kind == .Tasks { next.push("[ ] ") }
+    }
+    let new = "\n$next"
+    let at = a+new.len()
+    .Some(MdEdit { from: a, to: b, new, anchor: at, caret: at })
+}
+
+/// What Tab does to an item of a list: it goes below the item before it, as far in as that one's words begin, or back out.
+priv fn md_nest(text: str, a: u64, way: MdWay) -> Option<MdEdit> {
+    let (start,end) = line_around(text,a)
+    let t = text[start..end].clone()
+    let l = md_line(t)
+    if !l.is_listed() || t[0..l.start].contains("\t") || md_in_code(text,start) { return .None }
+    let depth = l.start-l.base()
+    let want = if way == .In { depth } else { 0 }
+    let at = start
+    while at > 0 {
+        let (s0,e0) = line_around(text,at-1)
+        let u = md_line(text[s0..e0].clone())
+        if !u.is_listed() { break }
+        let d = u.start-u.base()
+        at = s0
+        if way == .In && d <= depth {
+            if d == depth { want = d+(u.listed-u.start) }
+            break
+        }
+        if way == .Out && d < depth { want = d; break }
+    }
+    if want == depth { return .Some(MdEdit { from: a, to: a, new: "", anchor: a, caret: a }) }
+    let caret = start+l.base()+want+(a-start).saturating_sub(l.start)
+    .Some(MdEdit { from: start, to: end, new: "${t[0..l.base()]}${std.text.repeat(" ",want)}${t[l.start..]}", anchor: caret, caret })
+}
+
+@derive(Copy,Eq)
+priv enum MdWay { In, Out }
+
+// In the editor
+
+priv fn md_edit(p: EditPane, f: MdFormat) -> MdEdit {
+    match f {
+        .Bold | .Italic | .Strike | .Code => md_inline(p.text,p.from(),p.to(),f)
+        .Link => md_link(p.text,p.from(),p.to())
+        _ => md_block(p.text,p.from(),p.to(),f)
+    }
+}
+
+priv fn md_fits(p: EditPane, e: MdEdit) -> bool { p.text.len()-(e.to-e.from)+e.new.len() <= EDIT_BYTES }
+
+priv fn md_apply(mut p: EditPane, e: MdEdit) { p.rewrite(e.from,e.to,e.new,(e.anchor,e.caret)) }
+
+/// What a key does in Markdown alone.
+priv fn md_keyed(p: EditPane, key: ui.KeyIn, m: ui.Mods) -> Option<MdEdit> {
+    if m.cmd || m.ctrl || m.opt { return .None }
+    match key {
+        .Enter => if m.shift { .None } else { md_enter(p.text,p.from(),p.to()) }
+        .Tab => if p.anchor != p.caret { .None } else { md_nest(p.text,p.caret,if m.shift { .Out } else { .In }) }
+        _ => .None
+    }
+}
+
+/// Whether the caret or the selection has this format, for the toolbar.
+fn md_shows(p: EditPane, f: MdFormat) -> bool {
+    let (x,y) = md_trimmed(p.text,p.from(),std.num.min(p.to(),p.from()+MD_LOOK))
+    let (start,end) = line_around(p.text,x)
+    if end-start > MD_LOOK { return false }
+    let t = p.text[start..end].clone()
+    match f {
+        .Bold | .Italic | .Strike | .Code | .Link => {
+            let (i,j) = md_words(t,x-start,std.num.min(y,end)-start)
+            if f == .Link { md_link_at(t,i,j).is_some() } else { md_around(t,i,j,f).is_some() }
+        }
+        _ => md_has(md_line(t),f)
+    }
+}

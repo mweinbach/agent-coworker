@@ -1,0 +1,121 @@
+/// The buttons and menus that format Markdown in the text editor.
+namespace desktop
+
+priv const MD_STYLE: f32 = 124.0
+priv const MD_RULE: f32 = 11.0
+/// What Undo, Redo, Find and Save take, with the edges of the bar.
+priv const MD_OTHERS: f32 = 210.0
+
+/// The buttons in their order, each with its rank: those with the highest go into a menu first when there is no room.
+priv const MD_TOOLS: [MdFormat; 9] = [.Bold,.Italic,.Strike,.Code,.Link,.Bullets,.Numbers,.Tasks,.Quote]
+priv const MD_RANKS: [u64; 9] = [0,1,7,6,2,3,4,5,8]
+
+/// Key, icon, name and keys of a format.
+priv fn md_face(f: MdFormat) -> (str,str,str,str) {
+    match f {
+        .Bold => ("bold","bold","Bold",keys("","B"))
+        .Italic => ("italic","italic","Italic",keys("","I"))
+        .Strike => ("strike","strikethrough","Strikethrough",keys("s","X"))
+        .Code => ("code","code","Code","")
+        .Link => ("link","link","Insert link",keys("","K"))
+        .Bullets => ("bullets","list","Bulleted list",keys("s","8"))
+        .Numbers => ("numbers","list-ordered","Numbered list",keys("s","7"))
+        .Tasks => ("tasks","list-checks","Checklist","")
+        .Quote => ("quote","quote","Quote","")
+        .Heading(n) => ("heading-$n","heading","Heading $n",keys("o","$n"))
+        .Normal => ("normal","pilcrow","Normal text",keys("o","0"))
+    }
+}
+
+priv fn md_item(p: EditPane, f: MdFormat) -> MenuItem {
+    let (_,icon,label,chord_keys) = md_face(f)
+    MenuItem { label, icon, keys: chord_keys, checked: md_shows(p,f), msg: .Edit(.Format(f)) }
+}
+
+priv fn md_styles(p: EditPane) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    for f in [MdFormat.Normal,.Heading(1),.Heading(2),.Heading(3)] {
+        let (_,_,label,chord_keys) = md_face(f)
+        rows.push(MenuItem { label, keys: chord_keys, checked: md_shows(p,f), msg: .Edit(.Format(f)) })
+    }
+    rows
+}
+
+/// What the right button offers beside the usual.
+priv fn md_menu(p: EditPane) -> MenuItem {
+    let rows: Vec<MenuItem> = [MenuItem { label: "Paragraph style", icon: "heading", msg: .Popup(.Close), more: md_styles(p) }]
+    for f in MD_TOOLS {
+        let row = md_item(p,f)
+        if f is .Bold | .Bullets { row.group = .Some("") }
+        rows.push(move row)
+    }
+    MenuItem { label: "Format", icon: "type", msg: .Popup(.Close), more: rows, group: .Some("") }
+}
+
+priv fn md_width() -> f32 { MD_STYLE+4.0+MD_TOOLS.len.to_f32()*(CONTROL+2.0)+2.0*MD_RULE }
+
+/// Whether all formats fit beside the other buttons of the editor.
+priv fn md_beside(e: TextEdit, mut v: ui.View<Msg>) -> bool { md_room(e,mut v) >= MD_OTHERS+md_width() }
+
+priv fn md_room(e: TextEdit, mut v: ui.View<Msg>) -> f32 { if e.size.w > 0.0 { e.size.w } else { v.vp().w } }
+
+priv fn md_rule(mut v: ui.View<Msg>, p: Paint, key: str) {
+    v.row(key,ui.Box { w: .Fixed { pt: MD_RULE-2.0 }, h: .Fixed { pt: 16.0 }, justify: .Center }) { mut v =>
+        v.rect("line",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+    }
+}
+
+/// A row of its own below the other buttons, in a narrow pane.
+priv fn md_bar(s: State, e: TextEdit, mut v: ui.View<Msg>, p: Paint) {
+    let room = md_room(e,mut v)-16.0
+    v.row("format-bar",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+        md_tools(s,e,mut v,p,room)
+    }
+}
+
+priv fn md_tools(s: State, e: TextEdit, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let each = CONTROL+2.0
+    let all = room >= md_width()
+    let level: u64 = 0
+    for n in 1..7u64 { if level == 0 && md_shows(e.pane,.Heading(n)) { level = n } }
+    let open = s.popup.key == "md-style"
+    if all {
+        let style = v.style(ui.Style {
+            bg: .Some(if open { p.pressed } else { p.soft }), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 8.0,
+            font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        })
+        let value = if level == 0 { "Normal text" } else { "Heading $level" }
+        v.stack("style",ui.Box.fixed(MD_STYLE,CONTROL)) { mut v =>
+            v.button_box("action","Paragraph style",.Fill,.Fill,style,.Popup(.Close))
+            v.describe(if open { ui.EXPANDED } else { 0u8 },value)
+            opens_popup(mut v) { at => Popup { key: "md-style", at, items: md_styles(e.pane), width: 200.0 } }
+            v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+                v.decorative()
+                caption(mut v,"value",value,p.text,13.0,0,true)
+                symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+            }
+        }
+        md_rule(mut v,p,"after-style")
+    } else {
+        glyph_sized_with(mut v,p,"style","heading","Paragraph style",GlyphLook { on: open || level > 0 },.Popup(.Close)) { mut v =>
+            v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+            opens_popup(mut v) { at => Popup { key: "md-style", at, items: md_styles(e.pane) } }
+        }
+    }
+    let fit = if all { MD_TOOLS.len } else { (std.num.max(room-each,0.0)/each).to_u64() }
+    let shown = if fit >= MD_TOOLS.len { MD_TOOLS.len } else { fit.saturating_sub(1) }
+    for i in 0..MD_TOOLS.len {
+        let (f,rank) = (MD_TOOLS[i],MD_RANKS[i])
+        if rank >= shown { continue }
+        if all && f == .Bullets { md_rule(mut v,p,"before-lists") }
+        let (key,icon,label,_) = md_face(f)
+        glyph(mut v,p,key,icon,label,md_shows(e.pane,f),.Edit(.Format(f)))
+    }
+    if shown < MD_TOOLS.len {
+        glyph_popup(mut v,p,"more-formats","ellipsis","More formats",s.popup.key == "md-more") { at =>
+            let rows: Vec<MenuItem> = []
+            for i in 0..MD_TOOLS.len { if MD_RANKS[i] >= shown { rows.push(md_item(e.pane,MD_TOOLS[i])) } }
+            Popup { key: "md-more", at, items: rows }
+        }
+    }
+}

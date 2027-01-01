@@ -54,6 +54,10 @@ struct Feed {
     live: Vec<str> = [],
     /// How many rows there were when the reader left the end.
     seen: u64 = 0,
+    /// How the last turn ended, the steps that turns were to reconsider, and a retry that waits for the list of commands.
+    last_end: Ended = Ended {},
+    retried: Vec<(str,Vec<str>)> = [],
+    asked_resume: Option<Resumption> = .None,
 }
 
 /// Whether something is open: as usual, or as the user left it.
@@ -90,6 +94,8 @@ struct Row {
     details: str = "",
     /// Where the files of a message are, in the order of [[sent_parts]].
     files: Vec<str> = [],
+    /// What else went with a message, so that it can go out again.
+    carried: Carried = Carried {},
     /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
     tail: Vec<Block> = [],
@@ -194,7 +200,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         files: if !(role is .User) { [] } else if row.files.is_empty() { sent_parts(body[..n]).paths } else { row.files.clone() }, text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), pages: move named, live: row.live.clone(), drawn_h: row.drawn_h,
+        carried: row.carried.clone(), version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), pages: move named, live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
         if done {
@@ -277,7 +283,7 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
         if tid == "" || tid.len() > 1024 { continue }
         let status = string(t,"status")
         if status == "inProgress" { active = tid.clone() }
-        let .Some(items) = t.get_view("items") else { continue }
+        let .Some(items) = t.get_view("items") else { f.ended(tid,status); continue }
         let count = std.num.min(items.len(), MAX_FEED_ROWS)
         if inputs.len() == n - first && status == "completed" {
             let present = for j in 0..count {
@@ -292,6 +298,7 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
             if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return active }
             if items.at_view(j) is .Some(x) { f.item(tid,x,true) }
         }
+        f.ended(tid,status)
     }
     active
 }
@@ -306,7 +313,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
     let kind = string(data,"type")
     match kind {
         "userMessage" => {
-            if client.retry_prompt(data) { return }
+            if client.retry_prompt(data) { f.note_retried(turn,data); return }
             let lines: Vec<str> = []
             let .Some(items) = data.get_view("content") else { return }
             if !items.is_array() { return }
@@ -316,6 +323,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
                 if body != "" { lines.push(body) }
             }
             f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
+            f.carry(turn,id,data)
         }
         "agentMessage" => {
             f.record(turn,id,.Agent,"Cowork",without_marks(if f.helper { helper_words(string(data,"text")) } else { string(data,"text") }),"",done)

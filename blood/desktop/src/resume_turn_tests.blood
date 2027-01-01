@@ -1,0 +1,286 @@
+namespace desktop
+
+priv fn resume_fixture() -> State {
+    State { screen: .Chat, active: "T", root: "/project", link: .Open, launch: "proof", tool_lineage: true, tools: true }
+}
+
+priv fn resume_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn asked_item(id: str, text: str, notes: str) -> std.json.Value {
+    loose.object([("id",loose.text(id)),("type",loose.text("userMessage")),
+        ("content",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(text))])])),("annotations",resume_json(notes))])
+}
+
+priv const KEPT_NOTES: str = r#"[{"type":"attachment","filename":"plan.png","path":"/project/uploads/User Uploads/plan.png","mimeType":"text/x-made-up","sizeBytes":9,"source":"file","attached":true},{"type":"reference","kind":"plugin","name":"Brand Studio"}]"#
+
+priv fn State.failed_after(mut s: State, item: std.json.Value) {
+    s.feed.item("a",item,true)
+    s.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+}
+
+/// The last request that went out.
+priv fn State.last_asked(s: State) -> std.json.Value {
+    let out: std.json.Value = .Null
+    for e in s.effects { if e is .Send(frame) { out = resume_json(frame) } }
+    out
+}
+
+priv fn State.take_asked(mut s: State, turn: str, items: Vec<std.json.Value>) {
+    let id = string(s.last_asked(),"id")
+    s.receive(client.answer(.Text(id),loose.object([("turn",loose.object([("id",loose.text(turn)),("status",loose.text("inProgress")),("items",loose.list(items))]))])))
+}
+
+priv fn State.refuse_asked(mut s: State, why: str) {
+    let id = string(s.last_asked(),"id")
+    s.receive("{\"id\":\"$id\",\"error\":{\"code\":-32602,\"message\":\"$why\"}}")
+}
+
+priv fn State.turn_over(mut s: State, turn: str, status: str) {
+    s.receive("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"$turn\",\"status\":\"$status\"}}}")
+    s.effects.clear()
+}
+
+priv fn ended_thread(status: str, items: Vec<std.json.Value>) -> std.json.Value {
+    loose.object([("turns",loose.list([loose.object([("id",loose.text("a")),("status",loose.text(status)),("items",loose.list(items))])]))])
+}
+
+test "retrying a failed turn sends its files and references again, without the notes about them" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","@Brand Studio What is in this?\n\n[Attached image: /project/uploads/User Uploads/plan.png (image/png, 9 bytes)]",KEPT_NOTES))
+    s.set_draft("Something else")
+    s.act(.Chat(.RetryTurn(1)))
+    let sent = s.last_asked()
+    let params = get(sent,"params")
+    let _ = wire.decode<protocol.TurnStartParams>(params)?
+    let parts = loose.items_of(get(params,"input"))
+    assert string(sent,"method") == "turn/start" && parts.len() == 2 && string(parts[0],"text") == "@Brand Studio What is in this?"
+    assert string(parts[1],"type") == "uploadedFile" && string(parts[1],"path") == "/project/uploads/User Uploads/plan.png"
+    assert string(parts[1],"filename") == "plan.png" && string(parts[1],"mimeType") == "image/png"
+    let refs = loose.items_of(get(params,"references"))
+    assert refs.len() == 1 && string(refs[0],"kind") == "plugin" && string(refs[0],"name") == "Brand Studio"
+    let again = asked_item("q2","@Brand Studio What is in this?\n\n[Attached uploaded file: /project/uploads/User Uploads/plan.png (image/png, 9 bytes)]",KEPT_NOTES)
+    s.take_asked("b",[again.clone()])
+    assert s.running == "b" && s.feed.rows.len() == 3 && s.draft_text() == "Something else"
+    s.feed.item("b",again,true)
+    s.feed.record("b","e2",.Failure,"Error","Overloaded","",true)
+    s.turn_over("b","failed")
+    s.act(.Chat(.RetryTurn(3)))
+    assert get(get(s.last_asked(),"params"),"input") == get(params,"input")
+    assert string(get(s.last_asked(),"params"),"clientMessageId") != string(params,"clientMessageId")
+}
+
+test "a message of files alone goes out again, and one whose files lie elsewhere does not" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","[Attached uploaded file: /project/uploads/User Uploads/plan.png (image/png, 9 bytes)]",KEPT_NOTES))
+    s.act(.Chat(.RetryTurn(1)))
+    let parts = loose.items_of(get(get(s.last_asked(),"params"),"input"))
+    assert parts.len() == 1 && string(parts[0],"type") == "uploadedFile"
+    s.refuse_asked("Cannot open uploaded file inside the uploads directory.")
+    assert !s.waiting && s.error.contains("no longer in the uploads folder")
+    for path in ["/etc/plan.png","/project/secret/plan.png","/project/uploads/../plan.png","/project/uploads"] {
+        let t = resume_fixture()
+        t.failed_after(asked_item("q","Look",KEPT_NOTES.replace("/project/uploads/User Uploads/plan.png",path)))
+        t.act(.Chat(.RetryTurn(1)))
+        assert t.effects.is_empty() && !t.waiting && t.error != ""
+    }
+}
+
+test "older messages give their files back from the notes, and other notes stay words" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","Read this\n\n[Attached file saved to: /project/uploads/User Uploads/a.md (text/markdown, 4 bytes)]","[]"))
+    s.act(.Chat(.RetryTurn(1)))
+    let parts = loose.items_of(get(get(s.last_asked(),"params"),"input"))
+    assert parts.len() == 2 && string(parts[0],"text") == "Read this" && string(parts[1],"filename") == "a.md"
+    let t = resume_fixture()
+    let odd = "Why?\n\n[Attached image: /elsewhere/a.png (image/png, 4 bytes)]"
+    t.failed_after(asked_item("q",odd,"[]"))
+    t.act(.Chat(.RetryTurn(1)))
+    assert string(get(t.last_asked(),"params"),"input") == odd
+}
+
+test "a retry keeps tools off when they are off" {
+    let s = resume_fixture()
+    s.tools = false
+    s.feed.item("a",asked_item("q","/review main",r#"[{"type":"reference","kind":"skill","name":"slides"}]"#),true)
+    s.feed.item("a",finished_tool("one","output-error"),true)
+    s.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+    s.act(.Chat(.RetryTurn(2)))
+    let sent = s.last_asked()
+    let params = get(sent,"params")
+    assert string(sent,"method") == "turn/start" && string(params,"tools") == "none" && string(params,"input") == "/review main"
+    assert get(params,"references").is_null() && get(params,"retry").is_null()
+    let _ = wire.decode<protocol.TurnStartParams>(params)?
+}
+
+test "a command is run again as a command, also when the list of commands has to come first" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","/outline The launch","[]"))
+    s.act(.Chat(.RetryTurn(1)))
+    assert string(s.last_asked(),"method") == "command/list" && !s.waiting
+    s.receive("{\"id\":\"${string(s.last_asked(),"id")}\",\"result\":{\"commands\":[{\"name\":\"outline\",\"source\":\"command\",\"hints\":[]}]}}")
+    let sent = s.last_asked()
+    let params = get(sent,"params")
+    assert string(sent,"method") == "command/execute" && string(params,"name") == "outline" && string(params,"arguments") == "The launch" && s.waiting
+    let _ = wire.decode<protocol.CommandExecuteParams>(params)?
+    s.take_asked("b",[asked_item("q2","/outline The launch","[]")])
+    assert s.running == "b" && !s.waiting && s.feed.rows[2].carried.command
+
+    let t = resume_fixture()
+    t.failed_after(asked_item("q","/slides Five about the launch",r#"[{"type":"reference","kind":"skill","name":"slides"}]"#))
+    t.act(.Chat(.RetryTurn(1)))
+    assert string(t.last_asked(),"method") == "command/execute" && string(get(t.last_asked(),"params"),"name") == "slides"
+
+    let u = resume_fixture()
+    u.failed_after(asked_item("q","/review main","[]"))
+    u.act(.Chat(.RetryTurn(1)))
+    u.refuse_asked("Unknown method")
+    assert string(u.last_asked(),"method") == "command/execute" && u.extensions.commands.is_none()
+
+    let w = resume_fixture()
+    w.failed_after(asked_item("q","/usr/bin/env is missing","[]"))
+    w.act(.Chat(.RetryTurn(1)))
+    assert string(w.last_asked(),"method") == "turn/start"
+}
+
+test "all failed steps of a turn are reconsidered together, and the message goes again if the server refuses them" {
+    let s = resume_fixture()
+    s.feed.item("a",asked_item("q","Fix it","[]"),true)
+    s.feed.item("a",finished_tool("one","output-error"),true)
+    s.feed.item("a",finished_tool("no","output-denied"),true)
+    s.feed.item("a",finished_tool("script","output-error"),true)
+    s.feed.item("a",finished_tool("script:codeMode:1","output-error"),true)
+    s.feed.item("a",finished_tool("fine","output-available"),true)
+    s.feed.item("a",finished_tool("fine:codeMode:1","output-error"),true)
+    s.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+    s.act(.Chat(.RetryTurn(7)))
+    let params = get(s.last_asked(),"params")
+    assert get(get(params,"retry"),"toolItemIds").encode() == r#"["one","script","fine:codeMode:1"]"# && string(params,"input") == CONTINUE_FAILED
+    s.refuse_asked("Retry target is not an unresolved failed tool.")
+    let next = get(s.last_asked(),"params")
+    assert s.waiting && s.error == "" && string(next,"input") == "Fix it" && get(next,"retry").is_null()
+    assert string(next,"clientMessageId") != string(params,"clientMessageId")
+
+    let t = resume_fixture()
+    t.feed.item("a",asked_item("q","Fix it","[]"),true)
+    for i in 0..20 { t.feed.item("a",finished_tool("s$i","output-error"),true) }
+    t.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+    t.act(.Chat(.RetryTurn(21)))
+    let ids = loose.items_of(get(get(get(t.last_asked(),"params"),"retry"),"toolItemIds"))
+    assert ids.len() == 16 && ids[0] == loose.text("s4")
+    t.refuse_asked("Session budget reached.")
+    assert !t.waiting && t.error == "Session budget reached."
+}
+
+test "steps that a broken retry never tried again are not offered any more" {
+    let hidden = asked_item("h",CONTINUE_FAILED,r#"[{"type":"cowork.toolRetryTurn","version":1,"targetItemIds":["one"]}]"#)
+    let first = loose.object([("id",loose.text("a")),("status",loose.text("failed")),("items",loose.list([asked_item("q","Fix it","[]"),finished_tool("one","output-error")]))])
+    let second = loose.object([("id",loose.text("b")),("status",loose.text("failed")),("items",loose.list([hidden.clone(),resume_json(r#"{"id":"e","type":"error","message":"Overloaded"}"#)]))])
+    let s = resume_fixture()
+    let _ = s.feed.load(loose.object([("turns",loose.list([first,second]))]))
+    assert !s.feed.rows[1].retryable && s.feed.rows[1].group.retry.is_none()
+    s.act(.Chat(.RetryTurn(2)))
+    assert string(get(s.last_asked(),"params"),"input") == "Fix it"
+
+    let t = resume_fixture()
+    t.feed.item("a",finished_tool("one","output-error"),true)
+    t.running = "b"
+    t.feed.item("b",hidden,true)
+    t.turn_over("b","interrupted")
+    assert !t.feed.rows[0].retryable && t.feed.rows[0].group.retry.is_none()
+}
+
+test "a retry whose answer was lost goes out unchanged" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","Fix it","[]"))
+    s.act(.Chat(.RetryTurn(1)))
+    let params = get(s.last_asked(),"params")
+    s.closed("lost")
+    s.link = .Open
+    s.tools = false
+    s.act(.Chat(.RetryTurn(1)))
+    assert get(s.last_asked(),"params") == params
+}
+
+test "the copy of a failed message in the box goes with the retry and returns if that fails too" {
+    let s = resume_fixture()
+    s.set_draft("Read this")
+    s.attachments = ["/project/a.md"]
+    s.send()
+    let .File { id, .. } = s.effects[0].clone() else { assert false; return }
+    s.got_file(id,200,std.bytes.of_str("hello"))
+    s.take_asked("a",[asked_item("q","Read this\n\n[Attached file saved to: /project/uploads/User Uploads/a.md (text/markdown, 5 bytes)]",
+        r#"[{"type":"attachment","filename":"a.md","path":"/project/uploads/User Uploads/a.md","mimeType":"text/markdown"}]"#)])
+    s.feed.record("a","e",.Failure,"Error","Overloaded","",true)
+    s.turn_over("a","failed")
+    assert s.draft_text() == "Read this" && s.attachments.len() == 1
+    s.act(.Chat(.RetryTurn(1)))
+    let parts = loose.items_of(get(get(s.last_asked(),"params"),"input"))
+    assert parts.len() == 2 && string(parts[0],"text") == "Read this" && string(parts[1],"path") == "/project/uploads/User Uploads/a.md"
+    s.take_asked("b",[])
+    assert s.draft_text() == "" && s.attachments.is_empty()
+    s.turn_over("b","failed")
+    assert s.draft_text() == "Read this" && s.attachments.len() == 1 && s.attachments[0] == "/project/a.md"
+}
+
+test "a stopped turn can go on or start over" {
+    let s = resume_fixture()
+    let _ = s.feed.load(ended_thread("interrupted",[asked_item("q","Tidy up",r#"[{"type":"reference","kind":"skill","name":"slides"}]"#),finished_tool("one","output-available")]))
+    let .Some(u) = s.unfinished() else { assert false; return }
+    assert u.turn == "a" && u.how is .Stopped && u.begun
+    s.act(.Chat(.Resume { turn: "old", how: .GoOn }))
+    assert s.effects.is_empty()
+    s.act(.Chat(.Resume { turn: "a", how: .GoOn }))
+    let params = get(s.last_asked(),"params")
+    assert string(params,"input") == GO_ON && loose.items_of(get(params,"references")).len() == 1 && s.unfinished().is_none()
+    s.take_asked("b",[asked_item("q2",GO_ON,"[]")])
+    assert s.unfinished().is_none()
+    s.turn_over("b","interrupted")
+    assert s.unfinished() is .Some(next) && next.turn == "b" && !next.begun
+    s.act(.Chat(.LeaveAlone("b")))
+    assert s.unfinished().is_none()
+}
+
+test "only a turn that ended early without an error of its own gets the bar" {
+    let q = asked_item("q","Tidy up","[]")
+    for (status,shown) in [("completed",false),("inProgress",false),("failed",true),("interrupted",true)] {
+        let s = resume_fixture()
+        s.running = s.feed.load(ended_thread(status,[q.clone()]))
+        assert s.unfinished().is_some() == shown
+    }
+    let s = resume_fixture()
+    let _ = s.feed.load(ended_thread("failed",[q.clone(),resume_json(r#"{"id":"e","type":"error","message":"No"}"#)]))
+    assert s.unfinished().is_none() && s.can_retry_turn(1)
+    s.generation = HELPER
+    assert !s.can_retry_turn(1)
+    let t = resume_fixture()
+    let _ = t.feed.load(ended_thread("interrupted",[q.clone()]))
+    t.act(.Chat(.Resume { turn: "a", how: .Retry }))
+    assert string(get(t.last_asked(),"params"),"input") == "Tidy up"
+}
+
+priv fn State.asked_about(s: State, words: str) -> bool { s.effects.any({ e => if e is .Send(text) { text.contains("turn/start") && text.contains(words) } else { false } }) }
+
+test "a retry says which file is open and waits for its changes to be saved" {
+    let s = note_open()
+    s.feed = Feed {}
+    s.failed_after(asked_item("q","Make this south","[]"))
+    s.act(.Chat(.RetryTurn(1)))
+    assert string(get(get(s.last_asked(),"params"),"viewing"),"path") == "/Example/Launch notes/plan.md"
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let t = fixture("word-editor")
+        t.word_action(.Type("By hand"))
+        let _ = t.word_turn(WORD_NOW)
+        t.active = "a"
+        t.running = ""
+        t.tools = true
+        t.feed = Feed {}
+        t.failed_after(asked_item("q","Check the plan","[]"))
+        t.set_draft("Newer words")
+        t.effects.clear()
+        t.act(.Chat(.RetryTurn(1)))
+        assert t.save_first.waits && !t.asked_about("Check the plan")
+        let _ = t.word_turn(WORD_NOW)
+        t.word.file.saving = .None
+        assert t.settle_save_first() && t.asked_about("Check the plan") && !t.asked_about("Newer words")
+    }
+}

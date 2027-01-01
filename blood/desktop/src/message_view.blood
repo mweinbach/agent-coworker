@@ -94,35 +94,3 @@ fn note_row(row: Row, mut v: ui.View<Msg>, p: Paint) {
         passage(mut v,"words",shorten(row.text,4096),if level == "system" { words } else { Type { size: 12.5, face: ui.FACE_MONO, ..words } })
     }
 }
-
-/// The last error of a chat can send its question again.
-fn State.can_retry_turn(s: State, at: u64) -> bool {
-    if s.link != .Open || s.active == "" || s.loading || s.starting || s.waiting || s.running != "" || s.reconnect || s.prompt.is_some() || s.retry_id != "" || s.usage.stopped() { return false }
-    for i in at+1..s.feed.rows.len() { if s.feed.rows[i].role is .Failure | .User { return false } }
-    s.feed.question(at).is_some()
-}
-
-/// The last question before a row.
-priv fn Feed.question(f: Feed, at: u64) -> Option<u64> {
-    let i = at
-    while i > 0 {
-        i -= 1
-        if f.rows[i].role is .User && f.rows[i].text.trim() != "" { return .Some(i) }
-    }
-    .None
-}
-
-fn State.retry_turn_at(mut s: State, at: u64) {
-    if at >= s.feed.rows.len() || !(s.feed.rows[at].role is .Failure) || !s.can_retry_turn(at) { return }
-    let i = at
-    while i > 0 {
-        i -= 1
-        let row = s.feed.rows[i]
-        if row.role is .User { break }
-        if row.retryable && s.can_retry_tool() { s.retry_tool(RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }); return }
-    }
-    let .Some(from) = s.feed.question(at) else { return }
-    let text = s.feed.rows[from].text.clone()
-    let item = s.feed.rows[at].item.clone()
-    let _ = s.start_retry(item,text,.None)
-}

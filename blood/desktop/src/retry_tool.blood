@@ -5,7 +5,28 @@ namespace desktop
 const TOOL_RETRY: str = "tool-retry"
 const CONTINUE_FAILED: str = "Continue from where the previous turn stopped. Retry the failed step only if it is still necessary, then finish the user's request."
 
-struct ToolRetry { item: str = "", receipt: str = "" }
+struct ToolRetry {
+    item: str = "", receipt: str = "",
+    /// What was asked for a whole turn, see `resume_turn.blood`.
+    sent: Option<RetryAsk> = .None,
+}
+
+/// The request that picks up a whole turn.
+struct RetryAsk {
+    input: std.json.Value = .Null,
+    retry: std.json.Value = .Null,
+    refs: Vec<Mention> = [],
+    seen: std.json.Value = .Null,
+    /// Without tools.
+    bare: bool = false,
+    command: Option<CommandCall> = .None,
+    /// What to try if the server won't reconsider the steps.
+    instead: Option<Resumption> = .None,
+    /// The turn of the message, its words, and where its files are.
+    source: str = "", words: str = "", files: Vec<str> = [],
+    /// This window sent that message with files and still holds them.
+    own: bool = false,
+}
 
 fn State.can_retry_tool(s: State) -> bool {
     s.tool_lineage && s.link == .Open && s.active != "" && s.tools && !s.loading && !s.starting
@@ -34,6 +55,39 @@ fn State.start_retry(mut s: State, move item: str, input: str, retry: Option<std
     s.waiting
 }
 
+/// Starts a turn that picks up the one that `about` names.
+fn State.ask_again(mut s: State, about: str, ask: RetryAsk) -> bool {
+    s.retry_turn = ToolRetry { item: about.clone(), receipt: "retry-${s.launch}-${s.serial + 1}", sent: .Some(ask.clone()) }
+    if s.send_resumption(ask) { return true }
+    s.retry_turn = ToolRetry {}
+    false
+}
+
+fn State.send_resumption(mut s: State, ask: RetryAsk) -> bool {
+    let params = std.json.object()
+    params.push("threadId",loose.text(s.active))
+    params.push("clientMessageId",loose.text(s.retry_turn.receipt))
+    if !ask.seen.is_null() { params.push("viewing",ask.seen.clone()) }
+    let thread = s.active.clone()
+    if ask.command is .Some(call) {
+        params.push("name",loose.text(call.name))
+        if call.arguments != "" { params.push("arguments",loose.text(call.arguments)) }
+        s.waiting = s.issue("command/execute",params.finish(),thread,TOOL_RETRY)
+        if s.waiting && s.pending.remove("desktop-${s.serial}") is .Some(sent) {
+            sent.method = "turn/start"
+            s.pending.insert("desktop-${s.serial}",move sent)
+        }
+    } else {
+        params.push("input",ask.input.clone())
+        if !ask.retry.is_null() { params.push("retry",ask.retry.clone()) }
+        if !ask.refs.is_empty() { params.push("references",loose.list([loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))]) for m in ask.refs])) }
+        if ask.bare { params.push("tools",loose.text("none")) }
+        s.waiting = s.issue("turn/start",params.finish(),thread,TOOL_RETRY)
+    }
+    if s.waiting { s.error = ""; s.info = "" }
+    s.waiting
+}
+
 fn State.confirm_retry(mut s: State, p: Pending, v: std.json.Value) {
     if p.thread != s.active || s.generation != p.stamp { return }
     s.waiting = false
@@ -43,11 +97,16 @@ fn State.confirm_retry(mut s: State, p: Pending, v: std.json.Value) {
         s.error = "Could not confirm the retry. Refresh the chat to check."
         return
     }
+    let sent = s.retry_turn.sent.clone()
     s.retry_turn = ToolRetry {}
     if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
         s.running = ""
         s.load(p.thread)
-    } else { s.running = id.clone() }
+    } else {
+        s.running = id.clone()
+        s.feed.last_end = Ended {}
+        if sent is .Some(ask) { s.resumed(ask,turn,id) }
+    }
 }
 
 /// A digest exists only for a call with complete arguments. The server rechecks

@@ -12,6 +12,8 @@ struct SaveFirst {
     chat: str = "",
     /// It is the lost message with files, and not the one in the box.
     again: bool = false,
+    /// Or it picks up a turn that ended early.
+    resume: Option<Resumption> = .None,
 }
 
 /// Starts to save the open file if it has changes. Says whether the message has to wait for that.
@@ -47,8 +49,9 @@ fn State.settle_save_first(mut s: State) -> bool {
         else if s.is_saving() || s.word_open() && !s.word.todo.is_empty() { return false }
     }
     let again = s.save_first.again
+    let resume = s.save_first.resume.clone()
     s.save_first = SaveFirst { done: true }
-    if again { s.resend() } else { s.send() }
+    if resume is .Some(r) { s.pick_up(r) } else if again { s.resend() } else { s.send() }
     s.save_first = SaveFirst {}
     true
 }

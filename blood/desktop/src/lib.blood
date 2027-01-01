@@ -7,8 +7,9 @@
 /// Copying and pasting between them and other programs keeps formatting, as HTML on the clipboard. On Wayland, copies go out as plain text.
 /// The sheet editor also edits notes, tab colors, conditional formats, tables and filters, and completes formulas.
 /// The slide editor keeps its slides in a list and has no grid of them.
-/// Unlike the Rust desktop, retry actions identify one failed call at a time.
-/// Retrying preserves the draft and attachments and never reuses a tool decision.
+/// Retrying a failed turn reconsiders its failed steps together or sends the whole message again, as in Rust. The retry of
+/// one group of steps identifies one failed call. A turn that was stopped can go on from a bar above the composer.
+/// Retrying preserves a newer draft and its attachments and never reuses a tool decision.
 /// Chat search covers the background-fetched list of the open folder and known chats from other folders. Paging keeps the open draft.
 /// First launch opens guided setup over New chat. Dismissing the guide keeps the
 /// sidecar stopped until the user opens a workspace or requests a private chat.

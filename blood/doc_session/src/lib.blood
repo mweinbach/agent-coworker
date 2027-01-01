@@ -58,6 +58,7 @@
 /// - Undoing the change to a newer file makes copies from before it known as this document's again. Copies know their document by
 ///   the number that the app gives it ([[OpenOptions.origin]]).
 /// - A save fills in the tables of contents of the file only. The document stays as it is, and there is no step to undo.
+/// - The HTML of a copy only has web, mail, and phone links and `#name`. Rust writes every link, also `javascript:` and `file:`.
 namespace doc_session
 
 @derive(Eq, Show)

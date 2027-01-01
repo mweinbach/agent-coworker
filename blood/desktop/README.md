@@ -113,8 +113,9 @@ through five pages.
 
 1. Review where the assistant works and what the guide will do.
 2. Pick a workspace. Use **Choose folder** or choose a recent project. On Linux
-   that opens zenity, kdialog or yad. If none of those is installed, type the
-   path. Wait for **Ready**. The server starts in that folder.
+   that opens zenity, kdialog or yad. If none of those is installed, or no
+   display is available, use **Type a folder path**. Wait for **Ready**. The
+   server starts in that folder.
 3. Expand a provider. Review its access, then follow the connection steps.
    Closing the dialog never accepts a grant. Settings can reopen the provider
    page on its own later, including from a quick chat.

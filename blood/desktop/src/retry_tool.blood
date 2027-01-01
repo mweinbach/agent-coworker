@@ -26,6 +26,8 @@ struct RetryAsk {
     source: str = "", words: str = "", files: Vec<str> = [],
     /// This window sent that message with files and still holds them.
     own: bool = false,
+    /// The turn of the bar that it was chosen in.
+    bar: str = "",
 }
 
 fn State.can_retry_tool(s: State) -> bool {
@@ -57,9 +59,12 @@ fn State.start_retry(mut s: State, move item: str, input: str, retry: Option<std
 
 /// Starts a turn that picks up the one that `about` names.
 fn State.ask_again(mut s: State, about: str, ask: RetryAsk) -> bool {
-    s.retry_turn = ToolRetry { item: about.clone(), receipt: "retry-${s.launch}-${s.serial + 1}", sent: .Some(ask.clone()) }
+    let before = s.retry_turn.clone()
+    // Another choice about the same turn keeps the id of one whose answer was lost, so that the server takes only one of them.
+    let kept = before.receipt != "" && before.sent is .Some(old) && ask.bar != "" && old.bar == ask.bar
+    s.retry_turn = ToolRetry { item: about.clone(), receipt: if kept { before.receipt.clone() } else { "retry-${s.launch}-${s.serial + 1}" }, sent: .Some(ask.clone()) }
     if s.send_resumption(ask) { return true }
-    s.retry_turn = ToolRetry {}
+    s.retry_turn = if kept { before.clone() } else { ToolRetry {} }
     false
 }
 

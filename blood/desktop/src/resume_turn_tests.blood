@@ -284,3 +284,65 @@ test "a retry says which file is open and waits for its changes to be saved" {
         assert t.settle_save_first() && t.asked_about("Check the plan") && !t.asked_about("Newer words")
     }
 }
+
+test "dismissing the bar drops a choice that still waits" {
+    let s = resume_fixture()
+    let _ = s.feed.load(ended_thread("interrupted",[asked_item("q","/review main","[]")]))
+    s.act(.Chat(.Resume { turn: "a", how: .Retry }))
+    assert string(s.last_asked(),"method") == "command/list"
+    let waiting = s.feed.asked_resume.clone()
+    s.act(.Chat(.LeaveAlone("a")))
+    s.receive("{\"id\":\"${string(s.last_asked(),"id")}\",\"result\":{\"commands\":[{\"name\":\"review\",\"source\":\"command\",\"hints\":[]}]}}")
+    assert s.effects.len() == 1 && !s.waiting
+    // Whatever else held it can't start it either.
+    let .Some(r) = waiting else { assert false; return }
+    s.pick_up(r)
+    assert s.effects.len() == 1 && !s.waiting
+
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let t = fixture("word-editor")
+        t.word_action(.Type("By hand"))
+        let _ = t.word_turn(WORD_NOW)
+        t.active = "a"
+        t.running = ""
+        t.tools = true
+        t.feed = Feed {}
+        let _ = t.feed.load(ended_thread("interrupted",[asked_item("q","Check the plan","[]")]))
+        t.effects.clear()
+        t.act(.Chat(.Resume { turn: "a", how: .Retry }))
+        assert t.save_first.waits
+        t.act(.Chat(.LeaveAlone("a")))
+        let _ = t.word_turn(WORD_NOW)
+        t.word.file.saving = .None
+        let _ = t.settle_save_first()
+        assert !t.save_first.waits && !t.asked_about("Check the plan")
+    }
+}
+
+test "a choice that waited is dropped when the chat went on meanwhile" {
+    let s = resume_fixture()
+    s.failed_after(asked_item("q","/review main","[]"))
+    s.act(.Chat(.RetryTurn(1)))
+    s.feed.item("b",asked_item("q2","Something newer","[]"),true)
+    s.refuse_asked("Unknown method")
+    assert s.effects.len() == 1 && !s.waiting
+}
+
+test "after a lost answer another choice sends that choice, and the server takes only one" {
+    let s = resume_fixture()
+    let _ = s.feed.load(ended_thread("interrupted",[asked_item("q","Tidy up","[]"),finished_tool("one","output-available")]))
+    s.act(.Chat(.Resume { turn: "a", how: .GoOn }))
+    let first = get(s.last_asked(),"params")
+    s.closed("lost")
+    s.link = .Open
+    s.act(.Chat(.Resume { turn: "a", how: .GoOn }))
+    assert get(s.last_asked(),"params") == first
+    s.closed("lost")
+    s.link = .Open
+    s.act(.Chat(.Resume { turn: "a", how: .Again }))
+    let other = get(s.last_asked(),"params")
+    assert string(first,"input") == GO_ON && string(other,"input") == "Tidy up"
+    assert string(other,"clientMessageId") == string(first,"clientMessageId")
+    s.refuse_asked("Message id already used for a different request")
+    assert s.loading && s.error == "" && string(s.last_asked(),"method") == "thread/read"
+}

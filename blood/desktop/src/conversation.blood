@@ -93,7 +93,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         }
         .RetryTurn(at) => s.retry_turn_at(at)
         .Resume { turn, how } => s.resume_last(turn,how)
-        .LeaveAlone(turn) => s.chat.left_alone = move turn
+        .LeaveAlone(turn) => s.leave_alone(turn)
         .Focus => {}
         .EditLine(at) => s.edit_line(at)
         .Suggest(down) => {

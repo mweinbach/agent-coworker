@@ -49,6 +49,8 @@ struct Resumption {
     how: ResumeWay = .Retry,
     /// The row of the message.
     from: u64 = 0,
+    /// The turn of the bar that it was chosen in, or nothing for the button of an error.
+    bar: str = "",
     /// The list of commands was asked for already.
     guessed: bool = false,
 }
@@ -174,7 +176,29 @@ fn State.resume_last(mut s: State, turn: str, how: ResumeWay) {
     let .Some(u) = s.unfinished() else { return }
     if u.turn != turn { return }
     let .Some(from) = s.feed.question(s.feed.rows.len()) else { return }
-    s.pick_up(Resumption { about: "turn:$turn", how, from })
+    // Each choice is a request of its own.
+    let way: str = match how { .Retry => "retry", .Again => "again", .GoOn => "on" }
+    s.pick_up(Resumption { about: "turn:$way:$turn", how, from, bar: turn.clone() })
+}
+
+/// The user leaves the turn as it is. What still waits to pick it up is dropped.
+fn State.leave_alone(mut s: State, turn: str) {
+    s.chat.left_alone = turn.clone()
+    if s.feed.asked_resume is .Some(r) && r.bar == turn { s.feed.asked_resume = .None }
+    if s.save_first.resume is .Some(r) && r.bar == turn { s.save_first = SaveFirst {} }
+}
+
+/// Whether what was chosen before a wait still fits the chat.
+priv fn State.still_wanted(s: State, r: Resumption) -> bool {
+    if r.bar != "" {
+        return s.unfinished() is .Some(u) && u.turn == r.bar && s.feed.question(s.feed.rows.len()) == .Some(r.from)
+    }
+    let i = s.feed.rows.len()
+    while i > r.from+1 {
+        i -= 1
+        if s.feed.rows[i].role is .Failure && s.feed.rows[i].item == r.about { return s.can_retry_turn(i) && s.feed.question(i) == .Some(r.from) }
+    }
+    false
 }
 
 /// The failed steps since the message in row `from`, the latest ones if there are too many.
@@ -194,7 +218,9 @@ priv fn Feed.failed_since(f: Feed, from: u64) -> Vec<str> {
 }
 
 fn State.pick_up(mut s: State, r: Resumption) {
-    if !s.can_resume() || r.from >= s.feed.rows.len() || !(s.feed.rows[r.from].role is .User) { return }
+    if !s.can_resume() || r.from >= s.feed.rows.len() || !(s.feed.rows[r.from].role is .User) || !s.still_wanted(r) { return }
+    // The latest choice counts.
+    s.feed.asked_resume = .None
     if s.backups.writing() { s.error = "Wait for the backup operation to finish first."; return }
     // The same request once more, in case the server took the first one.
     if s.retry_turn.item == r.about && s.retry_turn.receipt != "" && s.retry_turn.sent is .Some(old) {
@@ -210,7 +236,7 @@ fn State.pick_up(mut s: State, r: Resumption) {
         let ids = s.feed.failed_since(r.from)
         if !ids.is_empty() {
             let retry = loose.object([("toolItemIds",loose.list([loose.text(id) for id in ids]))])
-            let ask = RetryAsk { input: loose.text(CONTINUE_FAILED), retry, seen: s.viewing(), instead: .Some(Resumption { how: .Again, ..r.clone() }) }
+            let ask = RetryAsk { input: loose.text(CONTINUE_FAILED), retry, seen: s.viewing(), instead: .Some(Resumption { how: .Again, ..r.clone() }), bar: r.bar.clone() }
             if s.ask_again(r.about,ask) { s.info = if ids.len() == 1 { "Asked Cowork to reconsider the failed step." } else { "Asked Cowork to reconsider the failed steps." } }
             return
         }
@@ -226,7 +252,7 @@ fn State.pick_up(mut s: State, r: Resumption) {
         else if r.how != .GoOn { s.error = "The files of this message can’t be sent again. Attach them to a new message."; return }
     }
     let refs: Vec<Mention> = if s.tools { row.carried.refs.clone() } else { [] }
-    let ask = RetryAsk { refs: refs.clone(), seen: s.viewing(), bare: !s.tools, source: row.turn.clone(), own }
+    let ask = RetryAsk { refs: refs.clone(), seen: s.viewing(), bare: !s.tools, source: row.turn.clone(), own, bar: r.bar.clone() }
     if r.how is .GoOn {
         ask.input = input_again(GO_ON,parts)
         ask.words = GO_ON
@@ -399,6 +425,13 @@ fn State.resume_refused(mut s: State, message: str) {
     s.retry_turn = ToolRetry {}
     if old.sent is .Some(ask) {
         let why = std.text.ascii_lower_str(message)
+        if why.contains("message id already used") || why.contains("was already used with a different") {
+            // The server took the choice before this one.
+            s.info = "Cowork had already picked up this turn."
+            let id = s.active.clone()
+            s.load(id)
+            return
+        }
         if ask.instead is .Some(next) && (why.contains("retry") || why.contains("tool history")) { s.pick_up(next); return }
         if !ask.files.is_empty() && why.contains("upload") {
             s.error = "The files of this message are no longer in the uploads folder. Attach them to a new message."

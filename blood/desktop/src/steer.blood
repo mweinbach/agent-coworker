@@ -10,10 +10,16 @@ struct Steer {
     asked: str = "",
     /// It waited out of view, so the transcript that is read next tells whether it arrived.
     away: bool = false,
+    /// Its turn ended while that transcript was on its way.
+    ended: bool = false,
+    /// The connection was lost while it was on its way. The model may have taken it since.
+    cut: bool = false,
 }
 
 const STEER_ENDED: str = "The reply ended before this could be added."
 const STEER_CUT: str = "The connection was lost before the model took it."
+const STEER_UNSURE: str = "The connection was lost before this was confirmed. Check the chat before you send it again."
+const STEER_CHECKING: str = "The connection was lost. Cowork checks whether this arrived once the chat is loaded again."
 
 /// A message that did not arrive, and why.
 struct Unsent { text: str, refs: Vec<Mention>, reason: str, files: Vec<str> = [] }
@@ -159,10 +165,29 @@ fn State.steer_failed(mut s: State, tag: str, reason: str) {
     s.steer_arrived(tag)
 }
 
-/// What the turn never took would be lost when it ends.
-fn State.steers_ended(mut s: State, reason: str) {
-    let left = std.mem.take(mut s.chat.steers)
-    for m in left { s.keep_unsent(m,reason) }
+/// The connection is gone. Each message on its way stays apart until the transcript tells whether the model took it.
+fn State.steers_cut(mut s: State) {
+    for m in mut s.chat.steers { m.cut_off() }
+    s.kept_steers_cut(.Some(s.root.clone()))
+}
+
+priv fn Steer.cut_off(mut m: Steer) {
+    m.cut = true
+    m.away = true
+    m.asked = ""
+}
+
+/// What may be lost of these messages: those known to be, and those that nobody could check yet.
+fn unsure_steers(lost: Option<Unsent>, steers: Vec<Steer>) -> Option<Unsent> {
+    let all = lost.clone()
+    for m in steers { if m.cut { all = unsent_with(all,m,STEER_UNSURE) } }
+    all
+}
+
+/// The user gives up on the messages above the box.
+fn State.drop_unsent(mut s: State) {
+    s.chat.unsent = .None
+    s.chat.steers.retain({ m => !m.cut })
 }
 
 /// Two messages as one. A message of files alone adds no empty lines.
@@ -296,6 +321,7 @@ fn State.settle_again(mut s: State) {
 //
 // While the connection follows the chat, its news settles them. What is still open when the user comes back is
 // compared with the transcript. A message that never arrived shows above the box again, as if the user had stayed.
+// After a lost connection the same comparison tells which messages the model took meanwhile.
 
 struct KeptSteers { root: str, chat: str, steers: Vec<Steer> = [], unsent: Option<Unsent> = .None }
 
@@ -309,7 +335,7 @@ priv fn unsent_joined(first: Option<Unsent>, then: Option<Unsent>) -> Option<Uns
 /// Ends the messages of `turn`, or all of them when that is empty.
 priv fn KeptSteers.end(mut k: KeptSteers, turn: str, reason: str) {
     for m in std.mem.take(mut k.steers) {
-        if turn == "" || m.turn == turn { k.unsent = unsent_with(k.unsent,m,reason) } else { k.steers.push(m.clone()) }
+        if turn == "" || m.turn == turn { k.unsent = unsent_with(k.unsent,m,if m.cut { STEER_CUT } else { reason }) } else { k.steers.push(m.clone()) }
     }
 }
 
@@ -357,7 +383,11 @@ fn State.hear_kept_steers(mut s: State, root: str, method: str, thread: str, p: 
         if k.root != root || k.chat != thread || k.steers.is_empty() { continue }
         if method == "turn/completed" {
             let turn = string(get(p,"turn"),"id")
-            if turn != "" { k.end(turn,STEER_ENDED) }
+            if turn == "" { continue }
+            // News from before the connection broke may be missing.
+            for m in mut k.steers { if m.cut && m.turn == turn { m.ended = true } }
+            for m in k.steers.clone() { if !m.cut && m.turn == turn { k.unsent = unsent_with(k.unsent,m,STEER_ENDED) } }
+            k.steers.retain({ m => m.cut || m.turn != turn })
         } else if p.get_view("item") is .Some(item) {
             k.steers.retain({ m => !m.is_item(item) })
         }
@@ -369,7 +399,7 @@ fn State.hear_kept_steers(mut s: State, root: str, method: str, thread: str, p: 
 fn State.kept_steers_cut(mut s: State, root: Option<str>) {
     for k in mut s.kept_steers {
         if root is .Some(one) && one != k.root { continue }
-        k.end("",STEER_CUT)
+        for m in mut k.steers { m.cut_off() }
     }
 }
 
@@ -425,15 +455,36 @@ priv fn Steer.is_in(m: Steer, read: std.json.Value) -> bool {
     false
 }
 
+/// `turn` of the chat in view ended. Messages that waited out of view wait on for the transcript that is being read.
+fn State.steers_over(mut s: State, turn: str) {
+    if turn == "" { return }
+    for m in std.mem.take(mut s.chat.steers) {
+        let left = m.clone()
+        if left.turn == turn {
+            if !left.away || !s.loading { s.keep_unsent(left,if left.cut { STEER_UNSURE } else { STEER_ENDED }); continue }
+            left.ended = true
+        }
+        s.chat.steers.push(move left)
+    }
+}
+
+/// The transcript can't be read, so what is known about messages whose turn ended has to do.
+fn State.steers_unread(mut s: State) {
+    for m in std.mem.take(mut s.chat.steers) {
+        if m.cut { s.keep_unsent(m,STEER_UNSURE) } else if m.ended { s.keep_unsent(m,STEER_ENDED) } else { s.chat.steers.push(m.clone()) }
+    }
+}
+
 /// The transcript was read. It tells what became of messages that waited out of view.
 fn State.settle_steers(mut s: State, read: std.json.Value) {
     if !s.chat.steers.any({ m => m.away }) { return }
     for m in std.mem.take(mut s.chat.steers) {
         if !m.away { s.chat.steers.push(m.clone()); continue }
         if m.is_in(read) { continue }
-        if m.turn != s.running { s.keep_unsent(m,STEER_ENDED); continue }
+        if m.ended || m.turn != s.running { s.keep_unsent(m,if m.cut { STEER_CUT } else { STEER_ENDED }); continue }
         let back = m.clone()
         back.away = false
+        back.cut = false
         s.chat.steers.push(move back)
     }
 }
@@ -453,15 +504,28 @@ fn AllWindows.drop_small(mut d: AllWindows, i: u64) {
         let given = k.clone()
         if given.root == d.main.root && given.chat == d.main.active {
             // Until the transcript is here, nobody knows which turn runs.
-            if !d.main.loading && d.main.link is .Open {
-                for m in k.steers { if m.turn != d.main.running { given.end(m.turn,STEER_ENDED) } }
-                for m in mut given.steers { m.away = false }
+            if !given.steers.is_empty() && !d.main.loading && d.main.link is .Open {
+                let open: Vec<Steer> = []
+                for m in k.steers {
+                    let id = "userMessage:${m.turn}:${m.tag}"
+                    if !d.main.feed.rows.any({ row => row.turn == m.turn && row.role is .User && (row.item == id || row.item == m.tag) }) { open.push(m.clone()) }
+                }
+                given.steers = move open
+                // What the window left out of a long chat, or read before another connection broke, may hold the message.
+                if (d.main.feed.skipped || given.steers.any({ m => m.cut })) && !given.steers.is_empty() {
+                    for m in mut given.steers { if m.turn != d.main.running { m.ended = true } }
+                    d.main.load(given.chat)
+                }
+                if !d.main.loading {
+                    for m in given.steers.clone() { if m.turn != d.main.running { given.end(m.turn,STEER_ENDED) } }
+                    for m in mut given.steers { m.away = false; m.cut = false }
+                }
             }
             d.main.adopt_steers(given)
             d.main.restore_steers()
             continue
         }
-        if !given.steers.is_empty() && !d.follow_for(given.root,given.chat) { given.end("",STEER_CUT) }
+        if given.steers.any({ m => !m.cut }) && !d.follow_for(given.root,given.chat) { for m in mut given.steers { m.cut_off() } }
         d.main.adopt_steers(given)
     }
 }

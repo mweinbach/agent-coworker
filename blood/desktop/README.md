@@ -345,6 +345,10 @@ resolved attempt. The button requires tools and a server that advertised
   either still on its way or offered again. Forking a chat or leaving one keeps
   a message that wasn't sent in that chat's draft. Closing a small window, or
   opening its chat in the main one, hands these messages to the main window.
+* If the connection is lost while such a message is on its way, Cowork looks for
+  it in the chat after reconnecting. A message that the model took is cleared,
+  and only one that is missing is offered again. For a chat in the background
+  this happens when you open it.
 * While a turn works through a plan, a slim bar above the message box names the
   current step and counts the finished ones. Click it to see them all. It goes when
   the turn ends. The **Context** tab keeps the plan.

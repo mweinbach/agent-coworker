@@ -96,7 +96,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .TakeSuggestion => s.take_suggestion()
         .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
         .Resend => s.resend()
-        .DropUnsent => s.chat.unsent = .None
+        .DropUnsent => s.drop_unsent()
         .Look(step,stage) => s.look(move step,stage)
         .Live(edit) => s.live_action(move edit)
         .Sources(at) => s.show_sources(at)

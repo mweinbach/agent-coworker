@@ -335,6 +335,11 @@ resolved attempt. The button requires tools and a server that advertised
   cards, dialogs and settings: drag, click twice for a word or three times for a
   paragraph, and copy with **⌘C**. Shift and a click make a selection in the
   chat longer, and a drag to the edge scrolls.
+* A message that you send while a turn works steers it. Files go along, with or
+  without words. They are read or copied first, and until then the message stays
+  in the box. If the turn ends before that, it stays there. If the turn ends
+  before the model takes a sent message, **Retry exact message** sends it again
+  with its files and leaves your newer draft alone.
 * While a turn works through a plan, a slim bar above the message box names the
   current step and counts the finished ones. Click it to see them all. It goes when
   the turn ends. The **Context** tab keeps the plan.

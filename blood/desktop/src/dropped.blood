@@ -121,6 +121,7 @@ priv fn State.drop_unused(mut s: State) {
     let used: Vec<str> = []
     for place in s.attachments { used.push(place.clone()) }
     for place in s.sending_files { used.push(place.clone()) }
+    for place in s.steer_files() { used.push(place.clone()) }
     for (_,draft) in s.drafts.entries_cloned() { for place in draft.files { used.push(place.clone()) } }
     let kept: Vec<Held> = []
     let held = std.mem.take(mut s.held)
@@ -264,6 +265,11 @@ fn State.copy_attachment(mut s: State, from: str, name: str) {
 }
 
 fn State.attachment_copied(mut s: State, what: CopyIn, problem: str) {
+    s.take_copy(what,problem)
+    s.settle_again()
+}
+
+priv fn State.take_copy(mut s: State, what: CopyIn, problem: str) {
     if s.upload.request != what.request { return }
     if !s.take_attachment_request(Pending { method: "fs/attachment", thread: what.thread.clone(), stamp: what.gen }) { return }
     if problem != "" { s.error = problem.clone(); return }

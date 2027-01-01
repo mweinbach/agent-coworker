@@ -14,6 +14,8 @@ struct ChatView {
     unwanted: str = "",
     steers: Vec<Steer> = [],
     unsent: Option<Unsent> = .None,
+    /// A lost message with files that is on its way again.
+    again: Option<Unsent> = .None,
     /// The message goes out when the connection is back.
     send_next: bool = false,
     /// The picture of all thinking orbs, instead of a chat.

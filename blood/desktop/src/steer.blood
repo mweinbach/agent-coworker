@@ -1,50 +1,130 @@
 /// Messages that the user sends while a turn runs. The server gives them to the model between two steps.
+///
+/// Files go the same way as with any other message, see [[State.read_attachment]]. The message stays in the box until
+/// they are ready.
 namespace desktop
 
-struct Steer { tag: str, turn: str, text: str, refs: Vec<Mention> = [], accepted: bool = false }
+struct Steer { tag: str, turn: str, text: str, refs: Vec<Mention> = [], files: Vec<str> = [], accepted: bool = false }
 
 /// A message that did not arrive, and why.
-struct Unsent { text: str, refs: Vec<Mention>, reason: str }
+struct Unsent { text: str, refs: Vec<Mention>, reason: str, files: Vec<str> = [] }
 
 fn State.can_steer(s: State) -> bool {
-    s.running != "" && s.active != "" && s.link is .Open && s.has_draft_content() && s.attachments.is_empty() && !s.usage.stopped() && s.chat.steers.len() < 64
+    if s.running == "" || s.active == "" || s.link != .Open || s.usage.stopped() || s.chat.steers.len() >= 64 { return false }
+    if s.attachments.is_empty() { return s.has_draft_content() }
+    !s.waiting && !s.starting && !s.loading && !s.reconnect
 }
 
 fn State.steer(mut s: State) {
-    if !s.attachments.is_empty() && s.running != "" { s.info = "Files can go out once this answer is done. Your message stays here until then."; return }
     if !s.can_steer() { return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
+    if !s.attachments.is_empty() {
+        if s.message_length() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
+        if s.attachments.len() > MAX_ATTACHED || s.attachments.any({ file => attached_name(s.root,file).is_none() }) {
+            s.error = "Choose up to eight files from this project."
+            return
+        }
+    }
     if s.saves_open_file() { return }
     let text = s.draft_text()
     let refs = s.references.clone()
-    if !s.steer_with(text,refs) { return }
+    if !s.attachments.is_empty() { s.prepare_steer(text,refs); return }
+    if !s.steer_with(text,refs,SteerFiles {}) { return }
     s.references.clear()
     s.set_draft("")
 }
 
-fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>) -> bool {
+/// Reads the files of a message for the running turn. [[State.steer_prepared]] sends it.
+priv fn State.prepare_steer(mut s: State, text: str, refs: Vec<Mention>) {
+    s.error = ""
+    s.info = ""
+    // What an earlier try prepared for the same files is used again.
+    if s.upload.scope != s.draft_key() || s.sending_files != s.attachments || s.upload.turn != "" {
+        s.upload = Attachments { scope: s.draft_key() }
+    }
+    s.upload.steer = s.running.clone()
+    s.upload.inline_limit = inline_allowance(text)
+    s.sending_tools = s.tools
+    s.sending_text = text.clone()
+    s.sending_view = s.viewing()
+    s.sending_files = s.attachments.clone()
+    s.sent_refs = refs.clone()
+    s.retry_id = ""
+    s.retry_payload = ""
+    s.read_attachment()
+}
+
+/// All files are ready, so the message goes to the turn that it was written for.
+fn State.steer_prepared(mut s: State) {
+    let turn = std.mem.take(mut s.upload.steer)
+    if turn == "" || turn != s.running { s.info = STEER_LATE; return }
+    let (text,refs,files,parts,seen) = (s.sending_text.clone(),s.sent_refs.clone(),s.sending_files.clone(),s.upload.parts.clone(),s.sending_view.clone())
+    if !s.steer_with(text,refs,SteerFiles { files: files.clone(), parts, seen: .Some(seen) }) { return }
+    if s.draft_text() == text && s.attachments == files && s.references == refs {
+        s.references.clear()
+        s.attachments.clear()
+        s.set_draft("")
+    }
+    s.upload = Attachments {}
+    s.sending_files.clear()
+    s.sending_text = ""
+    s.sent_refs.clear()
+}
+
+const STEER_LATE: str = "The reply ended before your files were ready. Your message is still here."
+
+/// The turn ends while the files of a message for it are read. The message stays in the box.
+fn State.steer_cut_short(mut s: State) {
+    if s.upload.steer == "" { return }
+    s.upload.steer = ""
+    if s.upload.request == "" { return }
+    s.cancel_attachment_send()
+    s.info = STEER_LATE
+}
+
+/// The files of a message, and what the server gets of them.
+struct SteerFiles { files: Vec<str> = [], parts: Vec<std.json.Value> = [], seen: Option<std.json.Value> = .None }
+
+fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>, carried: SteerFiles) -> bool {
     if s.running == "" || s.active == "" || s.link != .Open || s.usage.stopped() || s.chat.steers.len() >= 64 { return false }
     let tag = "desktop-${s.launch}-steer-${s.serial + 1}"
     let o = std.json.object()
     o.push("threadId",loose.text(s.active))
     o.push("turnId",loose.text(s.running))
     o.push("clientMessageId",loose.text(tag))
-    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(text,refs)))])]))
+    let input: Vec<std.json.Value> = []
+    let words = with_mentions(text,refs)
+    if words != "" || carried.parts.is_empty() { input.push(loose.object([("type",loose.text("text")),("text",loose.text(words))])) }
+    for part in carried.parts { input.push(part.clone()) }
+    o.push("input",loose.list(input))
     if !refs.is_empty() {
         let named: Vec<std.json.Value> = []
         for m in refs { named.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }
         o.push("references",loose.list(named))
     }
-    let seen = s.viewing()
+    let seen = if carried.seen is .Some(v) { v.clone() } else { s.viewing() }
     if !seen.is_null() { o.push("viewing",seen) }
     let thread = s.active.clone()
     if !s.issue("turn/steer",o.finish(),thread,tag) { return false }
     // The message shows at the end of the chat.
     s.feed.follow = true
     s.feed.settle()
-    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone() })
+    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone(), files: carried.files.clone() })
     s.chat.unsent = .None
     true
+}
+
+/// What the banner says of a message on its way.
+fn Steer.shown(m: Steer) -> str {
+    let words = sent_parts(m.text).text
+    if !words.trim_view().is_empty() || m.files.is_empty() { return words }
+    std.text.join([host_path.file_name(file) ?? "File" for file in m.files],", ")
+}
+
+/// How many files go with a message that also has words.
+fn Steer.files_beside(m: Steer) -> str {
+    if m.files.is_empty() || sent_parts(m.text).text.trim_view().is_empty() { return "" }
+    if m.files.len() == 1 { "1 file" } else { "${m.files.len()} files" }
 }
 
 fn State.steer_accepted(mut s: State, tag: str) {
@@ -55,7 +135,8 @@ fn State.steer_accepted(mut s: State, tag: str) {
 fn State.steer_arrived(mut s: State, tag: str) { if tag != "" { s.chat.steers = s.chat.steers.filter { m => m.tag != tag } } }
 
 fn State.steer_failed(mut s: State, tag: str, reason: str) {
-    for m in s.chat.steers { if m.tag == tag { let failed = m.clone(); s.keep_unsent(failed,reason) } }
+    let about_files = file_reason(reason)
+    for m in s.chat.steers { if m.tag == tag { let failed = m.clone(); s.keep_unsent(failed,if failed.files.is_empty() { reason } else { about_files }) } }
     s.steer_arrived(tag)
 }
 
@@ -65,29 +146,61 @@ fn State.steers_ended(mut s: State, reason: str) {
     for m in left { s.keep_unsent(m,reason) }
 }
 
+/// Two messages as one. A message of files alone adds no empty lines.
+priv fn joined_words(first: str, then: str) -> str {
+    if first.trim_view().is_empty() { return then.clone() }
+    if then.trim_view().is_empty() { return first.clone() }
+    "${first}\n\n$then"
+}
+
 priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
     if s.chat.unsent is .Some(old) {
         let joined = old.clone()
-        joined.text.push("\n\n")
-        joined.text.push(m.text)
+        if joined.files.is_empty() && m.files.is_empty() {
+            joined.text.push("\n\n")
+            joined.text.push(m.text)
+        } else { joined.text = joined_words(old.text,m.text) }
         for r in m.refs { if !joined.refs.contains(r) && joined.refs.len() < 8 { joined.refs.push(r.clone()) } }
+        for f in m.files { if !joined.files.contains(f) { joined.files.push(f.clone()) } }
         s.chat.unsent = .Some(move joined)
         return
     }
-    s.chat.unsent = .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300) })
+    s.chat.unsent = .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300), files: m.files.clone() })
 }
+
+/// Files that messages on their way or lost ones have.
+fn State.steer_files(s: State) -> Vec<str> {
+    let all: Vec<str> = []
+    for m in s.chat.steers { for f in m.files { all.push(f.clone()) } }
+    if s.chat.unsent is .Some(m) { for f in m.files { all.push(f.clone()) } }
+    if s.chat.again is .Some(m) { for f in m.files { all.push(f.clone()) } }
+    all
+}
+
+fn State.lost_files(s: State) -> bool { s.chat.unsent is .Some(m) && !m.files.is_empty() }
 
 /// A message that did not arrive goes back into the box, before the user leaves the chat.
 fn State.save_unsent(mut s: State) -> bool {
     let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return true }
     let text = lost.text.clone()
-    if s.has_draft_content() { text.push("\n\n"); text.push(s.draft_text()) }
+    if s.has_draft_content() {
+        if lost.files.is_empty() { text.push("\n\n"); text.push(s.draft_text()) }
+        else { text = joined_words(lost.text,s.draft_text()) }
+    }
     if text.len() > MAX_DRAFT_BYTES {
         s.chat.unsent = .Some(move lost)
         s.error = "Your draft and unsent message are too long to combine. Shorten the draft before switching chats."
         return false
     }
+    let files = lost.files.clone()
+    for f in s.attachments { if !files.contains(f) { files.push(f.clone()) } }
+    if files.len() > MAX_ATTACHED && files.len() > lost.files.len() && !lost.files.is_empty() {
+        s.chat.unsent = .Some(move lost)
+        s.error = "Your draft and unsent message have more than eight files together. Remove some files before switching chats."
+        return false
+    }
     s.set_draft(text)
+    if !lost.files.is_empty() { s.attachments = move files }
     for r in lost.refs { if !s.references.contains(r) && s.references.len() < 8 { s.references.push(r.clone()) } }
     true
 }
@@ -95,6 +208,7 @@ fn State.save_unsent(mut s: State) -> bool {
 /// Sends the message as it was. What the user writes now stays in the composer.
 fn State.resend(mut s: State) {
     if s.running != "" || s.waiting || s.starting || s.loading || s.link != .Open { return }
+    if s.lost_files() { s.resend_files(); return }
     let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return }
     let later = s.draft_text()
     let refs = std.mem.take(mut s.references)
@@ -108,3 +222,36 @@ fn State.resend(mut s: State) {
     s.attachments = move files
 }
 
+/// Sends a lost message with its files. Until the new turn has it, it is kept aside, and comes back if that fails.
+priv fn State.resend_files(mut s: State) {
+    if s.active == "" || s.prompt.is_some() || s.reconnect { return }
+    let .Some(lost) = s.chat.unsent.clone() else { return }
+    if s.usage.stopped() { s.error = "This chat reached its spending limit. Review Usage to continue."; return }
+    if !lost.refs.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
+    if lost.text.len() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
+    if lost.files.any({ file => attached_name(s.root,file).is_none() }) { s.error = "Choose up to eight files from this project."; return }
+    if s.asks_for_model() { return }
+    // Several lost messages can have more files than one turn takes. The rest waits for the next try.
+    let now = lost.clone()
+    s.chat.unsent = .None
+    if now.files.len() > MAX_ATTACHED {
+        let rest = [now.files[i].clone() for i in MAX_ATTACHED..now.files.len()]
+        now.files.truncate(MAX_ATTACHED)
+        s.chat.unsent = .Some(Unsent { text: "", refs: [], reason: "One message takes eight files. The others are still here.", files: rest })
+    }
+    s.chat.again = .Some(now.clone())
+    s.screen = .Chat
+    s.send_out(now.text,now.files,now.refs)
+    s.settle_again()
+}
+
+/// A lost message that could not go out again is back where it was.
+fn State.settle_again(mut s: State) {
+    if s.chat.again.is_none() || s.waiting || s.starting { return }
+    let .Some(lost) = std.mem.take(mut s.chat.again) else { return }
+    let rest = std.mem.take(mut s.chat.unsent)
+    let back = lost.clone()
+    if s.error != "" { back.reason = shorten(s.error,300) }
+    s.chat.unsent = .Some(move back)
+    if rest is .Some(more) { s.keep_unsent(Steer { tag: "", turn: "", text: more.text.clone(), refs: more.refs.clone(), files: more.files.clone() },more.reason) }
+}

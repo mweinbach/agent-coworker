@@ -18,6 +18,8 @@ struct Attachments {
     scope: str = "",
     turn: str = "",
     request: str = "",
+    /// The running turn that these files go to, while they are prepared for it.
+    steer: str = "",
     inline_bytes: u64 = 0,
     inline_limit: u64 = INLINE_BYTES,
     parts: Vec<std.json.Value> = [],
@@ -123,10 +125,16 @@ fn State.cancel_attachment_send(mut s: State) {
     if s.starting { s.starting = false }
     s.upload = Attachments {}
     s.waiting = false
-    s.info = "Attachment send cancelled. Your draft is still here."
+    s.info = if s.chat.again.is_some() { "Attachment send cancelled." } else { "Attachment send cancelled. Your draft is still here." }
+    s.settle_again()
 }
 
+/// Whether the files on their way are still those that the user chose.
+priv fn State.same_selection(s: State) -> bool { s.chat.again.is_some() || s.attachments == s.sending_files }
+
 fn State.attachment_selection_changed(mut s: State) {
+    // The files of a lost message that goes out again are not those in the box.
+    if s.chat.again.is_some() { return }
     s.cancel_attachment_send()
     // The frame may already be admitted. A later failure must not restore a
     // file the owner explicitly detached while the acknowledgement was in flight.
@@ -142,6 +150,7 @@ fn State.restore_failed_attachments(mut s: State) {
 }
 
 fn State.reset_send(mut s: State) {
+    s.chat.again = .None
     s.retry_turn = ToolRetry {}
     s.cancel_attachment_send()
     s.upload = Attachments {}
@@ -155,9 +164,12 @@ fn State.reset_send(mut s: State) {
 
 fn State.read_attachment(mut s: State) {
     let index = s.upload.parts.len()
-    if index == s.sending_files.len() { s.start_turn(); return }
+    if index == s.sending_files.len() {
+        if s.upload.steer != "" { s.steer_prepared() } else { s.start_turn() }
+        return
+    }
     let file = s.sending_files[index]
-    if s.link != .Open || s.reconnect || s.upload.scope != s.draft_key() || s.attachments != s.sending_files
+    if s.link != .Open || s.reconnect || s.upload.scope != s.draft_key() || !s.same_selection()
         || attached_name(s.root,file).is_none() || s.pending.len() >= 64 || s.effects.len() >= 128 {
         s.waiting = false
         s.error = "Could not prepare these attachments. Check your project and try again."
@@ -184,7 +196,7 @@ fn State.take_attachment_request(mut s: State, p: Pending) -> bool {
     s.upload.request = ""
     s.waiting = false
     if s.link != .Open || s.reconnect || p.thread != s.active || p.stamp != s.generation
-        || s.upload.scope != s.draft_key() || s.attachments != s.sending_files || s.upload.parts.len() >= s.sending_files.len() {
+        || s.upload.scope != s.draft_key() || !s.same_selection() || s.upload.parts.len() >= s.sending_files.len() {
         s.upload = Attachments {}
         return false
     }
@@ -192,6 +204,11 @@ fn State.take_attachment_request(mut s: State, p: Pending) -> bool {
 }
 
 fn State.attachment_read(mut s: State, p: Pending, status: u16, body: [u8]) {
+    s.take_read(p,status,body)
+    s.settle_again()
+}
+
+priv fn State.take_read(mut s: State, p: Pending, status: u16, body: [u8]) {
     if !s.take_attachment_request(p) { return }
     if status != 200 || body.len == 0 || body.len > client.ATTACHMENT_BYTES {
         s.error = if status == 413 || body.len > client.ATTACHMENT_BYTES { "Each attachment can be up to 1.5 MB." }
@@ -237,6 +254,11 @@ priv fn staged_copy(path: str, name: str) -> bool {
 }
 
 fn State.attachment_uploaded(mut s: State, p: Pending, event: std.json.Value) {
+    s.take_upload(p,event)
+    s.settle_again()
+}
+
+priv fn State.take_upload(mut s: State, p: Pending, event: std.json.Value) {
     if !s.take_attachment_request(p) { return }
     let file = s.sending_files[s.upload.parts.len()]
     let .Some(name) = attached_name(s.root,file) else { s.error = "Choose a file from this project."; return }

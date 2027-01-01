@@ -398,7 +398,7 @@ The 61 built-in entries include separate thread operations and both memory confi
 
 Blood keeps changes from consecutive turns even within 30 seconds. Rust throttles automatic checkpoints for that interval. Blood also skips identical automatic images, rejects protected trees as a whole and leaves manual history available. Explicit manual checkpoints remain distinct even when they share the same snapshot.
 
-The launcher can [grant memory](../blood/README.md#process-permissions) in review or automatic mode. A session patch cannot loosen that choice. An OpenAI Responses or Anthropic Messages model with document or vision input can receive a PDF directly. Rust currently reserves PDF blocks for Google. Attachments can reach a compatible model even on a turn without tools.
+The launcher can [grant memory](../blood/README.md#process-permissions) in review or automatic mode. A session patch cannot loosen that choice. An OpenAI Responses or Anthropic Messages model with document or vision input can receive a PDF directly. Rust currently reserves PDF blocks for Google. Attachments can reach a compatible model even on a turn without tools. Messages sent during a turn can carry 6 MiB of media in all, and less when the turn has little room left. Further files go along as their path, so that they do not end the turn.
 
 Tool retry is opt-in on each connection. Blood resolves the requested failed items against the saved thread. A retry starts a new turn and must pass current policy and approvals. A successful replacement or an interrupted call with an unknown outcome closes that chain. Clients without `toolRetryLineage` receive ordinary tool events and no synthetic retry prompt.
 
@@ -443,7 +443,7 @@ This is as big as `cowork-office`, and each is more than a quarter of the codeba
 - Every active Rust screen has a Blood version, and we compared their pictures in dark, light and narrow windows. The top of `blood/desktop/src/lib.blood` lists the differences.
 - A shipping test still has to cover window management, accessible input, actual provider sessions, a signed update and rollback, and a release with the preview available to users. Continue shipping Rust during that trial.
 
-The sidebar and search can page through saved conversations. The composer sends selected project files through the authenticated sidecar and preserves pending attachments for a retry. Word, PowerPoint and Excel have a native page view of the current edits alongside the document editors. [Desktop checks and limits](../blood/desktop/README.md#scope-of-the-preview) describe the remaining platform and format tests.
+The sidebar and search can page through saved conversations. The composer sends selected project files through the authenticated sidecar and preserves pending attachments for a retry. Messages that steer a running turn carry attachments too. Word, PowerPoint and Excel have a native page view of the current edits alongside the document editors. [Desktop checks and limits](../blood/desktop/README.md#scope-of-the-preview) describe the remaining platform and format tests.
 
 The [speed comparison](../blood/desktop/README.md#compare-the-ui-with-the-reference) plays all 18 `ui_perf` cases in both programs. By CPU time, Blood is at least as fast in 17 of them. In the other, a quiet chat while another one works, it needs 0.09 ms instead of 0.01 ms for a frame.
 

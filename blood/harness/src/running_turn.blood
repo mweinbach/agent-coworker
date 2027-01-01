@@ -7,7 +7,13 @@ namespace harness
 /// A message whose files are in place.
 priv struct Said { input: PreparedInput, item: protocol.TurnItem }
 
+/// Bytes of media that all messages during one turn may carry. A turn has 16 MiB for all that is added to it, and this
+/// takes half of that as base64. Files beyond it go along as their path, so that they don't end the turn.
+const STEER_MEDIA: u64 = 6 * 1024 * 1024
+
 struct Heard {
+    /// Media that the messages during this turn carried so far.
+    media: u64 = 0,
     /// Those that the program took, in this step.
     taken: Vec<Said> = [],
     /// Those that the program has, but hasn't said anything about.
@@ -31,7 +37,7 @@ fn drop_heard(move heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { std.sy
 }
 
 /// The next message of the user's, bound to this session and turn.
-priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
+priv fn next_said(home: Home, job: Job, heard: std.sync.Shared<std.sync.Mutex<Heard>>, most: u64 = STEER_MEDIA) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
     let .Some(s) = SteeringInput.steering() else { return .None }
     if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
     let source = s.payload ?? protocol.TurnSteerParams {
@@ -42,7 +48,11 @@ priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files
         fail invalid("The turn does not own this instruction.")
     }
     let input = decode_steer(source.input)?.with_references(source.references)?.with_viewing(source.viewing)
+    let used: u64 = heard.with_mutex { mut h => h.media }
+    input.media_room = std.num.min(most,if used < STEER_MEDIA { STEER_MEDIA - used } else { 0 })
     let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
+    let carried = prepared.media
+    heard.with_mutex { mut h => h.media += carried }
     let item = steer_item(source,prepared.user,job.id,s.id)
     .Some(Said { input: prepared, item })
 }
@@ -53,7 +63,7 @@ fn Said.size(s: Said) -> u64 { wire.encode<inference.Message>(s.input.user).len(
 layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>): agent_program.RunningTurn
     needs { Disk, tool_files.FileSys, Delivery, SteeringInput, tool_core.Host } {
     fn next_message() -> Option<inference.Message> {
-        match (try next_said(home,job)) {
+        match (try next_said(home,job,heard)) {
             .Ok(.Some(said)) => {
                 let message = said.input.user.clone()
                 heard.with_mutex { mut h => h.open.push(said.clone()) }
@@ -117,7 +127,8 @@ fn accept_steering(
     let any = false
     loop {
         let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
-        let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job)? }) else { return any }
+        // A third of what is left becomes less than half as base64, so the turn can go on.
+        let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job,heard,budget / 3)? }) else { return any }
         let size = said.size()
         if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }
         if !show_said(sink,job,said.item) { said.input.discard(); fail invalid("The event channel closed.") }

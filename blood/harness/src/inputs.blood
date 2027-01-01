@@ -28,6 +28,8 @@ pub struct TurnInput {
     files: Vec<Attachment> = [],
     encoded: u64 = 0,
     viewing: Option<protocol.ViewedFile> = .None,
+    /// Bytes of media that the model may get with this message. Other files go along as their path.
+    media_room: u64 = MAX_INLINE,
 }
 
 /// A client-supplied name must stay on the one line where we render it. In

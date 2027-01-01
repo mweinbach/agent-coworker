@@ -27,7 +27,7 @@ fn State.loses_drafts(s: State) -> bool {
 }
 
 fn State.has_held_drafts(s: State) -> bool {
-    s.attachments.any({ place => is_held(place) }) || s.drafts.entries_cloned().any({ e => e.1.files.any({ place => is_held(place) }) })
+    s.attachments.any({ place => is_held(place) }) || (s.chat.unsent is .Some(lost) && lost.files.any({ place => is_held(place) })) || s.drafts.entries_cloned().any({ e => e.1.files.any({ place => is_held(place) }) })
 }
 
 fn State.draft_now(s: State) -> Draft { Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() } }

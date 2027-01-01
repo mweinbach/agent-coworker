@@ -92,7 +92,7 @@ fn State.took(mut s: State, move all: Vec<Taken>) {
             .Inside(path) => words.push("`$path`")
             .Held { name, bytes } => s.hold(name,move bytes,"")
             .There { name, path } => s.hold(name,[],path)
-            .Folder(name) => problem = "$name is outside of this project. Open it from Projects to work in it."
+            .Folder(name) => problem = if s.mode == .Main && s.project_folder() { "$name is outside of this project. Add it from the Files panel, or open it from Projects to work in it." } else { "$name is outside of this project. Open it from Projects to work in it." }
             .Refused(why) => problem = move why
         }
     }

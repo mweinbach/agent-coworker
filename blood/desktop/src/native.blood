@@ -199,7 +199,7 @@ priv fn AllWindows.free_the_top(d: AllWindows, mut r: ui.app.Runner<u64,Msg>) ne
 
 /// Everything of the system that has a turn of its own. Says whether something on the screen changed.
 fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
-    let dirty = d.hear_system()
+    let dirty = d.hear_system(mut r)
     let now = std.sys.Clock.now()
     if now-d.native.looked >= LOOK_EVERY {
         d.native.looked = now
@@ -273,10 +273,18 @@ priv fn State.act_outside(mut s: State, move msg: Msg) needs { drawing_fonts.Fon
 }
 
 /// Takes what the user did outside of the windows' own events.
-priv fn AllWindows.hear_system(mut d: AllWindows) -> bool needs { native_shell.System, std.sys.Fs, drawing_fonts.FontFiles } {
+priv fn AllWindows.hear_system(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, std.sys.Fs, drawing_fonts.FontFiles } {
     let dirty = false
     for _ in 0..64 {
         let .Some(event) = native_shell.System.next() else { break }
+        if event is .DragAt { window, x, y } {
+            // Only the main window has a tree of files.
+            if window == 0 && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                if d.main.drag_at(slot.session.scene,x,y) { dirty = true }
+                r.restore_slot(i,move slot)
+            }
+            continue
+        }
         // Only the worker looks into files, but a folder can open before there is one.
         let folder = event is .Dropped { paths, .. } && !paths.is_empty() && is_folder(paths[0])
         d.system_event(move event,folder)
@@ -309,13 +317,21 @@ fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(p
 fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, folder: bool) needs { drawing_fonts.FontFiles } {
     match move event {
         .Hover { window, over } => {
-            if window == 0 { d.main.hover_files(over) } else if d.at(window) is .Some(i) { d.small[i].hover_files(over) }
+            if window == 0 { if over { d.main.drag_came() } else { d.main.drag_left() }; d.main.hover_files(over) } else if d.at(window) is .Some(i) { d.small[i].hover_files(over) }
         }
+        .DragAt { .. } => {}
         .Dropped { window, paths } => {
-            if window == 0 { d.main.take_files(move paths,folder) } else if d.at(window) is .Some(i) { d.small[i].take_files(move paths,folder) }
+            if window == 0 {
+                let into = d.main.landed()
+                if into == "" { d.main.take_files(move paths,folder) } else { d.main.chrome.drop_over = false; d.main.begin_import(into,move paths,.None) }
+            } else if d.at(window) is .Some(i) { d.small[i].take_files(move paths,folder) }
         }
         .DroppedImage { window, png } => {
-            if window == 0 { d.main.take_picture(move png) } else if d.at(window) is .Some(i) { d.small[i].take_picture(move png) }
+            if window == 0 {
+                let into = d.main.landed()
+                // The limit of the chat doesn't hold for a copy on disk.
+                if into == "" { d.main.take_picture(move png) } else { d.main.chrome.drop_over = false; d.main.begin_import(into,[],.Some(move png)) }
+            } else if d.at(window) is .Some(i) { d.small[i].take_picture(move png) }
         }
         .Menu(number) => if menu_message(app_menus(d.main,true),number) is .Some(msg) {
             if !(msg is .OpenUrl(_) | .Chrome(.QuickWindow) | .Chrome(.Overview)) { d.main.raise = true }

@@ -59,18 +59,29 @@ static ULONG STDMETHODCALLTYPE target_release(IDropTarget *self) { return (ULONG
 
 static DWORD effect_of(const DropTarget *t, DWORD allowed) { return t->takes && (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_NONE; }
 
+// `ui` draws in the whole client area.
+static void drag_at(uint64_t window, POINTL at, int again) {
+    HWND win = window_at(window);
+    POINT p = { at.x, at.y };
+    RECT r;
+    if (!win || !ScreenToClient(win, &p) || !GetClientRect(win, &r)) return;
+    cowork_push_at(&g_queue, window, p.x, p.y, r.right, r.bottom, again);
+}
+
 static HRESULT STDMETHODCALLTYPE target_enter(IDropTarget *self, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
-    (void)keys; (void)at;
+    (void)keys;
     DropTarget *t = (DropTarget *)self;
     t->takes = offers(data, CF_HDROP) || offers(data, g_png);
     *effect = effect_of(t, *effect);
-    if (t->takes) cowork_push(&g_queue, "hover", t->window, "1", 1);
+    if (t->takes) { cowork_push(&g_queue, "hover", t->window, "1", 1); drag_at(t->window, at, 1); }
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE target_over(IDropTarget *self, DWORD keys, POINTL at, DWORD *effect) {
-    (void)keys; (void)at;
-    *effect = effect_of((DropTarget *)self, *effect);
+    (void)keys;
+    DropTarget *t = (DropTarget *)self;
+    *effect = effect_of(t, *effect);
+    if (t->takes) drag_at(t->window, at, 0);
     return S_OK;
 }
 
@@ -103,11 +114,12 @@ static void push_files(uint64_t window, HDROP drop) {
 }
 
 static HRESULT STDMETHODCALLTYPE target_drop(IDropTarget *self, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
-    (void)keys; (void)at;
+    (void)keys;
     DropTarget *t = (DropTarget *)self;
     *effect = effect_of(t, *effect);
     target_leave(self);
     if (*effect == DROPEFFECT_NONE) return S_OK;
+    drag_at(t->window, at, 1);
     bool files = offers(data, CF_HDROP);
     FORMATETC want = { (CLIPFORMAT)(files ? CF_HDROP : g_png), NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
     STGMEDIUM got = { 0 };

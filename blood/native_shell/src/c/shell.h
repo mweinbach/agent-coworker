@@ -3,6 +3,8 @@
 // What the user does comes back through `cowork_shell_next`, one event at a time, as text: the kind, a line break, the
 // number of the window, a line break, and then the rest. The kinds are
 //   hover  1 or 0: files are over the window, or left it
+//   at     x and y of the dragged files, with a line break between them, in millionths of the window's width and height.
+//          y goes down. It follows "hover 1", comes again when they move, and stands right before "drop" and "image"
 //   drop   paths with NUL bytes between them
 //   image  a PNG that was dropped without a file
 //   menu   the number of the menu item
@@ -76,6 +78,9 @@ typedef struct { uint8_t *bytes; size_t len; } CoworkEvent;
 typedef struct {
     CoworkEvent items[COWORK_EVENTS];
     size_t head, count;
+    // The place that was told last.
+    uint64_t at_window, at_x, at_y;
+    int at_known;
 } CoworkQueue;
 
 // A full queue drops the event: nobody reads it any more.
@@ -107,4 +112,38 @@ static inline uint64_t cowork_take(CoworkQueue *q, uint8_t *out, size_t cap) {
     q->head = (q->head + 1) % COWORK_EVENTS;
     q->count--;
     return e.len;
+}
+
+#define COWORK_WHOLE 1000000u
+
+static inline uint64_t cowork_share(double at, double whole) {
+    if (!(at > 0)) return 0;
+    if (at >= whole) return COWORK_WHOLE;
+    return (uint64_t)(at / whole * COWORK_WHOLE);
+}
+
+static inline size_t cowork_digits(char *out, uint64_t left) {
+    char digits[24];
+    size_t n = 0, at = 0;
+    do { digits[n++] = (char)('0' + left % 10); left /= 10; } while (left);
+    while (n) out[at++] = digits[--n];
+    return at;
+}
+
+// Tells where dragged files are in a window. `again` tells it also when they didn't move. A place that nobody read yet
+// gives way to the next one, so that moving never fills the queue.
+static inline void cowork_push_at(CoworkQueue *q, uint64_t window, double x, double y, double w, double h, int again) {
+    if (!(w > 0) || !(h > 0)) return;
+    uint64_t sx = cowork_share(x, w), sy = cowork_share(y, h);
+    if (!again && q->at_known && q->at_window == window && q->at_x == sx && q->at_y == sy) return;
+    if (q->count && q->at_known && q->at_window == window) {
+        CoworkEvent last = q->items[(q->head + q->count - 1) % COWORK_EVENTS];
+        if (last.len > 3 && !memcmp(last.bytes, "at\n", 3)) { free(last.bytes); q->count--; }
+    }
+    char rest[48];
+    size_t len = cowork_digits(rest, sx);
+    rest[len++] = '\n';
+    len += cowork_digits(rest + len, sy);
+    q->at_window = window; q->at_x = sx; q->at_y = sy; q->at_known = 1;
+    cowork_push(q, "at", window, rest, len);
 }

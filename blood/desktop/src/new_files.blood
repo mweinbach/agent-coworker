@@ -25,6 +25,13 @@ fn new_items(folder: str, move title: Option<str>) -> Vec<MenuItem> {
     out
 }
 
+/// The menu above the tree: what can be made in a folder, and what can be brought into it.
+fn tree_menu(folder: str) -> Vec<MenuItem> {
+    let out = new_items(folder,.None)
+    out.append_move(import_items(folder))
+    out
+}
+
 /// Starts typing the name of a new entry. `folder` is empty for the folder of the project.
 fn State.begin_making(mut s: State, folder: str, kind: NewKind) {
     if !s.can_read_files(false) { return }
@@ -168,7 +175,7 @@ fn tree_head(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.project_folder() || s.browser.folder == "" { return }
     v.row("files-head",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
         caption(mut v,"name",host_path.file_name(s.root) ?? s.root.clone(),p.dim,13.0,1,true)
-        menu_button(mut v,p,s,"new","plus","New file or folder") { new_items("",.None) }
+        menu_button(mut v,p,s,"new","plus","New file or folder") { tree_menu("") }
     }
     // An entry of the project folder itself stands above the tree, so that it shows wherever that is scrolled to.
     if s.browser.making is .Some(making) && making.folder == s.browser.folder {

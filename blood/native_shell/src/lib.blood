@@ -12,6 +12,9 @@ namespace native_shell
 pub enum Event {
     /// Files are over a window, or have left it.
     Hover { window: u64, over: bool },
+    /// Where the dragged files are in the window, as shares of its width and height from its top left. This follows
+    /// `Hover` with `over`, comes again when they move, and stands right before `Dropped` and `DroppedImage`.
+    DragAt { window: u64, x: f32, y: f32 },
     Dropped { window: u64, paths: Vec<str> },
     /// A picture that another app dragged without a file, as a PNG.
     DroppedImage { window: u64, png: Vec<u8> },
@@ -297,6 +300,7 @@ fn read_event(bytes: [u8]) -> Option<Event> {
     let rest = bytes[second + 1..bytes.len]
     match std.text.from_utf8_lossy(bytes[0..first]) {
         "hover" => .Some(.Hover { window, over: rest.eq(b"1") })
+        "at" => read_place(window, rest)
         "drop" => .Some(.Dropped { window, paths: split_paths(rest) })
         "image" => .Some(.DroppedImage { window, png: rest.to_vec() })
         "menu" => .Some(.Menu(digits(rest)?))
@@ -306,6 +310,16 @@ fn read_event(bytes: [u8]) -> Option<Event> {
         "page" => read_page_news(window, rest)
         _ => .None
     }
+}
+
+/// Two numbers in millionths of the window, with a line break between them.
+priv fn read_place(window: u64, bytes: [u8]) -> Option<Event> {
+    let whole: u64 = 1_000_000
+    let first = line_end(bytes, 0)?
+    let x = digits(bytes[0..first])?
+    let y = digits(bytes[first + 1..bytes.len])?
+    if x > whole || y > whole { return .None }
+    .Some(.DragAt { window, x: x.to_f32() / whole.to_f32(), y: y.to_f32() / whole.to_f32() })
 }
 
 /// The number of the page, what happened, and the rest, with line breaks between them.

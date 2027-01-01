@@ -44,7 +44,7 @@ static xcb_atom_t g_atoms[A_COUNT];
 static xcb_window_t g_windows[COWORK_WINDOWS];
 
 // The drag that is over a window.
-static struct { xcb_window_t source, target; xcb_atom_t type; bool shown; } g_drag;
+static struct { xcb_window_t source, target; xcb_atom_t type; bool shown; int16_t x, y; } g_drag;
 
 typedef struct { uint8_t *bytes; size_t len; } Bytes;
 
@@ -235,6 +235,17 @@ static void drag_over(void) {
     memset(&g_drag, 0, sizeof g_drag);
 }
 
+// The place of the drag is one on the screen.
+static void drag_at(xcb_window_t win, int16_t x, int16_t y, int again) {
+    xcb_get_geometry_cookie_t asked = xcb_get_geometry(g_x, win);
+    xcb_translate_coordinates_cookie_t where = xcb_translate_coordinates(g_x, g_screen->root, win, x, y);
+    xcb_get_geometry_reply_t *size = xcb_get_geometry_reply(g_x, asked, NULL);
+    xcb_translate_coordinates_reply_t *at = xcb_translate_coordinates_reply(g_x, where, NULL);
+    if (size && at) cowork_push_at(&cowork_queue, number_of(win), at->dst_x, at->dst_y, size->width, size->height, again);
+    free(size);
+    free(at);
+}
+
 static xcb_atom_t wanted(const xcb_atom_t *types, size_t count) {
     xcb_atom_t best = XCB_ATOM_NONE;
     for (size_t i = 0; i < count; i++) {
@@ -262,9 +273,15 @@ static void drag_message(const xcb_client_message_event_t *m) {
     if (m->type == g_atoms[A_XdndPosition]) {
         uint32_t answer[5] = { g_drag.target, takes ? 3 : 2, 0, 0, takes ? g_atoms[A_XdndActionCopy] : XCB_ATOM_NONE };
         send(g_drag.source, g_drag.source, A_XdndStatus, 0, answer);
-        if (takes && !g_drag.shown) {
-            g_drag.shown = true;
-            cowork_push(&cowork_queue, "hover", number_of(g_drag.target), "1", 1);
+        g_drag.x = (int16_t)(d[2] >> 16);
+        g_drag.y = (int16_t)(d[2] & 0xffff);
+        if (takes) {
+            bool first = !g_drag.shown;
+            if (first) {
+                g_drag.shown = true;
+                cowork_push(&cowork_queue, "hover", number_of(g_drag.target), "1", 1);
+            }
+            drag_at(g_drag.target, g_drag.x, g_drag.y, first);
         }
     } else if (m->type == g_atoms[A_XdndLeave]) {
         drag_over();
@@ -272,12 +289,15 @@ static void drag_message(const xcb_client_message_event_t *m) {
         xcb_window_t source = g_drag.source, target = g_drag.target;
         xcb_atom_t type = g_drag.type;
         uint64_t window = number_of(target);
+        int16_t x = g_drag.x, y = g_drag.y;
+        bool shown = g_drag.shown;
         drag_over();
         Bytes got = { NULL, 0 };
         bool ok = takes && selection(A_XdndSelection, type, d[2], &got);
         bool files = type == g_atoms[A_uri_list];
         if (ok && files) paths_in(&got);
         ok = ok && got.len > 0;
+        if (ok && shown) drag_at(target, x, y, 1);
         if (ok) cowork_push(&cowork_queue, files ? "drop" : "image", window, got.bytes, got.len);
         free(got.bytes);
         uint32_t answer[5] = { target, ok, ok ? g_atoms[A_XdndActionCopy] : XCB_ATOM_NONE, 0, 0 };

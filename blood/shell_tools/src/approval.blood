@@ -1,12 +1,6 @@
 /// The review table shared with the old desktop app. Like Rust, it only adds prompts to the sandbox's dangerous patterns.
 namespace shell_tools
 
-priv const STRUCTURAL: [str; 3] = [
-    r"\b(curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(sudo\s+)?((ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
-    r"\b(iex|invoke-expression)\s*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
-    r">\s*/dev/(sd|nvme|disk|hd|mapper)",
-]
-
 priv const SIMPLE_REVIEW: [str; 3] = ["rm", "shred", "truncate"]
 priv const WRAPPED: [str; 4] = ["sudo", "doas", "time", "timeout"]
 priv const POSIX_SHELLS: [str; 9] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]

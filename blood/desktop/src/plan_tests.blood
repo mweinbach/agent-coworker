@@ -41,3 +41,34 @@ test "a press opens the plan to all its steps, and the next one closes it" {
         assert !s.chat.plan_open
     }
 }
+
+priv fn Pane.turning(a: Pane) -> u64 {
+    let n: u64 = 0
+    for c in a.w.slab.v.decl.canvases { if c.drifts { n += 1 } }
+    n
+}
+
+test "the step at work turns in the plan and in the Context tab, and rests when motion is reduced or the turn is over" {
+    provide { ui.WindowHost } {
+        let s = fixture("chat-plan")
+        let a = Pane.new(s)
+        // The bars and the list of chats have wheels of their own.
+        let others = a.turning()
+        s.act(.Chat(.Plan { helper: false }))
+        a.show(s)
+        assert a.turning() == others+1 && a.w.wants_frame_now()
+        s.pages.options.still = true
+        a.show(s)
+        assert a.turning() == others
+        s = fixture("rail-context")
+        for running in ["run",""] {
+            s.running = running.clone()
+            s.chrome.facts.todos[1].status = "in_progress"
+            let b = Pane.new(s)
+            let with = b.turning()
+            s.chrome.facts.todos[1].status = "completed"
+            b.show(s)
+            assert with == b.turning()+(if running == "" { 0 } else { 1 })
+        }
+    }
+}

@@ -158,7 +158,7 @@ fn context_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let first = true
     v.scroll("context",ui.Box { h: .Fill, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
         if s.active != "" && s.usage.current is .Some(c) { part(mut v,p,"usage","sparkles","Usage",mut first) { mut v => context_usage(s,c,mut v,p) } }
-        if mine && !f.todos.is_empty() { part(mut v,p,"plan","square-check","Plan",mut first) { mut v => context_plan(f.todos,mut v,p) } }
+        if mine && !f.todos.is_empty() { part(mut v,p,"plan","square-check","Plan",mut first) { mut v => context_plan(s,f.todos,mut v,p) } }
         if mine && !f.agents.is_empty() {
             part(mut v,p,"agents","sparkles","Subagents (${f.agents.len()})",mut first) { mut v =>
                 for a in f.agents { work_row(mut v,p,"agent ${a.id}",(a.name.clone(),a.role.clone(),a.state.clone()),.Rail(.Agent(a.id.clone()))) }
@@ -221,7 +221,8 @@ fn cap_reached(s: State, mut v: ui.View<Msg>, p: Paint) {
 /// A price the way Rust writes it.
 fn money(cost: Option<f64>) -> str { if cost.is_none() { "—" } else { usage_cost(cost) } }
 
-priv fn context_plan(todos: Vec<Todo>, mut v: ui.View<Msg>, p: Paint) {
+/// A turn that was stopped can leave a step in progress. Its mark turns only while the chat works.
+priv fn context_plan(s: State, todos: Vec<Todo>, mut v: ui.View<Msg>, p: Paint) {
     let done = todos.filter({ t => t.status == "completed" }).len()
     v.row("steps",ui.Box { align: .Center }) { mut v =>
         caption(mut v,"name","Steps completed",p.dim,14.0,0,true)
@@ -230,7 +231,9 @@ priv fn context_plan(todos: Vec<Todo>, mut v: ui.View<Msg>, p: Paint) {
     for i in 0..todos.len() {
         let (_,h,name) = state_look(todos[i].status)
         v.row("todo-$i",ui.Box { gap: 8.0 }) { mut v =>
-            v.col("mark",ui.Box { w: .Fixed { pt: 16.0 }, pad: ui.Insets { top: 2.0 } }) { mut v => symbol(mut v,"icon",name,16.0,hue(p,h)) }
+            v.col("mark",ui.Box { w: .Fixed { pt: 16.0 }, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                if name == "loader-circle" && s.running != "" { wheel(s,mut v,"wheel",16.0,hue(p,h)) } else { symbol(mut v,"icon",name,16.0,hue(p,h)) }
+            }
             paragraph(mut v,"words",todos[i].words,p.text,14.0)
         }
     }

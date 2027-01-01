@@ -173,7 +173,7 @@ fn suggestion_list(s: State, found: Vec<Suggestion>, mut v: ui.View<Msg>, p: Pai
             let style = v.style(ui.Style { bg: .Some(if i == chosen { inner.pressed } else { ui.Color.clear() }), hover_bg: .Some(inner.hover), pressed_bg: .Some(inner.pressed), radius: 8.0 })
             v.row("suggest-$i",ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0), style }) { mut v =>
                 v.on_click(.Chat(.PickSuggestion(i)))
-                symbol(mut v,"icon",one.icon,15.0,inner.dim)
+                if one.icon == "loader-circle" { wheel(s,mut v,"wheel",15.0,inner.dim) } else { symbol(mut v,"icon",one.icon,15.0,inner.dim) }
                 caption(mut v,"label",one.label,inner.text,14.0,1,false)
                 caption(mut v,"about",one.about,inner.dim,13.0,0,true)
                 if one.badge != "" { badge(mut v,inner,"kind",one.badge) }

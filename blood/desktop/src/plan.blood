@@ -51,8 +51,8 @@ fn plan_bar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             v.describe(if open { ui.EXPANDED } else { 0u8 },"")
             v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(13.0,0.0) }) { mut v =>
                 v.decorative()
-                let share = done.to_f32()/steps.len().to_f32()
-                v.canvas_static("ring",ui.Size { w: 16.0, h: 16.0 }) { mut c => ring(mut c,15.0,2.0,p.edge_strong,[(share,if share >= 1.0 { p.green } else { p.accent })]) }
+                let share = v.spring("share",done.to_f32()/steps.len().to_f32(),token(.Pane,p.lively))
+                v.canvas_static("ring",ui.Size { w: 16.0, h: 16.0 }) { mut c => ring(mut c,15.0,2.0,p.edge_strong,[(share,if done == steps.len() { p.green } else { p.accent })]) }
                 caption(mut v,"step",words,p.text,14.0,if open { 1 } else { 0 },true)
                 caption(mut v,"count","$done of ${steps.len()}",p.dim,13.0,0,false)
                 fold_mark(mut v,p,"arrow",open,14.0,p.dim)
@@ -67,7 +67,8 @@ fn plan_bar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                 let now = steps[i].status == "in_progress"
                 v.row_ix(i,ui.Box { gap: 9.0 }) { mut v =>
                     v.col("mark",ui.Box { w: .Fixed { pt: 16.0 }, pad: ui.Insets { left: 1.0, top: 3.0 } }) { mut v =>
-                        symbol(mut v,"icon",if finished { "circle-check" } else if now { "loader-circle" } else { "circle-dashed" },14.0,if finished { p.green } else if now { p.accent } else { p.faint })
+                        if now { wheel(s,mut v,"wheel",14.0,p.accent) }
+                        else { symbol(mut v,"icon",if finished { "circle-check" } else { "circle-dashed" },14.0,if finished { p.green } else { p.faint }) }
                     }
                     set_text(mut v,"words",steps[i].words,p.small(if finished { p.dim } else { p.text }),width-53.0)
                 }

@@ -88,7 +88,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: xcode-27
             label: macOS
             artifact_name: cowork-server-macos
             launcher_path: dist/cowork-server-macos/cowork-server

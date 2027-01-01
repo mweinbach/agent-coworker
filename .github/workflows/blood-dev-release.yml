@@ -93,7 +93,7 @@ jobs:
         include:
           - platform: macos-aarch64
             target: darwin-aarch64
-            runner: macos-15
+            runner: xcode-27
             icon: icon.icns
           - platform: windows-x86_64
             target: windows-x86_64
@@ -227,7 +227,7 @@ jobs:
     needs: [version, build]
     # A failure on Windows or Linux doesn't hold the Mac back. Without the Mac package this stops at the download.
     if: ${{ !cancelled() && needs.version.result == 'success' && github.ref == 'refs/heads/main' }}
-    runs-on: macos-15
+    runs-on: xcode-27
     environment: release
     timeout-minutes: 100
     env:
@@ -370,7 +370,7 @@ jobs:
     name: Update a signed Mac app
     needs: [version, pack]
     if: ${{ !cancelled() && needs.pack.result == 'success' }}
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 20
     env:
       VERSION: ${{ needs.version.outputs.version }}

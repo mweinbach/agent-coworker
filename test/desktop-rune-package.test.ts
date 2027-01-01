@@ -125,12 +125,12 @@ describe("desktop_rune_package CLI and build config helpers", () => {
   });
 
   test("supports --flag=value and --flag value forms and unifies desktop+sidecar release Cargo args", () => {
-    expect(parseFlagValue(["--platform=darwin", "--arch=x64"], "--platform")).toBe("darwin");
-    expect(parseFlagValue(["--platform", "darwin", "--arch", "x64"], "--arch")).toBe("x64");
+    expect(parseFlagValue(["--platform=darwin", "--arch=arm64"], "--platform")).toBe("darwin");
+    expect(parseFlagValue(["--platform", "darwin", "--arch", "arm64"], "--arch")).toBe("arm64");
     expect(() => parseFlagValue(["--platform="], "--platform")).toThrow(/Missing value/);
-    expect(resolveBuildTarget(["--platform=darwin", "--arch=x64"], {})).toEqual({
+    expect(resolveBuildTarget(["--platform=darwin", "--arch=arm64"], {})).toEqual({
       platform: "darwin",
-      arch: "x64",
+      arch: "arm64",
     });
     expect(resolveBuildTarget([], {}, "win32", "arm64")).toEqual({
       platform: "win32",
@@ -199,7 +199,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       buildDesktopResourcesArgs({
         root: repoRoot,
         platform: "darwin",
-        arch: "x64",
+        arch: "arm64",
         prebuiltSidecarPath: "/tmp/cowork-server",
       }),
     ).toEqual([
@@ -209,7 +209,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       "--platform",
       "darwin",
       "--arch",
-      "x64",
+      "arm64",
       "--sidecar-binary",
       "/tmp/cowork-server",
     ]);
@@ -358,9 +358,9 @@ describe("desktop_rune_package CLI and build config helpers", () => {
         source: "pack-app",
       },
     ]);
-    expect(describeTargets("darwin", "x64")).toEqual([
-      { targetKey: "darwin-x86_64", fileName: "Cowork_1.4.0_x64.app.tar.zst", source: "pack-app" },
-    ]);
+    expect(() => describeTargets("darwin", "x64")).toThrow(
+      /Unsupported macOS target architecture: x64/,
+    );
     expect(describeTargets("win32", "x64")).toEqual([
       {
         targetKey: "windows-x86_64",
@@ -397,7 +397,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
         platformKey,
       ).toEqual([...UPDATER_TARGET_KEYS_BY_PLATFORM[platformKey]]);
     }
-    expect(REQUIRED_UPDATER_TARGET_KEYS).toHaveLength(8);
+    expect(REQUIRED_UPDATER_TARGET_KEYS).toHaveLength(7);
 
     // No payload without the format that produces it.
     expect(resolveUpdaterTargets("darwin", "arm64", "1.4.0", ["dmg"])).toEqual([]);
@@ -485,7 +485,9 @@ describe("desktop_rune_package CLI and build config helpers", () => {
 
   test("resolves platform keys and mac archive names", () => {
     expect(resolvePlatformKey("darwin", "arm64")).toBe("macos-aarch64");
-    expect(resolvePlatformKey("darwin", "x64")).toBe("macos-x86_64");
+    expect(() => resolvePlatformKey("darwin", "x64")).toThrow(
+      /Unsupported macOS target architecture: x64/,
+    );
     expect(resolvePlatformKey("win32", "x64")).toBe("windows-x86_64");
     expect(resolvePlatformKey("win32", "arm64")).toBe("windows-aarch64");
     expect(resolvePlatformKey("linux", "x64")).toBe("linux-x86_64");
@@ -496,11 +498,9 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       updaterPayloadName: "Cowork_1.3.1_aarch64.app.tar.zst",
       legacyZipName: "Cowork_1.3.1_arm64-mac.zip",
     });
-    expect(resolveMacArchiveNames("x64", "v1.3.1")).toEqual({
-      dmgName: "Cowork_1.3.1_x64.dmg",
-      updaterPayloadName: "Cowork_1.3.1_x64.app.tar.zst",
-      legacyZipName: "Cowork_1.3.1_x64-mac.zip",
-    });
+    expect(() => resolveMacArchiveNames("x64", "v1.3.1")).toThrow(
+      /Unsupported macOS target architecture: x64/,
+    );
   });
 
   test("resolveCargoBuildEnv forwards version, updater pubkey, and telemetry vars only", () => {
@@ -943,11 +943,6 @@ async function writeFakeRelease(
         name: `Cowork_${version}_arm64-mac.zip`,
         content: "mac-arm64-zip-payload-v1",
       });
-    } else if (platformKey === "macos-x86_64") {
-      extraFiles.push({
-        name: `Cowork_${version}_x64-mac.zip`,
-        content: "mac-x64-zip-payload-v1",
-      });
     } else if (platformKey === "windows-x86_64") {
       extraFiles.push({
         name: `Cowork_${version}_x64-setup.exe`,
@@ -1059,6 +1054,12 @@ describe("updater fragments", () => {
       ],
     };
     expect(() => validateUpdaterFragment(good)).not.toThrow();
+    expect(() =>
+      validateUpdaterFragment({
+        ...good,
+        platformKey: "macos-x86_64" as UpdaterPlatformKey,
+      }),
+    ).toThrow(/Unsupported updater platform key "macos-x86_64"/);
     const withTarget = (patch: Partial<UpdaterFragment["targets"][number]>): UpdaterFragment => ({
       ...good,
       targets: [{ ...good.targets[0]!, ...patch }],
@@ -1145,7 +1146,7 @@ describe("assemble_rune_release", () => {
     ).toEqual(["--require-targets", "darwin-aarch64,windows-x86_64"]);
   });
 
-  test("assembles a complete signed release: copies assets, signs, and verifies all 8 targets", async () => {
+  test("assembles a complete signed release: copies assets, signs, and verifies all 7 targets", async () => {
     const tempDir = await makeTempDir("cowork-assemble-");
     try {
       const artifactsDir = path.join(tempDir, "artifacts");
@@ -1246,7 +1247,7 @@ describe("assemble_rune_release", () => {
       await writeFakeRelease(artifactsDir, "1.4.0", ["macos-aarch64"]);
       await expect(
         assembleRuneRelease({ ...base, env: signedEnv, coworkRelease: fakeCoworkRelease().runner }),
-      ).rejects.toThrow(/Missing package-summary-macos-x86_64/);
+      ).rejects.toThrow(/Missing package-summary-windows-x86_64/);
 
       await fs.rm(artifactsDir, { recursive: true, force: true });
       await writeFakeRelease(artifactsDir, "1.4.0");
@@ -1330,7 +1331,7 @@ describe("assemble_rune_release", () => {
       ),
     ).toThrow(/did not produce an updater payload/);
     expect(() =>
-      check(all.map((s) => (s.platformKey === "macos-x86_64" ? { ...s, notarized: false } : s))),
+      check(all.map((s) => (s.platformKey === "macos-aarch64" ? { ...s, notarized: false } : s))),
     ).toThrow(/not Apple notarized/);
     const warnings: string[] = [];
     expect(() =>
@@ -1549,10 +1550,7 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
       const macYaml = await fs.readFile(path.join(outDir, LEGACY_MAC_FEED_NAME), "utf8");
       const parsedMac = parseLegacyElectronYaml(macYaml, LEGACY_MAC_FEED_NAME);
       expect(parsedMac.version).toBe(version);
-      expect(parsedMac.files.map((item) => item.url)).toEqual([
-        `Cowork_${version}_arm64-mac.zip`,
-        `Cowork_${version}_x64-mac.zip`,
-      ]);
+      expect(parsedMac.files.map((item) => item.url)).toEqual([`Cowork_${version}_arm64-mac.zip`]);
       expect(parsedMac.sha512).toBe(
         createHash("sha512").update("mac-arm64-zip-payload-v1").digest("base64"),
       );
@@ -1640,10 +1638,11 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
     expect(workflow).toContain(
       "cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored",
     );
-    expect(workflow).toContain(
-      'zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"',
-    );
+    expect(workflow).toContain('zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_arm64-mac.zip"');
     expect(workflow).toContain('"$out_dir"/*-mac.zip');
+    // The packaging jobs and the platforms a complete release requires must agree.
+    const packaged = [...workflow.matchAll(/- platform_key: (\S+)/g)].map((match) => match[1]);
+    expect(packaged.sort()).toEqual([...VALID_UPDATER_PLATFORM_KEYS].sort());
     expect(workflow).toContain('"$out_dir"/*.tar.zst');
     expect(workflow).toContain("Verify Linux packaged artifacts");
     expect(workflow).toContain('dpkg-deb -c "$deb_path"');

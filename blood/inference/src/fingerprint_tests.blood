@@ -1,0 +1,169 @@
+namespace inference
+
+/// The text as fingerprints were made before [[canonical_text]].
+priv fn reference_text(c: RequestContext) -> str {
+    let allowed = if c.allowed_tools is .Some(names) {
+        let in_order = names.clone()
+        in_order.sort()
+        list_value([text_value(n) for n in in_order])
+    } else {
+        std.json.Value.Null
+    }
+    let options = std.json.object()
+    c.options.for_each { key, value => if !is_how_to_reach(key) { options.push(key, value) } }
+    let all = std.json.object()
+    all.push("authorizedToolNames", allowed)
+    all.push("canonicalPrefix", list_value([std.json.Value.parse(wire.encode<Message>(m)) catch { std.json.Bad { .. } => std.json.Value.Null } for m in c.messages]))
+    all.push("modelId", text_value(c.model))
+    all.push("provider", text_value(c.provider))
+    all.push("streamOptions", options.finish())
+    all.push("system", text_value(c.system_prompt))
+    all.push("tools", list_value(c.tools))
+    sorted(all.finish()).encode()
+}
+
+priv fn check_canonical(c: RequestContext) {
+    let want = reference_text(c)
+    let got = canonical_text(c, []).into_str_lossy()
+    if got != want { dbg("got:  ${got}\nwant: ${want}") }
+    assert got == want
+    assert c.fingerprint() == sha256_hex(want)
+}
+
+priv fn context_of(move messages: Vec<Message>) -> RequestContext {
+    RequestContext { provider: "openai", model: "gpt", system_prompt: "Be \"brief\".\n", tools: [], messages, options: Map.new() }
+}
+
+priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } } }
+
+priv fn map_of(text: str) -> Map<str, std.json.Value> { config_core.object_of(parsed(text)) ?? Map.new() }
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound { .. } => std.json.Value.Null } }
+
+priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let std.json.Value.List { items } = v else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+@derive(Copy)
+priv enum Fill { Everything, Required }
+
+/// A value that fits `schema`. `pick` chooses among alternatives, so enough picks cover them all.
+priv fn sample(schema: std.json.Value, fill: Fill, pick: u64) -> std.json.Value {
+    if schema.get_view("const") is .Some(always) { return always.to_owned() }
+    let options = elements(member(schema, "anyOf"))
+    if !options.is_empty() { return sample(options[pick % options.len()], fill, pick / options.len()) }
+    let words = elements(member(schema, "enum"))
+    if !words.is_empty() { return words[pick % words.len()].clone() }
+    match member(schema, "type").as_str() ?? "" {
+        "string" => text_value("tëxt \"${pick}\"\n\\")
+        "boolean" => std.json.Value.Bool { value: pick % 2 == 0 }
+        "integer" => std.json.Value.from_u64(pick + 7)
+        "number" => std.json.Value.from_f64(1.5)
+        "null" => .Null
+        "array" => {
+            let items = member(schema, "items")
+            let count = std.num.max(elements(member(items, "anyOf")).len(), 2)
+            list_value([sample(items, fill, pick * count + i) for i in 0..count])
+        }
+        "object" => {
+            let required = [r.as_str() ?? "" for r in elements(member(schema, "required"))]
+            let o = std.json.object()
+            if schema.get_view("properties") is .Some(std.json.Value.Object { keys, values }) {
+                for i in 0..keys.len() {
+                    if fill is .Everything || required.contains(keys[i]) { o.push(keys[i], sample(values[i], fill, pick)) }
+                }
+            } else {
+                o.push("zeta", sample(member(schema, "additionalProperties"), fill, pick))
+                o.push("alpha", sample(member(schema, "additionalProperties"), fill, pick + 1))
+            }
+            o.finish()
+        }
+        _ => parsed(r#"{"z":[1,-2.50,1e3,{"b":null,"a":true}],"a":"x\u0001","Z":{}}"#)
+    }
+}
+
+test "fingerprints write every field of a message as its JSON encoding does" {
+    let schema = wire.schema<Message>()
+    let all: Vec<Message> = []
+    for pick in 0..10 {
+        all.push(wire.decode<Message>(sample(schema, .Everything, pick))?)
+        all.push(wire.decode<Message>(sample(schema, .Required, pick))?)
+    }
+    let seen = wire.encode<Vec<Message>>(all)
+    for word in ["providerNativeTool", "fileRef", "final_answer", "aborted", "developer", "document", "googleSignatureProvider", "citedText"] {
+        assert seen.contains(word)
+    }
+    check_canonical(context_of(move all))
+}
+
+test "fingerprints cover the whole context" {
+    check_canonical(context_of([]))
+    let one = Message { id: "1", role: .User, content: [.Text { text: "hi" }], created_at: "now" }
+    let c = context_of([one.clone(), one.clone(), one.clone()])
+    c.allowed_tools = .Some(["write", "read", "Read", "read"])
+    c.tools = [parsed(r#"{"name":"read","parameters":{"type":"object","properties":{}},"description":"d"}"#), .Null]
+    c.options = map_of(r#"{"temperature":0.5,"apiKey":"secret","headers":{},"effort":"high","nested":{"b":1,"a":[]}}"#)
+    check_canonical(c)
+    let tail = RequestContext { messages: [one.clone()], ..c.clone() }
+    assert tail.fingerprint_after(c.messages[0..2]) == c.fingerprint()
+    assert RequestContext { messages: [], ..c.clone() }.fingerprint_after(c.messages) == c.fingerprint()
+    c.allowed_tools = .Some([])
+    c.options = map_of(r#"{"apiKey":"secret"}"#)
+    check_canonical(c)
+    c.options = map_of(r#"{"apiKey":"secret","signal":1}"#)
+    check_canonical(c)
+    c.options = map_of(r#"{"apiKey":"secret","effort":1}"#)
+    check_canonical(c)
+    let plain = RequestContext { provider: "codex", model: "", system_prompt: "", tools: [], messages: c.messages.clone(), options: map_of(r#"{"toolsDisabled":true}"#) }
+    assert messages_fingerprint("codex", c.messages, true) == sha256_hex(reference_text(plain))
+}
+
+priv fn raw_number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn carrying(v: std.json.Value) -> Message {
+    let args: Map<str, std.json.Value> = Map.new()
+    args.insert("v", v.clone())
+    Message { id: "m", role: .Assistant, content: [.ToolCall { id: "c", name: "t", arguments: args }], created_at: "" }
+}
+
+test "fingerprints keep odd numbers, repeated keys and wide objects as before" {
+    let odd: Vec<std.json.Value> = [raw_number(t) for t in ["0", "10", "007", "-0", "1.50", "2E+3", "", "abc", " 1", "1 ", "12345678901234567890123"]]
+    odd.push(parsed(r#"{"b":1,"a":2,"b":3}"#))
+    odd.push(text_value("\u{0}\u{1f}\u{7f}\t\u{2028}😀"))
+    let wide = std.json.object()
+    for i in 0..60 { wide.push("k${(i * 37) % 45}", std.json.Value.from_u64(i)) }
+    let wide_value = wide.finish()
+    odd.push(wide_value.clone())
+    let c = context_of([carrying(list_value(odd))])
+    for v in odd { assert digest(v) == sha256_hex(sorted(v).encode()) }
+    c.tools = odd.clone()
+    c.options = config_core.object_of(wide_value) ?? Map.new()
+    check_canonical(c)
+}
+
+priv fn nested(levels: u64) -> std.json.Value {
+    let v = parsed(r#"{"b":1,"a":2,"b":3}"#)
+    for i in 0..levels {
+        if i % 2 == 0 {
+            v = list_value([v])
+        } else {
+            let o = std.json.object()
+            o.push("z", v)
+            o.push("a", parsed(r#"{"y":1,"x":2}"#))
+            v = o.finish()
+        }
+    }
+    v
+}
+
+test "fingerprints treat very deep JSON as before" {
+    for levels in 118..132 {
+        let deep = nested(levels)
+        let c = context_of([carrying(deep)])
+        assert digest(deep) == sha256_hex(sorted(deep).encode())
+        c.tools = [deep.clone()]
+        c.options.insert("deep", deep)
+        check_canonical(c)
+    }
+}

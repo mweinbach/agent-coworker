@@ -123,10 +123,10 @@ pub fn Continuation.told(c: Continuation) -> Option<Told> {
 
 /// The fingerprint of a conversation with a program that can hear about everything but the messages. `tools_off` is in
 /// it, because such a turn has other rules from the start.
-pub fn messages_fingerprint(provider: str, messages: Vec<Message>, tools_off: bool) -> str {
+pub fn messages_fingerprint(provider: str, messages: [Message], tools_off: bool) -> str {
     let options: Map<str, std.json.Value> = Map.new()
     if tools_off { options.insert("toolsDisabled", std.json.Value.Bool { value: true }) }
-    RequestContext { provider: provider.clone(), model: "", system_prompt: "", tools: [], messages: messages.clone(), options }.fingerprint()
+    RequestContext { provider: provider.clone(), model: "", system_prompt: "", tools: [], messages: [], options }.fingerprint_after(messages)
 }
 
 /// Whether the next request may build on it: same provider, same model, and nothing it was made from has
@@ -175,33 +175,14 @@ pub struct RequestContext {
 /// Options that say how to reach the provider and not what to ask it. Some are secrets.
 const NOT_ASKED: [str; 6] = ["apiKey", "api_key", "authorization", "headers", "signal", "abortSignal"]
 
-priv fn is_how_to_reach(option: str) -> bool {
+fn is_how_to_reach(option: str) -> bool {
     for name in NOT_ASKED { if name == option { return true } }
     false
 }
 
 /// The SHA-256 of the context, the same in every version of the app.
-pub fn RequestContext.fingerprint(c: RequestContext) -> str {
-    let allowed = if c.allowed_tools is .Some(names) {
-        let in_order = names.clone()
-        in_order.sort()
-        list_value([text_value(n) for n in in_order])
-    } else {
-        std.json.Value.Null
-    }
-    let options = std.json.object()
-    c.options.for_each { key, value => if !is_how_to_reach(key) { options.push(key, value) } }
-    let all = std.json.object()
-    all.push("authorizedToolNames", allowed)
-    all.push("canonicalPrefix", list_value([value_of(m) for m in c.messages]))
-    all.push("modelId", text_value(c.model))
-    all.push("provider", text_value(c.provider))
-    all.push("streamOptions", options.finish())
-    all.push("system", text_value(c.system_prompt))
-    all.push("tools", list_value(c.tools))
-    sha256_hex(sorted(all.finish()).encode())
-}
+pub fn RequestContext.fingerprint(c: RequestContext) -> str { c.fingerprint_after([]) }
 
-priv fn value_of(m: Message) -> std.json.Value {
-    std.json.Value.parse(wire.encode<Message>(m)) catch { std.json.Bad { .. } => std.json.Value.Null }
-}
+/// The fingerprint of the context with `earlier` in front of its own messages, so that a caller needn't copy a
+/// conversation to add an answer to it.
+pub fn RequestContext.fingerprint_after(c: RequestContext, earlier: [Message]) -> str { canonical_digest(c, earlier) }

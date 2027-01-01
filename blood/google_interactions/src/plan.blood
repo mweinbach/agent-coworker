@@ -96,21 +96,21 @@ pub fn Plan.after(p: Plan, e: inference.CallError) -> Option<Plan> {
 pub fn Plan.continuation_after(p: Plan, answer: inference.Message, now: str) -> Option<inference.Continuation> {
     let .Some(id) = answer.provider_meta.google_interaction_id else { return .None }
     let request = p.request
-    let known = request.messages.clone()
-    if answer.for_replay() is .Some(m) { known.push(m) }
+    let last: Vec<inference.Message> = []
+    if answer.for_replay() is .Some(m) { last.push(m) }
     let state: Option<inference.SystemInputState> = .None
     // A conversation in text isn't what the messages say, so changes can't build on it.
     if takes_rules(request.model, p.url) && !p.notes.refused.contains(RULES_STEP) && !p.is_text {
         let tools = our_tools(request)
         let (prompt, first_tools) = if p.kept is .Some(k) { (k.system_prompt.clone(), k.tools.clone()) } else { (request.system_prompt.clone(), tools.clone()) }
         state = .Some(inference.SystemInputState {
-            context_fingerprint: context_fingerprint(request, p.url, known),
+            context_fingerprint: context_fingerprint(request, p.url, request.messages, last),
             active_system_prompt: if request.system_prompt == prompt { .None } else { .Some(request.system_prompt.clone()) },
             active_function_tools: if are_same_tools(first_tools, tools) { .None } else { .Some(tools) },
             base_system_instruction: prompt, base_function_tools: first_tools, native_tools_stripped: !p.has_native_tools,
         })
     }
     .Some(.Google {
-        model: request.model.clone(), interaction_id: id.clone(), updated_at: now.clone(), request_fingerprint: fingerprint(request, known), system_input_state: state,
+        model: request.model.clone(), interaction_id: id.clone(), updated_at: now.clone(), request_fingerprint: fingerprint(request, request.messages, last), system_input_state: state,
     })
 }

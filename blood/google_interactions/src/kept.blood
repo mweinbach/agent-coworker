@@ -64,8 +64,8 @@ fn kept_of(request: inference.StepRequest, url: str, takes_rules: bool) -> Optio
     let tools = our_tools(request)
     let places = inference.unknown_from(request.messages)
     for from in places {
-        let known = first_messages(request, from)
-        if !stored.usable(.Google, request.model, fingerprint(request, known)) { continue }
+        let known = request.messages[0..from]
+        if !stored.usable(.Google, request.model, fingerprint(request, known, [])) { continue }
         let kept = Kept {
             interaction_id: id, messages: from, system_prompt: request.system_prompt.clone(), tools, ends_with_answer: ends_with_answer(known, request.model),
         }
@@ -82,8 +82,8 @@ fn kept_of(request: inference.StepRequest, url: str, takes_rules: bool) -> Optio
     if !takes_rules || stored.model() != request.model || state.context_fingerprint == "" { return .None }
     if has_twice(state.base_function_tools) || has_twice(state.tools()) || has_twice(tools) || is_choice_lost(request, state) { return .None }
     for from in places {
-        let known = first_messages(request, from)
-        if state.context_fingerprint != context_fingerprint(request, url, known) { continue }
+        let known = request.messages[0..from]
+        if state.context_fingerprint != context_fingerprint(request, url, known, []) { continue }
         let change = Change {
             removed: [t.name.clone() for t in missing_tools(state.tools(), tools)], added: missing_tools(tools, state.tools()),
         }
@@ -109,9 +109,7 @@ priv fn is_choice_lost(request: inference.StepRequest, state: inference.SystemIn
 
 fn our_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> { if request.tools_are_off() { [] } else { request.tools.clone() } }
 
-priv fn first_messages(request: inference.StepRequest, n: u64) -> Vec<inference.Message> { [request.messages[i].clone() for i in 0..n] }
-
-priv fn fingerprint(request: inference.StepRequest, known: Vec<inference.Message>) -> str {
+priv fn fingerprint(request: inference.StepRequest, known: [inference.Message], last: Vec<inference.Message>) -> str {
     let tools: Vec<std.json.Value> = []
     for t in request.tools {
         let v = try std.json.Value.parse(wire.encode<inference.ToolDefinition>(t))
@@ -119,15 +117,15 @@ priv fn fingerprint(request: inference.StepRequest, known: Vec<inference.Message
     }
     inference.RequestContext {
         provider: "google", model: request.model.clone(), system_prompt: request.system_prompt.clone(), tools,
-        allowed_tools: request.allowed_tools.clone(), messages: known.clone(), options: request.options.clone(),
-    }.fingerprint()
+        allowed_tools: request.allowed_tools.clone(), messages: last.clone(), options: request.options.clone(),
+    }.fingerprint_after(known)
 }
 
 /// The fingerprint of everything but the prompt and our own tools.
-priv fn context_fingerprint(request: inference.StepRequest, url: str, known: Vec<inference.Message>) -> str {
+priv fn context_fingerprint(request: inference.StepRequest, url: str, known: [inference.Message], last: Vec<inference.Message>) -> str {
     inference.RequestContext {
         provider: "google-interactions-ctx", model: request.model.clone(),
         system_prompt: std.text.ascii_lower_str(config_core.without_end_slashes(url.trim())), tools: wanted_native_tools(request),
-        messages: known.clone(), options: request.options.clone(),
-    }.fingerprint()
+        messages: last.clone(), options: request.options.clone(),
+    }.fingerprint_after(known)
 }

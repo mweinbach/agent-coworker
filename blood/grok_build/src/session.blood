@@ -67,7 +67,7 @@ pub fn continuation_unsent(request: inference.StepRequest, resume: Resume) -> Op
 }
 
 priv fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
-    inference.messages_fingerprint("grok-build", [m.clone() for m in known], request.tools_are_off())
+    inference.messages_fingerprint("grok-build", known, request.tools_are_off())
 }
 
 /// How many pictures of earlier messages a new agent gets.

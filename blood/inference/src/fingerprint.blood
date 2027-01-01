@@ -1,0 +1,414 @@
+/// The JSON text that [[RequestContext.fingerprint]] hashes, written in one pass with the keys of every object in
+/// order. It is the same text as `sorted(v).encode()` of the context, in which each message is what
+/// `std.json.Value.parse(wire.encode<Message>(m))` gives, or `null` if that fails.
+///
+/// The writers for messages follow the `wire.Json` attributes in `messages.blood`. Each names every field, so a new
+/// field doesn't compile until it is written here too.
+namespace inference
+
+/// How deep a message is in the text: inside the context and its list of messages.
+priv const MESSAGE_DEPTH: u64 = 2
+
+priv struct Canonical {
+    out: std.bytes.Bytes,
+    /// Scratch for the order of keys.
+    order: Vec<u64> = [],
+    /// Something is nested so deep that [[MAX_SORT_DEPTH]] or the limit of `std.json.Value.parse` may apply.
+    too_deep: bool = false,
+}
+
+fn canonical_digest(c: RequestContext, earlier: [Message]) -> str {
+    let text = canonical_text(c, earlier)
+    std.enc.hex_32(std.crypto.sha256(text.view_of()))
+}
+
+fn canonical_value_digest(v: std.json.Value) -> str {
+    let w = Canonical { out: std.bytes.Bytes.with_capacity(512) }
+    w.value(v, 0)
+    std.enc.hex_32(std.crypto.sha256(w.out.view_of()))
+}
+
+/// `earlier` comes before `c.messages`.
+fn canonical_text(c: RequestContext, earlier: [Message]) -> std.bytes.Bytes {
+    let RequestContext { provider, model, system_prompt, tools, allowed_tools, messages, options } = c
+    let w = Canonical { out: std.bytes.Bytes.with_capacity(1024 + system_prompt.len() + 512 * (earlier.len() + messages.len())) }
+    w.out.push_str(r#"{"authorizedToolNames":"#)
+    match allowed_tools {
+        .Some(names) => {
+            let in_order = names.clone()
+            in_order.sort()
+            w.out.push_byte('[')
+            for i in 0..in_order.len() {
+                if i > 0 { w.out.push_byte(',') }
+                std.json.push_str(mut w.out, in_order[i])
+            }
+            w.out.push_byte(']')
+        }
+        .None => w.out.push_str("null")
+    }
+    w.out.push_str(r#","canonicalPrefix":["#)
+    for i in 0..earlier.len() {
+        if i > 0 { w.out.push_byte(',') }
+        w.message(earlier[i])
+    }
+    for i in 0..messages.len() {
+        if i > 0 || earlier.len() > 0 { w.out.push_byte(',') }
+        w.message(messages[i])
+    }
+    w.out.push_str(r#"],"modelId":"#)
+    std.json.push_str(mut w.out, model)
+    w.out.push_str(r#","provider":"#)
+    std.json.push_str(mut w.out, provider)
+    w.out.push_str(r#","streamOptions":"#)
+    w.map(options, 1, .Asked)
+    w.out.push_str(r#","system":"#)
+    std.json.push_str(mut w.out, system_prompt)
+    w.out.push_str(r#","tools":["#)
+    for i in 0..tools.len() {
+        if i > 0 { w.out.push_byte(',') }
+        w.value(tools[i], 2)
+    }
+    w.out.push_str("]}")
+    w.out
+}
+
+/// Which entries of a map are written.
+@derive(Copy)
+priv enum Entries { All, Asked }
+
+// Any JSON.
+
+priv fn Canonical.key(mut w: Canonical, name: str) {
+    if w.out.byte(w.out.len() - 1) != '{' { w.out.push_byte(',') }
+    std.json.push_str(mut w.out, name)
+    w.out.push_byte(':')
+}
+
+/// `name` has no characters to escape.
+priv fn Canonical.field(mut w: Canonical, name: str) {
+    if w.out.byte(w.out.len() - 1) != '{' { w.out.push_byte(',') }
+    w.out.push_byte('"')
+    w.out.push_str(name)
+    w.out.push_str(r#"":"#)
+}
+
+priv fn Canonical.value(mut w: Canonical, v: std.json.Value, depth: u64) {
+    match v {
+        .Null => w.out.push_str("null")
+        .Bool { value } => w.flag(value)
+        .Number { value } => {
+            if is_plain_whole(value.text) { w.out.push_str(value.text) } else { w.out.push_str(v.encode()) }
+        }
+        .Str { value } => std.json.push_str(mut w.out, value)
+        .List { items } => {
+            if depth >= MAX_SORT_DEPTH { w.deep(v); return }
+            w.out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { w.out.push_byte(',') }
+                w.value(items[i], depth + 1)
+            }
+            w.out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            if depth >= MAX_SORT_DEPTH { w.deep(v); return }
+            w.object(keys.slice(0, keys.len()), values.slice(0, values.len()), depth, .All)
+        }
+    }
+}
+
+/// From here on [[sorted]] leaves the order alone.
+priv fn Canonical.deep(mut w: Canonical, v: std.json.Value) {
+    w.too_deep = true
+    w.out.push_str(v.encode())
+}
+
+/// A whole number that needs no further look to be valid JSON.
+priv fn is_plain_whole(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() == 0 || (b[0] == '0' && b.len() > 1) { return false }
+    for c in b { if !is_digit(c) { return false } }
+    true
+}
+
+priv fn Canonical.map(mut w: Canonical, m: Map<str, std.json.Value>, depth: u64, entries: Entries = .All) {
+    if depth >= MAX_SORT_DEPTH {
+        w.too_deep = true
+        return
+    }
+    w.object(m.keys_view(), m.values_view(), depth, entries)
+}
+
+priv fn Canonical.object(mut w: Canonical, keys: [str], values: [std.json.Value], depth: u64, entries: Entries) {
+    let n = keys.len()
+    w.out.push_byte('{')
+    if n == 1 {
+        if entries is .All || !is_how_to_reach(keys[0]) {
+            w.key(keys[0])
+            w.value(values[0], depth + 1)
+        }
+    } else if n > 1 {
+        let base = w.order.len()
+        for i in 0..n {
+            if entries is .Asked && is_how_to_reach(keys[i]) { continue }
+            w.order.push(i)
+        }
+        let end = w.order.len()
+        if end - base <= 16 {
+            for i in base..end {
+                let at = w.order[i]
+                let j = i
+                while j > base && keys[w.order[j - 1]] > keys[at] {
+                    w.order[j] = w.order[j - 1]
+                    j -= 1
+                }
+                w.order[j] = at
+            }
+        } else {
+            let many: Vec<u64> = [w.order[i] for i in base..end]
+            many.sort_by { a, b => keys[a].cmp(keys[b]).then(a.cmp(b)) }
+            for i in base..end { w.order[i] = many[i - base] }
+        }
+        for i in base..end {
+            let at = w.order[i]
+            // Of equal keys the last one counts.
+            if i + 1 < end && keys[w.order[i + 1]] == keys[at] { continue }
+            w.key(keys[at])
+            w.value(values[at], depth + 1)
+        }
+        w.order.truncate(base)
+    }
+    w.out.push_byte('}')
+}
+
+// Messages.
+
+priv fn Canonical.flag(mut w: Canonical, on: bool) { w.out.push_str(if on { "true" } else { "false" }) }
+
+priv fn Canonical.flag_field(mut w: Canonical, name: str, on: bool) {
+    w.field(name)
+    w.flag(on)
+}
+
+priv fn Canonical.text_field(mut w: Canonical, name: str, text: str) {
+    w.field(name)
+    std.json.push_str(mut w.out, text)
+}
+
+priv fn Canonical.maybe_text(mut w: Canonical, name: str, text: Option<str>) {
+    if text is .Some(t) { w.text_field(name, t) }
+}
+
+priv fn Canonical.maybe_count(mut w: Canonical, name: str, count: Option<u64>) {
+    if count is .Some(n) {
+        w.field(name)
+        w.out.push_u64(n)
+    }
+}
+
+priv fn Canonical.maybe_value(mut w: Canonical, name: str, v: Option<std.json.Value>, depth: u64) {
+    if v is .Some(x) {
+        w.field(name)
+        w.value(x, depth)
+    }
+}
+
+/// Left out while empty.
+priv fn Canonical.filled_map(mut w: Canonical, name: str, m: Map<str, std.json.Value>, depth: u64) {
+    if m.is_empty() { return }
+    w.field(name)
+    w.map(m, depth)
+}
+
+priv fn Canonical.message(mut w: Canonical, m: Message) {
+    let start = w.out.len()
+    w.too_deep = false
+    w.shallow_message(m)
+    if w.too_deep {
+        w.too_deep = false
+        w.out.truncate(start)
+        let read = std.json.Value.parse(wire.encode<Message>(m)) catch { std.json.Bad { .. } => std.json.Value.Null }
+        w.value(read, MESSAGE_DEPTH)
+    }
+}
+
+priv fn Canonical.shallow_message(mut w: Canonical, m: Message) {
+    let Message { id, role, content, phase, provider, api, model, stop_reason, provider_meta, created_at } = m
+    w.out.push_byte('{')
+    w.maybe_text("api", api)
+    w.field("content")
+    w.out.push_byte('[')
+    for i in 0..content.len() {
+        if i > 0 { w.out.push_byte(',') }
+        w.block(content[i])
+    }
+    w.out.push_byte(']')
+    w.text_field("createdAt", created_at)
+    w.text_field("id", id)
+    w.maybe_text("model", model)
+    if phase is .Some(p) { w.text_field("phase", p.text()) }
+    w.maybe_text("provider", provider)
+    w.meta("providerMeta", provider_meta, MESSAGE_DEPTH + 1)
+    w.text_field("role", match role {
+        .System => "system"
+        .Developer => "developer"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    })
+    if stop_reason is .Some(r) {
+        w.text_field("stopReason", match r {
+            .Stop => "stop"
+            .Length => "length"
+            .ToolUse => "toolUse"
+            .Error => "error"
+            .Aborted => "aborted"
+        })
+    }
+    w.out.push_byte('}')
+}
+
+priv fn Canonical.block(mut w: Canonical, b: ContentBlock) {
+    // The depth of what a field of the block holds.
+    let inner = MESSAGE_DEPTH + 3
+    w.out.push_byte('{')
+    match b {
+        .Text { text, phase, citations, provider_meta } => {
+            w.citations(citations, inner)
+            if phase is .Some(p) { w.text_field("phase", p.text()) }
+            w.meta("provider_meta", provider_meta, inner)
+            w.text_field("text", text)
+            w.text_field("type", "text")
+        }
+        .Thinking { text, summary, redacted, signature, provider_meta } => {
+            w.meta("provider_meta", provider_meta, inner)
+            w.flag_field("redacted", redacted)
+            w.maybe_text("signature", signature)
+            w.maybe_text("summary", summary)
+            w.text_field("text", text)
+            w.text_field("type", "thinking")
+        }
+        .ToolCall { id, name, arguments, partial_json, provider_meta } => {
+            w.field("arguments")
+            w.map(arguments, inner)
+            w.text_field("id", id)
+            w.text_field("name", name)
+            w.maybe_text("partial_json", partial_json)
+            w.meta("provider_meta", provider_meta, inner)
+            w.text_field("type", "toolCall")
+        }
+        .ProviderNativeTool { id, name, role, arguments, result, is_error, citations, provider_meta } => {
+            w.filled_map("arguments", arguments, inner)
+            w.citations(citations, inner)
+            w.text_field("id", id)
+            w.flag_field("is_error", is_error)
+            w.text_field("name", name)
+            w.meta("provider_meta", provider_meta, inner)
+            w.maybe_value("result", result, inner)
+            w.text_field("role", match role { .Call => "call", .Result => "result" })
+            w.text_field("type", "providerNativeTool")
+        }
+        .ToolResult { tool_call_id, tool_name, content, structured_meta, is_error, provider_meta } => {
+            w.field("content")
+            w.out.push_byte('[')
+            for i in 0..content.len() {
+                if i > 0 { w.out.push_byte(',') }
+                w.out.push_byte('{')
+                match content[i] {
+                    .Text { text } => {
+                        w.text_field("text", text)
+                        w.text_field("type", "text")
+                    }
+                    .Media { kind, source } => {
+                        w.text_field("kind", kind.text())
+                        w.source(source)
+                        w.text_field("type", "media")
+                    }
+                }
+                w.out.push_byte('}')
+            }
+            w.out.push_byte(']')
+            w.flag_field("is_error", is_error)
+            w.meta("provider_meta", provider_meta, inner)
+            w.maybe_value("structured_meta", structured_meta, inner)
+            w.text_field("tool_call_id", tool_call_id)
+            w.maybe_text("tool_name", tool_name)
+            w.text_field("type", "toolResult")
+        }
+        .Media { kind, source, provider_meta } => {
+            w.text_field("kind", kind.text())
+            w.meta("provider_meta", provider_meta, inner)
+            w.source(source)
+            w.text_field("type", "media")
+        }
+    }
+    w.out.push_byte('}')
+}
+
+priv fn Canonical.source(mut w: Canonical, s: MediaSource) {
+    w.field("source")
+    w.out.push_byte('{')
+    match s {
+        .Base64 { mime_type, data } => {
+            w.text_field("data", data)
+            w.text_field("mime_type", mime_type)
+            w.text_field("type", "base64")
+        }
+        .FileRef { path, mime_type } => {
+            w.maybe_text("mime_type", mime_type)
+            w.text_field("path", path)
+            w.text_field("type", "fileRef")
+        }
+        .Url { url, mime_type } => {
+            w.maybe_text("mime_type", mime_type)
+            w.text_field("type", "url")
+            w.text_field("url", url)
+        }
+    }
+    w.out.push_byte('}')
+}
+
+/// Left out while empty.
+priv fn Canonical.citations(mut w: Canonical, all: Vec<Citation>, depth: u64) {
+    if all.is_empty() { return }
+    w.field("citations")
+    w.out.push_byte('[')
+    for i in 0..all.len() {
+        if i > 0 { w.out.push_byte(',') }
+        let Citation { url, title, cited_text, start_index, end_index, source_type, provider_meta } = all[i]
+        w.out.push_byte('{')
+        w.maybe_text("citedText", cited_text)
+        w.maybe_count("endIndex", end_index)
+        w.filled_map("providerMeta", provider_meta, depth + 2)
+        w.maybe_text("sourceType", source_type)
+        w.maybe_count("startIndex", start_index)
+        w.maybe_text("title", title)
+        w.text_field("url", url)
+        w.out.push_byte('}')
+    }
+    w.out.push_byte(']')
+}
+
+/// Left out while it holds nothing. `depth` is that of the object itself.
+priv fn Canonical.meta(mut w: Canonical, name: str, meta: ProviderMeta, depth: u64) {
+    let ProviderMeta {
+        anthropic_thinking_signature, anthropic_redacted_thinking, anthropic_effort, openai_response_id, openai_item_id,
+        openai_call_id, openai_encrypted_reasoning, openai_reasoning_item, google_interaction_id, google_thought_signature,
+        google_signature_provider, extra,
+    } = meta
+    let start = w.out.len()
+    w.field(name)
+    w.out.push_byte('{')
+    w.maybe_text("anthropicEffort", anthropic_effort)
+    w.maybe_text("anthropicRedactedThinking", anthropic_redacted_thinking)
+    w.maybe_text("anthropicThinkingSignature", anthropic_thinking_signature)
+    w.filled_map("extra", extra, depth + 1)
+    w.maybe_text("googleInteractionId", google_interaction_id)
+    w.maybe_text("googleSignatureProvider", google_signature_provider)
+    w.maybe_text("googleThoughtSignature", google_thought_signature)
+    w.maybe_text("openaiCallId", openai_call_id)
+    w.maybe_value("openaiEncryptedReasoning", openai_encrypted_reasoning, depth + 1)
+    w.maybe_text("openaiItemId", openai_item_id)
+    w.maybe_value("openaiReasoningItem", openai_reasoning_item, depth + 1)
+    w.maybe_text("openaiResponseId", openai_response_id)
+    if w.out.byte(w.out.len() - 1) == '{' { w.out.truncate(start) } else { w.out.push_byte('}') }
+}

@@ -47,7 +47,7 @@ fn continuation_after(
 }
 
 priv fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
-    inference.messages_fingerprint("claude-sdk", [m.clone() for m in known], request.tools_are_off())
+    inference.messages_fingerprint("claude-sdk", known, request.tools_are_off())
 }
 
 /// Rust's fingerprint, which older versions of the app stored too. It has everything in it.

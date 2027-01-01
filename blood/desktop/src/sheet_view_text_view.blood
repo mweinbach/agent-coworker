@@ -37,6 +37,8 @@ struct PaneLook {
     align: f32 = 0.0,
     /// Whether the wheel over a single line is for the one who has the pane.
     sends_wheel: bool = false,
+    /// The text is Markdown, which has keys of its own.
+    is_markdown: bool = false,
     /// Only shows the text.
     is_still: bool = false,
 }
@@ -346,7 +348,7 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             .Up { .. } | .Cancel => .Some(.Up)
             .Wheel { dx, dy, .. } => if look.one_line && !look.sends_wheel { .None } else if look.has_bar && (e.mods.cmd || e.mods.ctrl) { .Some(.Zoom(dy < 0.0)) } else if e.mods.shift && dx == 0.0 { .Some(.Wheel { rows: 0.0, cols: dy/each, room: room.clone() }) } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
             .Text { text } => .Some(.Type { text: if look.one_line { text.replace("\n"," ") } else { text }, room: room.clone() })
-            .Key { key: pressed, .. } => pane_key(pressed,e.mods,look.one_line,room.clone())
+            .Key { key: pressed, .. } => if look.is_markdown && md_key(pressed,e.mods).is_some() { .Some(.Key { key: pressed, mods: e.mods, room: room.clone() }) } else { pane_key(pressed,e.mods,look.one_line,room.clone()) }
             .Focus => .Some(.Focus(true))
             .Blur => .Some(.Focus(false))
             _ => .None

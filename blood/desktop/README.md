@@ -175,6 +175,13 @@ compared with the disk. If the file there is another one, the editor says so
 and your changes stay. A file that was moved or deleted stays open with a
 notice. Tabs that don't show are read again when you return to them.
 
+The editor of a Markdown file has buttons for headings, bold, italic,
+strikethrough, code, links, lists, checklists and quotes. They show the format
+at the cursor, and the same choices are under Format in the context menu. Enter
+continues a list or quote and ends it on an empty item, Shift Enter breaks the
+line without that, and Tab and Shift Tab nest a list item. An address pasted
+over selected words turns them into a link.
+
 A chat gets its name from its first message. With a provider that uses an API
 key, a small model writes a better one a moment later. Cowork never replaces a
 name that you typed.
@@ -403,6 +410,10 @@ the installed Blood host.
 | Shift Command O | Attach a project file |
 | Command Enter, Command period | Send or stop the current turn |
 | Command S, Shift Command S | Save an edited copy |
+| Command E | Edit a text file or go back to its preview |
+| Command B, I, K in Markdown | Bold, italic, link |
+| Shift Command X, 7, 8 in Markdown | Strikethrough, numbered list, bulleted list |
+| Option Command 0–3 in Markdown | Normal text or a heading |
 | Command Z, Shift Command Z, Command Y | Undo or redo document edits |
 | Command equals, minus, zero | Size of the whole window, or of a maximized preview |
 | Escape | Exit a reader, dismiss a message or leave a secondary screen |

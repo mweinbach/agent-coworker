@@ -324,6 +324,18 @@ fn EditPane.insert(mut p: EditPane, text: str) {
     p.change(from,to,words,letter)
 }
 
+/// Puts text in place of a stretch as one step, and selects what comes after it.
+fn EditPane.rewrite(mut p: EditPane, from: u64, to: u64, new: str, after: (u64,u64)) {
+    if p.read_only { return }
+    if p.text[from..to] != new {
+        p.change(from,to,new,false)
+        p.select(after.0,after.1)
+        let n = p.undo.len()
+        p.undo[n-1].after = (p.anchor,p.caret)
+    } else { p.select(after.0,after.1) }
+    p.reveal()
+}
+
 /// Where two texts differ: the first byte, and the ends in each.
 fn difference(old: str, new: str) -> (u64,u64,u64) {
     let most = std.num.min(old.len(),new.len())

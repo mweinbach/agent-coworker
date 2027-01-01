@@ -7,6 +7,8 @@ text-tables
 text-source
 text-plain
 text-find
+text-edit
+text-edit-beside
 text-context
 text-binary
 picture-fit
@@ -100,7 +102,7 @@ pub fn count_words(text: &str) -> BTreeMap<String, usize> {
 fn State.text_scene(mut s: State, name: str) -> bool {
     if !TEXT_SCENES.lines().any({ line => line == name }) { return false }
     let (file,body): (str,str) = match name {
-        "text-markdown" | "text-find" => ("Launch notes.md",sample_notes())
+        "text-markdown" | "text-find" | "text-edit" | "text-edit-beside" => ("Launch notes.md",sample_notes())
         "text-tables" => ("Suppliers.md",sample_tables())
         "text-source" | "text-context" | "opening-file" => ("src/words.rs",sample_source())
         "text-plain" => ("Notes.txt","Call the landlord about the keys.\n\nThe painter comes on Tuesday at nine. Leave the back door open, put the furniture in the middle of the room and cover it with the sheets from the cellar.\n\n\tone\ttwo\tthree\n")
@@ -114,6 +116,12 @@ fn State.text_scene(mut s: State, name: str) -> bool {
         "text-context" => {
             s.act(.Reading(.All))
             s.popup = Popup { key: "context text", at: ui.Rect.new(420.0,260.0,0.0,0.0), items: text_context(s.preview.text,0.0,0.0) }
+        }
+        "text-edit" | "text-edit-beside" => {
+            s.act(.Edit(.Toggle))
+            // The second step of the plan.
+            if (try body.find("Order the furniture")).ok() is .Some(at) { s.preview.editing[0].pane.select(at,at+19) }
+            if name == "text-edit-beside" { s.act(.Rail(.Restore)) }
         }
         "opening-file" => s.opening = Opening { name: "Budget 2026.xlsx", is_shown: true }
         _ => {}
@@ -129,6 +137,7 @@ fn State.text_scene_step(mut s: State, name: str, w: ui.Scene<Msg>) -> bool need
         if name == "picture-zoomed" && s.preview.look.share.is_none() { s.act(.Picture(.Toggle)); for _ in 0..4 { s.act(.Picture(.Step(true))) }; return true }
         return s.preview.look.pane.w != before.w || s.preview.look.pane.h != before.h
     }
+    if s.edit_open() { return s.edit_measure(w) }
     if !s.text_open() { return false }
     let is_changed = s.text_turn()
     if !s.work.is_empty() { let kit = PictureFonts { letters: [] }; let _ = s.resolve_fixture_jobs(mut kit); return true }

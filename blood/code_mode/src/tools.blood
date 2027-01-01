@@ -40,7 +40,7 @@ pub fn tool_search_tool() -> inference.ToolDefinition {
         ("limit", whole_number(1, .Some(MOST_MATCHES), "How many tools to return at most (default: ${USUAL_MATCHES}, max: ${MOST_MATCHES}).")),
         ("offset", whole_number(0, .None, "How many tools to skip, for the next page (default: 0).")),
         ("includeSchema", loose.object([
-            ("type", loose.text("boolean")), ("description", loose.text("Whether each tool comes with its whole inputSchema (default: true). Use false to look around.")),
+            ("type", loose.text("boolean")), ("description", loose.text("Whether each tool comes with its whole inputSchema (default: true). Use false to look around. When many schemas are long, the last tools only have a signature.")),
         ])),
     ])
     inference.ToolDefinition {

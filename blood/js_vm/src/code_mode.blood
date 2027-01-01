@@ -80,9 +80,10 @@ pub struct CodeModeToolInfo {
 pub struct CodeModeLimits {
     pub timeout_ms: u64 = DEFAULT_WALL_CLOCK_TIMEOUT_MS,
     pub max_source_bytes: u64 = 65_536,
-    pub max_argument_bytes: u64 = 65_536,
-    /// Final JSON returned to the model. Intermediate results share the transport and heap caps.
-    pub max_output_bytes: u64 = 1_048_576,
+    pub max_argument_bytes: u64 = 262_144,
+    /// Final JSON returned to the model, pictures included. Long text in it goes into a file, see `tool_files`. Intermediate
+    /// results share the transport and heap caps.
+    pub max_output_bytes: u64 = 8_388_608,
     /// Reachable-heap cap for the `psychoscript` run (`max_heap_bytes`).
     pub max_memory_bytes: u64 = DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
     /// Kept for configuration compatibility; `psychoscript` enforces its own call-stack guard.

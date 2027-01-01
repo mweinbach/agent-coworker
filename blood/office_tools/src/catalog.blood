@@ -14,6 +14,13 @@ pub fn definitions() -> Vec<inference.ToolDefinition> {
             tool.parameters = for_model(tool.parameters)
             tool.description.push(" Passwords, exceptions to editing restrictions and removing a signature from a new copy require the user through the app. Never request a password in chat.")
         }
+        match d.name {
+            "doc_read" => tool.parameters = with_fields(tool.parameters, [("as", AS_FIELD), ("save_to", SAVE_FIELD)], "")
+            "doc_edit" => tool.parameters = with_fields(tool.parameters, [("json_file", script_field("operations"))], "operations")
+            "doc_create" => tool.parameters = with_fields(tool.parameters, [("json_file", script_field("blocks"))], "blocks")
+            "doc_render" => tool.parameters = with_fields(tool.parameters, [("overview", OVERVIEW_FIELD)], "")
+            _ => {}
+        }
         out.push(tool)
     }
     out.push(slides_read_tool())
@@ -22,6 +29,25 @@ pub fn definitions() -> Vec<inference.ToolDefinition> {
     out.push(slides_render_tool())
     out.push(office_to_pdf_tool())
     out
+}
+
+/// Adds fields to a schema. `optional` is one that a file can have in place of the call.
+fn with_fields(schema: std.json.Value, fields: [(str, str)], optional: str) -> std.json.Value {
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        match keys[i] {
+            "properties" => {
+                let all = std.json.object()
+                if values[i] is .Object { keys: names, values: shapes } { for j in 0..names.len() { all.push(names[j], shapes[j]) } }
+                for (name, shape) in fields { all.push(name, std.json.Value.parse(shape) catch { std.json.Bad { .. } => std.json.Value.Null }) }
+                out.push("properties", all.finish())
+            }
+            "required" => out.push("required", loose.list([name.clone() for name in loose.items_of(values[i]) if name.as_str_view() != .Some(optional)]))
+            _ => out.push(keys[i], values[i])
+        }
+    }
+    out.finish()
 }
 
 /// documents.tools also describes the desktop editor, where the user can make these decisions.

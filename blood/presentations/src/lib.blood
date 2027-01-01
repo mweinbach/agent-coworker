@@ -38,6 +38,8 @@
 ///   and older and OpenDocument ones are converted. One that Office locks by itself, because only changes need a password, opens
 ///   without asking. Rust opens none of them. The password for opening a file has nothing to do with the one for changing it:
 ///   [[unlock]] takes only the first, and [[EditOptions]] only the second.
+/// - A deck can be searched for a text, described as a whole for a program, and drawn with more than eight slides, see [[ReadRequest]]
+///   and [[DrawRequest]].
 /// - A choice of slides that is empty counts as left out.
 /// - Whole numbers in JSON have no `.0`.
 /// - A PDF of some slides draws only those, so it has no remarks about the others.

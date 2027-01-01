@@ -60,9 +60,17 @@ pub fn Layout.blocks(l: Layout, part: Part, options: ReadOptions) -> str fails {
 pub fn Layout.blocks_on_pages(
     mut l: Layout, mut fonts: drawing_text.TextFonts, first: u64, last: u64, options: ReadOptions, progress: office_files.Progress,
 ) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    let picked = l.pick_pages(mut fonts, first, last, progress)?
+    read_blocks(l.docx, l.content.blocks, picked, options)
+}
+
+/// The places of the blocks on some pages.
+fn Layout.pick_pages(
+    mut l: Layout, mut fonts: drawing_text.TextFonts, first: u64, last: u64, progress: office_files.Progress,
+) -> Blocks needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     if first > 0 && first <= last {
         let starts = l.reach(mut fonts, last, progress)?
-        if first <= l.pages.done() { return read_blocks(l.docx, l.content.blocks, on_pages(l.content.blocks, starts, first, last), options) }
+        if first <= l.pages.done() { return on_pages(l.content.blocks, starts, first, last) }
     }
     l.finish(mut fonts, progress)?
     fail Error { message: "There is no page $first: the document has ${plural(l.pages.len(), "page")}." }

@@ -360,3 +360,18 @@ test "pictures of old Macs are drawn where there are fonts" {
         assert powerpoint_problems(convert_file(mut fonts, bytes, "a.pptx", TODAY)?.bytes) == []
     }
 }
+
+test "a text is found on slides, in tables and in notes, and a whole deck is read" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let slides: Vec<str> = ["{'title': 'Growth plan', 'notes': 'Mention growth twice.'}", "{'layout': 'table', 'title': 'Costs', 'table': {'rows': [['Item', 'Cost'], ['Growth team', 3]]}}"]
+        for i in 0..12u64 { slides.push("{'title': 'Slide $i'}") }
+        let bytes = made("a.pptx", "[${std.text.join(slides, ",")}]")?
+        let found = read(bytes, ReadRequest { find: .Some("GROWTH") })?
+        assert told(found, "total") == "3"
+        assert told(found, "found.0.text") == "Growth plan" && told(found, "found.1.shape") == "notes" && told(found, "found.2.position") == "2"
+        assert told(read(bytes, ReadRequest { find: .Some("growth"), slides: .Some("3-5") })?, "total") == "0"
+        let all = read(bytes, ReadRequest { whole: true })?
+        assert field(all, "slides").len() == 14 && told(all, "slides.13.shapes.0.text") == "Slide 11" && told(all, "note") == "-"
+        assert told(all, "size.unit") == "points"
+    }
+}

@@ -6,6 +6,9 @@ namespace office_tools
 struct Pictures {
     head: str
     parts: Vec<inference.ToolResultPart> = []
+    /// Small pages that wait for their place on a picture with others.
+    small: Vec<(str, drawing.Picture)> = []
+    is_overview: bool = false
     shown: u64 = 0
     left: u64 = MAX_OFFICE_BYTES
 }
@@ -16,8 +19,49 @@ fn Pictures.new(file: str, total: u64, see: bool, other: str, notes: [str]) -> P
     Pictures { head }
 }
 
-fn Pictures.add(mut out: Pictures, label: str, png: [u8]) needs { tool_core.Host } fails { tool_core.Error } {
+/// Adds a page, or in an overview a small one that shares its picture with others.
+fn Pictures.add(mut out: Pictures, label: str, png: [u8], mut fonts: drawing_text.TextFonts) needs { tool_core.Host, drawing_fonts.FontFiles } fails { tool_core.Error } {
     tool_core.check_cancelled()?
+    if out.is_overview {
+        let page = drawing_pictures.decode(png, mut fonts) catch { drawing_pictures.Error { .. } => fail tool_core.error("A page could not be drawn.") }
+        out.small.push((label.clone(), page))
+        if out.small.len() == PAGES_PER_SHEET { out.close_sheet()? }
+        return
+    }
+    out.put(label, png)
+}
+
+const GAP: u64 = 12
+
+/// Puts the small pages that wait on one picture, in rows from left to right.
+fn Pictures.close_sheet(mut out: Pictures) fails { tool_core.Error } {
+    if out.small.is_empty() { return }
+    let pages = std.mem.take(mut out.small)
+    let (width, height): (u64, u64) = (1, 1)
+    for i in 0..pages.len() {
+        width = std.num.max(width, pages[i].1.width)
+        height = std.num.max(height, pages[i].1.height)
+    }
+    // Pages that are wide, as slides are, leave room for only three in a row.
+    let in_row = std.num.min(pages.len(), if width > height { 3 } else { 4 })
+    let rows = (pages.len() + in_row - 1) / in_row
+    let (full_width, full_height) = (in_row * (width + GAP) + GAP, rows * (height + GAP) + GAP)
+    let sheet = drawing.Picture { width: full_width, height: full_height, rgba: Vec.filled(full_width * full_height * 4, 0x80) }
+    for i in 0..full_width * full_height { sheet.rgba[i * 4 + 3] = 255 }
+    for i in 0..pages.len() {
+        let (left, top) = (GAP + i % in_row * (width + GAP), GAP + i / in_row * (height + GAP))
+        for y in 0..pages[i].1.height {
+            let (from, to) = (y * pages[i].1.width * 4, ((top + y) * full_width + left) * 4)
+            for b in 0..pages[i].1.width * 4 { sheet.rgba[to + b] = pages[i].1.rgba[from + b] }
+        }
+    }
+    let png = drawing_raster.encode_png(sheet) catch { drawing_raster.Error { message } => fail tool_core.error(message) }
+    let first = pages[0].0.clone()
+    let last = pages[pages.len() - 1].0.clone()
+    out.put(if pages.len() == 1 { first } else { "$first to $last, from left to right with $in_row in a row" }, png)
+}
+
+fn Pictures.put(mut out: Pictures, label: str, png: [u8]) {
     if out.shown == MAX_PAGES || out.left == 0 { return }
     if png.len > out.left {
         out.head.push("\nNote: The remaining pictures exceed 100 MiB together. Request fewer pages or a lower dpi.")
@@ -30,7 +74,8 @@ fn Pictures.add(mut out: Pictures, label: str, png: [u8]) needs { tool_core.Host
     out.parts.push(.Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: std.enc.base64_str(png, .Standard) } })
 }
 
-fn Pictures.answer(move out: Pictures, notes: [str]) -> tool_core.Output {
+fn Pictures.answer(move out: Pictures, notes: [str]) -> tool_core.Output fails { tool_core.Error } {
+    out.close_sheet()?
     let all: Vec<inference.ToolResultPart> = [.Text { text: UNTRUSTED.clone() }, .Text { text: with_notes(out.head, notes) }]
     all.append_move(move out.parts)
     .Content(all)
@@ -41,25 +86,30 @@ fn draw(
     progress: office_files.Progress,
 ) -> tool_core.Output needs { std.sys.Clock, std.tasks.Tasks, drawing_fonts.FontFiles, tool_core.Host } fails { tool_core.Error } {
     let file = tool_core.required(args, "file")?
-    let dpi = number(args, "dpi", if name == "sheet_render" { 110.0 } else { 96.0 })
+    let overview = flag(args, "overview")
+    let most = if overview { MAX_SMALL_PAGES } else { MAX_PAGES }
+    // Small pages have a size that shows the layout and large text.
+    let dpi = if overview { if name == "slides_render" { 40.0 } else { 50.0 } } else { number(args, "dpi", if name == "sheet_render" { 110.0 } else { 96.0 }) }
     match name {
         "doc_render" => {
-            let request = documents.DrawRequest { pages: text_arg(args, "pages"), dpi, show_changes: flag(args, "changes") }
+            let request = documents.DrawRequest { pages: text_arg(args, "pages"), dpi, show_changes: flag(args, "changes"), most }
             let made = documents.draw_pages(mut fonts, own.bytes, request, progress) catch { documents.Error { message, .. } => fail tool_core.error(message) }
             let out = Pictures.new(file, made.total, ctx.supports_images, "doc_read", made.notes)
-            if ctx.supports_images { for page in made.pages { out.add(page.label, page.png)? } }
-            out.answer(own.notes)
+            out.is_overview = overview
+            if ctx.supports_images { for page in made.pages { out.add(page.label, page.png, mut fonts)? } }
+            out.answer(own.notes)?
         }
         "slides_render" => {
-            let request = presentations.DrawRequest { slides: text_arg(args, "slides"), dpi }
+            let request = presentations.DrawRequest { slides: text_arg(args, "slides"), dpi, most }
             let made = presentations.draw_slides(mut fonts, own.bytes, request, today(), progress) catch { presentations.Error { message, .. } => fail tool_core.error(message) }
             if made.total == 0 && made.slides.is_empty() { return file_text(with_notes("$file has no slides.", own.notes)) }
             let out = Pictures.new(file, made.total, ctx.supports_images, "slides_read", made.notes)
-            if ctx.supports_images { for page in made.slides { out.add(page.label, page.png)? } }
-            out.answer(own.notes)
+            out.is_overview = overview
+            if ctx.supports_images { for page in made.slides { out.add(page.label, page.png, mut fonts)? } }
+            out.answer(own.notes)?
         }
         _ => {
-            let picked = by_number(text_arg(args, "pages"))?
+            let picked = by_number(text_arg(args, "pages"), most)?
             let time = clock()
             let opened = open_sheet(move own.bytes, own.path, time, progress, mut fonts)?
             let sheet = text_arg(args, "sheet")
@@ -72,6 +122,7 @@ fn draw(
             } catch { workbooks.Error { message } => fail tool_core.error(message) }
             if drawn.pages.is_empty() { fail tool_core.error("There are only ${drawn.total} pages.") }
             let out = Pictures.new(file, drawn.total, ctx.supports_images, "sheet_read", drawn.notes)
+            out.is_overview = overview
             let scale = std.f64.max(50.0, std.f64.min(200.0, dpi)) / 72.0
             if ctx.supports_images {
                 for page in drawn.pages {
@@ -79,11 +130,11 @@ fn draw(
                     let png = drawing_text.page_to_png(mut fonts, page.page, drawn.pictures, drawing_raster.Options { scale }) catch {
                         drawing_raster.Error { message } => fail tool_core.error(message)
                     }
-                    out.add(page.label, png)?
+                    out.add(page.label, png, mut fonts)?
                 }
             }
             for note in opened.book.notes { own.notes.push(note.clone()) }
-            out.answer(own.notes)
+            out.answer(own.notes)?
         }
     }
 }
@@ -93,12 +144,12 @@ fn positive(text: str) -> Option<u64> {
     if n == 0 { .None } else { .Some(n) }
 }
 
-fn by_number(pages: Option<str>) -> drawing.PageSelection fails { tool_core.Error } {
-    let .Some(choice) = pages else { return drawing.PageSelection { count: MAX_PAGES } }
+fn by_number(pages: Option<str>, most: u64) -> drawing.PageSelection fails { tool_core.Error } {
+    let .Some(choice) = pages else { return drawing.PageSelection { count: most } }
     let limits = choice.split("-")
     if limits.is_empty() || limits.len() > 2 { fail tool_core.error("Write a page or a range, such as '2' or '2-5'.") }
     let start = positive(limits[0]) ?? 0
     let end = if limits.len() == 1 { start } else { positive(limits[1]) ?? 0 }
     if start == 0 || end < start { fail tool_core.error("\"$choice\" is not a page. Write '2' or '2-5'.") }
-    drawing.PageSelection { first: start - 1, count: std.num.min(end - start + 1, MAX_PAGES) }
+    drawing.PageSelection { first: start - 1, count: std.num.min(end - start + 1, most) }
 }

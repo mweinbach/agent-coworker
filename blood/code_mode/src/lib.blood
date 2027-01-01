@@ -21,6 +21,11 @@
 /// - If a signature is too long, a list shows its required properties and says how many optional ones there are.
 /// - The first line of a description that isn't blank follows the signature, not just the first line.
 ///
+/// In searches:
+/// - Programs get signatures, and whole schemas only when they ask with `includeSchema`. Rust gives both.
+/// - Schemas in one answer have a limit, and tools after it only have their signature.
+/// - A question of nothing but names such as `doc_read` finds only these tools.
+///
 /// In the description of `codeMode`:
 /// - The whole text stays within a limit that the caller sets. In Rust only the list of tools has one.
 /// - The core tools are first and the rest goes by name, so the order in which tools come in doesn't change the text.

@@ -1,0 +1,112 @@
+/// Answers for programs, checks and questions with other inputs.
+namespace office_tools
+
+/// Bytes of JSON in an answer, and in a file.
+const MAX_JSON_ANSWER: u64 = 190_000
+const MAX_JSON_FILE: u64 = 64 * 1024 * 1024
+
+/// How an answer goes out.
+@derive(Eq)
+enum Form { Text, Json, File(str) }
+
+fn form_of(args: std.json.Value) -> Form fails { tool_core.Error } {
+    if text_arg(args, "save_to") is .Some(path) {
+        if extension(path) != "json" { fail tool_core.error("'save_to' must end in .json.") }
+        return .File(path)
+    }
+    match text_arg(args, "as") ?? "text" {
+        "text" => .Text
+        "json" => .Json
+        _ => fail tool_core.error("Choose 'text' or 'json' for 'as'.")
+    }
+}
+
+fn Form.room(form: Form) -> u64 { if form is .File(_) { MAX_JSON_FILE } else { MAX_JSON_ANSWER } }
+
+/// Notes go into the object, as the answer wouldn't be JSON with lines after it.
+fn with_json_notes(move value: std.json.Value, notes: [str]) -> std.json.Value {
+    if notes.len == 0 { return value }
+    let .Object { keys, values } = value else { return value }
+    let out = std.json.object()
+    let all: Vec<std.json.Value> = []
+    for i in 0..keys.len() { if keys[i] == "notes" { all = loose.items_of(values[i]) } else { out.push(keys[i], values[i]) } }
+    for note in notes { all.push(loose.text(note)) }
+    out.push("notes", loose.list(all))
+    out.finish()
+}
+
+/// Gives data to the caller, or writes it into a new file under the same rules as any other.
+fn send_data(ctx: tool_core.Context, form: Form, move value: std.json.Value, notes: [str], about: str) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let whole = with_json_notes(move value, notes)
+    let .File(wanted) = form else { return file_text(whole.encode()) }
+    let text = whole.encode()
+    let written = create(ctx, new_path(ctx, wanted)?, std.bytes.of_str(text))?
+    file_text("Saved $about to $written (${(text.len() + 1023) / 1024} KB of JSON with the fields of as: \"json\").")
+}
+
+/// What a workbook says with other values in some cells. Nothing is saved, so restrictions of the author don't matter.
+struct WhatIf { book: sheet_model.Workbook, about: str, report: sheet_edit.EditReport }
+
+fn try_inputs(
+    move opened: workbooks.OpenBook, move bytes: Vec<u8>, inputs: std.json.Value, time: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> WhatIf needs { drawing_fonts.FontFiles } fails { tool_core.Error, workbooks.Error } {
+    let .Object { keys, values } = inputs else { fail tool_core.error("'inputs' is an object with cells and their values, such as {\"Inputs!B4\": 0.08}.") }
+    if keys.len() == 0 || keys.len() > 200 { fail tool_core.error("'inputs' takes 1 to 200 cells.") }
+    let changes: Vec<std.json.Value> = []
+    let told: Vec<str> = []
+    for i in 0..keys.len() {
+        changes.push(loose.object([("op", loose.text("set")), ("range", loose.text(keys[i])), ("value", values[i].clone())]))
+        if told.len() < 20 { told.push("${keys[i]} = ${values[i].encode()}") }
+    }
+    let ops = parse_sheet_operations(loose.list(changes))?
+    let file = workbooks.OpenFile.new(move opened, move bytes)
+    file.permit(workbooks.Permission { restrictions: .Override })
+    let report = file.edit(ops, time, progress, mut fonts)?
+    WhatIf { book: file.book().to_owned(), about: "With ${std.text.join(told, ", ")}. Nothing was saved.", report }
+}
+
+fn read_sheet(ctx: tool_core.Context, args: std.json.Value, move own: BookSource, progress: office_files.Progress, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, drawing_fonts.FontFiles } fails { tool_core.Error, workbooks.Error } {
+    let show: sheet_parts.GridText = match text_arg(args, "show") ?? "values" {
+        "values" => .Values
+        "formulas" => .Formulas
+        "raw" => .Raw
+        _ => fail tool_core.error("Choose 'values', 'formulas', or 'raw' for 'show'.")
+    }
+    let form = form_of(args)?
+    let question = workbooks.Question {
+        range: text_arg(args, "range"), sheet: text_arg(args, "sheet"), find: text_arg(args, "find"),
+        with_formats: flag(args, "formats"), show,
+    }
+    let several = ranges_of(args)?
+    let inputs = args.get_view("inputs")
+    if flag(args, "check") {
+        if inputs.is_some() || question.find.is_some() || !several.is_empty() || question.range.is_some() || question.sheet.is_some() {
+            fail tool_core.error("'check' looks at the whole workbook. Pass it with 'file' alone, or with 'save_to'.")
+        }
+        let time = clock()
+        let found = workbooks.check(workbooks.open(move own.bytes, own.path, time, progress)?, time)
+        return send_data(ctx, form, found, own.notes, "the check")?
+    }
+    if form != .Text && (question.find.is_some() || question.with_formats) { fail tool_core.error("'find' and 'formats' answer as text only. Leave out 'as' and 'save_to'.") }
+    let time = clock()
+    let copy: Vec<u8> = if inputs.is_some() { own.bytes.clone() } else { [] }
+    let opened = workbooks.open(move own.bytes, own.path, time, progress)?
+    let has_macros = opened.has_macros()
+    let is_overview = several.is_empty() && question.range.is_none() && question.sheet.is_none() && question.find.is_none()
+    let notes = own.notes.clone()
+    if inputs is .Some(given) {
+        let result = try_inputs(move opened, move copy, given.to_owned(), time, progress, mut fonts)?
+        notes.push(result.about.clone())
+        if form != .Text { return send_data(ctx, form, workbooks.data(result.book, question, several, form.room())?, notes, "the cells")? }
+        // Without a place the question is what the inputs change.
+        if is_overview { return file_text("${result.about}${report_text(result.report, [])}") }
+        let answer = if several.is_empty() { workbooks.answer(result.book, question)? } else { workbooks.answer_ranges(result.book, question, several)? }
+        return file_text("${result.about}\n${with_notes(answer, own.notes)}")
+    }
+    if form != .Text { return send_data(ctx, form, workbooks.data(opened.book, question, several, form.room())?, notes, "the cells")? }
+    let answer = if several.is_empty() { workbooks.answer(opened.book, question)? } else { workbooks.answer_ranges(opened.book, question, several)? }
+    if is_overview && has_macros { answer.push("\nThe file has macros. sheet_macros shows them.") }
+    file_text(with_notes(answer, notes))
+}

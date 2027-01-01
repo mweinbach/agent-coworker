@@ -133,7 +133,7 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, d
         let blank = sheet_files.blank_xlsx(names) catch { sheet_files.Error { message } => fail tool_core.error(message) }
         (BookSource { path: "new.xlsx", output: path, bytes: blank, action: "sheet_create" }, Option<str>.None, changes)
     } else {
-        let list = args.get_view("operations") ?? fail tool_core.error("'operations' is required.")
+        let list = args.get_view("operations") ?? fail tool_core.error(NO_OPERATIONS)
         let edits = parse_sheet_operations(list)?
         let own = edit_book(ctx, args, "sheet_edit")?
         (own, text_arg(args, "sheet"), edits)

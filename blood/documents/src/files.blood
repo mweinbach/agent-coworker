@@ -254,6 +254,8 @@ pub struct DrawRequest {
     pub dpi: f64 = 96.0
     /// Marks tracked changes in color.
     pub show_changes: bool = false
+    /// The most pages in one call, and for an overview also how many it has when nobody says which.
+    pub most: u64 = MAX_DRAWN_PAGES
 }
 
 pub struct DrawnPages {
@@ -264,7 +266,7 @@ pub struct DrawnPages {
     pub notes: Vec<str>
 }
 
-/// Draws some pages of a file of any format, at most [[MAX_DRAWN_PAGES]].
+/// Draws some pages of a file of any format, at most [[MAX_DRAWN_PAGES]], or as many small ones as [[DrawRequest.most]] says.
 pub fn draw_pages(
     mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, progress: office_files.Progress,
 ) -> DrawnPages needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
@@ -280,10 +282,13 @@ pub fn draw_pages(
         chosen = parse_pages(raw, total) catch {
             Error { .. } => fail Error { message: "'pages' is \"$raw\", but the document has $total page(s). Pass pages such as '1-3,5' or '2-last'." }
         }
-        if chosen.len() > MAX_DRAWN_PAGES { fail Error { message: "That is ${chosen.len()} pages; doc_render draws at most $MAX_DRAWN_PAGES per call." } }
+        if chosen.len() > request.most {
+            let hint = if request.most > MAX_DRAWN_PAGES { "" } else { " Pass overview: true to see many pages small." }
+            fail Error { message: "That is ${chosen.len()} pages; doc_render draws at most ${request.most} per call.$hint" }
+        }
         if chosen.is_empty() { fail error("'pages' names no page.") }
     } else {
-        for i in 0..std.num.min(total, USUAL_PAGES) { chosen.push(i) }
+        for i in 0..std.num.min(total, if request.most > MAX_DRAWN_PAGES { request.most } else { USUAL_PAGES }) { chosen.push(i) }
     }
     let dpi = if request.dpi >= 36.0 { std.f64.min(request.dpi, 200.0) } else { 36.0 }
     let pages: Vec<DrawnPage> = []

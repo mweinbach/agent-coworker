@@ -90,11 +90,11 @@ fn read_answers(bytes: [u8]) -> Vec<Answer> {
     } }
     out.push(Answer { what: "notes", text: std.text.join(opened.notes, "\n") })
     let docx: view doc_files.Docx = opened.docx
-    let every = ReadOptions { formatting: true, comments: true, changes: true, limit: 1000000 }
+    let every = ReadOptions { formatting: true, fills: false, comments: true, changes: true, limit: 1000000 }
     for (what, options) in [
-        ("blocks", ReadOptions { limit: 1000000 }), ("formatting", ReadOptions { formatting: true, limit: 1000000 }),
+        ("blocks", ReadOptions { limit: 1000000 }), ("formatting", ReadOptions { formatting: true, fills: false, limit: 1000000 }),
         ("comments", ReadOptions { comments: true, limit: 1000000 }), ("changes", ReadOptions { changes: true, limit: 1000000 }),
-        ("everything", every), ("short", ReadOptions { formatting: true, comments: true, changes: true, limit: 700 }),
+        ("everything", every), ("short", ReadOptions { formatting: true, fills: false, comments: true, changes: true, limit: 700 }),
     ] { out.push(Answer { what: what.clone(), text: said(try blocks(docx, .All, options)) }) }
     let plain = out[2].text.clone()
     let ids = ids_in(plain)

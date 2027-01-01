@@ -1,0 +1,145 @@
+// What a document holds as JSON, for programs that work with it.
+
+namespace documents
+
+/// Reads a file like [[read_file]], and gives its blocks as data. An object with:
+/// - `blocks`: each with its `id` and `type`. A `paragraph`, `heading` (with its `level`) or `list_item` (with `level` and
+///   `label`) has its `text`, and its `style` if that isn't the usual one. A `table` has `rows` of texts, `header_rows`, and
+///   with formatting `fills` with the colors of the cells. Cells that are covered by others are null.
+/// - `total`, and `next_start` when [[ReadOptions.limit]] left blocks out.
+/// - `notes`, and with the options also `comments` and `changes`.
+pub fn read_data(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], request: ReadRequest, progress: office_files.Progress,
+) -> std.json.Value needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    defer fonts.drop_embedded()
+    let opened = open(bytes)?
+    let block = given(request.block)
+    if block.is_none() { if given(request.pages) is .Some(raw) {
+        let (first, last) = page_span(raw)?
+        let l = Layout.new(mut fonts, move opened, doc_layout.Options {})
+        let picked = l.pick_pages(mut fonts, first, last, progress)?
+        return data_of(l.docx, l.content.blocks, picked, l.notes, request.options)
+    } }
+    let part: Part = match block {
+        .Some(wanted) => .Block { name: wanted, count: request.count }
+        .None => .From { start: request.start ?? 1, count: request.count }
+    }
+    let all = opened.docx.body_blocks()
+    let picked = pick(all, part)?
+    data_of(opened.docx, all, picked, opened.notes, request.options)
+}
+
+priv fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn data_of(docx: doc_files.Docx, all: [doc_files.Block], picked: Blocks, notes: [str], options: ReadOptions) -> std.json.Value {
+    let numbers = NoteNumbers.of(all)
+    let found: Vec<std.json.Value> = []
+    let next = picked.end
+    let size: u64 = 0
+    for i in picked.start..picked.end {
+        let item = block_data(docx, all[i], i + 1, numbers, options)
+        size += item.encode().len()
+        if size > options.limit && !found.is_empty() {
+            next = i
+            break
+        }
+        found.push(item)
+    }
+    let out = std.json.object()
+    out.push("total", std.json.Value.from_u64(all.len()))
+    out.push("blocks", .List { items: found.items })
+    if next < picked.end { out.push("next_start", std.json.Value.from_u64(next + 1)) }
+    if options.comments {
+        let items: Vec<std.json.Value> = []
+        for c in doc_edit.comments(docx) {
+            let o = std.json.object()
+            o.push("id", string(c.id))
+            o.push("author", string(c.author))
+            o.push("text", string(c.text))
+            if c.block is .Some(id) { o.push("block", string(id)) }
+            if c.parent is .Some(id) { o.push("parent", string(id)) }
+            if !c.quote.is_empty() { o.push("quote", string(c.quote)) }
+            o.push("resolved", .Bool { value: c.is_resolved })
+            items.push(o.finish())
+        }
+        out.push("comments", .List { items: items.items })
+    }
+    if options.changes {
+        let items: Vec<std.json.Value> = []
+        for c in doc_edit.changes(docx) {
+            let o = std.json.object()
+            o.push("id", string(c.id))
+            o.push("kind", string(c.kind))
+            o.push("author", string(c.author))
+            if c.block is .Some(id) { o.push("block", string(id)) }
+            o.push("text", string(c.text))
+            items.push(o.finish())
+        }
+        out.push("changes", .List { items: items.items })
+    }
+    let said: Vec<std.json.Value> = [string(note) for note in notes]
+    for line in docx.restrictions().describe() { said.push(string(line)) }
+    if !said.is_empty() { out.push("notes", .List { items: said.items }) }
+    out.finish()
+}
+
+priv fn block_data(docx: doc_files.Docx, block: doc_files.Block, number: u64, notes: NoteNumbers, options: ReadOptions) -> std.json.Value {
+    let out = std.json.object()
+    out.push("number", std.json.Value.from_u64(number))
+    out.push("id", string(block.id().to_owned()))
+    if block.para() is .Some(p) {
+        let text = ""
+        push_shown(mut text, p, notes, .Plain)
+        if p.props.outline is .Some(level) {
+            out.push("type", string("heading"))
+            out.push("level", std.json.Value.from_u64(level + 1))
+        } else if p.label is .Some(label) {
+            out.push("type", string("list_item"))
+            out.push("level", std.json.Value.from_u64(p.props.num_level ?? 0))
+            out.push("label", string(if label.is_bullet { "\u{2022}" } else { "${label.text}" }))
+        } else {
+            out.push("type", string("paragraph"))
+        }
+        if style_name(docx, p) is .Some(style) { out.push("style", string(style)) }
+        out.push("text", string(text))
+    } else if block.table() is .Some(t) {
+        out.push("type", string("table"))
+        if t.style is .Some(id) { if docx.formats.styles.get(id) is .Some(style) { out.push("style", string(style.name)) } }
+        let (rows, fills): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+        let headers: u64 = 0
+        for row in t.rows {
+            if row.is_header { headers += 1 }
+            let (texts, colors): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+            for cell in row.cells {
+                while texts.len() < cell.column {
+                    texts.push(.Null)
+                    colors.push(.Null)
+                }
+                texts.push(if cell.rows == 0 { .Null } else { string(cell_text(cell.blocks, notes)) })
+                colors.push(match cell.fill { .Some(c) => string(doc_files.color_hex(c)), .None => .Null })
+                for _ in 1..std.num.max(cell.span, 1) {
+                    texts.push(.Null)
+                    colors.push(.Null)
+                }
+            }
+            rows.push(.List { items: texts.items })
+            fills.push(.List { items: colors.items })
+        }
+        out.push("header_rows", std.json.Value.from_u64(headers))
+        out.push("rows", .List { items: rows.items })
+        if options.formatting { out.push("fills", .List { items: fills.items }) }
+    }
+    out.finish()
+}
+
+/// The paragraphs of a cell, each on a line.
+priv fn cell_text(blocks: [doc_files.Block], notes: NoteNumbers) -> str {
+    let out = ""
+    let is_first = true
+    doc_layout.each_para(blocks) { p =>
+        if !is_first { out.push("\n") }
+        is_first = false
+        push_shown(mut out, p, notes, .Plain)
+    }
+    out
+}

@@ -29,6 +29,8 @@
 ///   that aren't shown, for good, as Excel does it. The step of the format says so. No operation turns this on or off.
 /// - A table whose header cells are empty, or only a space, as some programs and queries leave them, can move. The empty cells get the
 ///   names of their columns. Rust refuses to move it.
+/// - In rules for colors and for typing, a text in quotation marks is that text, and `$B$4` or `Inputs!B4` is the cell, also without an
+///   equals sign. Rust compares with the marks or the address as a text, and such a rule never matches.
 /// - Operations keep to protected sheets and to a protected list of sheets, and say what the author allows. In Rust they change
 ///   everything. A range with its own password stays closed, as only Excel can ask for that password.
 /// - `calculation` sets how formulas in circles are calculated, and `change_table` can take the names of the columns out of the sheet and

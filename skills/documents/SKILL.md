@@ -5,7 +5,13 @@ description: Use when a Word document (.docx, .docm) is the input or the result,
 
 # Word documents
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, Pandoc, or Python libraries. If the `doc_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
+The built-in `doc_*` tools are enough for everything here, and they work on every computer. A Python library such as python-docx is fine too when it is installed and a script is the better way, for example to fill in a hundred letters. You can also use both on the same file. When you write such a script:
+
+- Use what is there. Check with an import before you plan around it, and do not install anything unless the user agrees. Without it, use the built-in tools.
+- python-docx leaves out text that tracked changes inserted when it reads a paragraph, and setting the text of a paragraph loses its formatting. Change existing documents with `doc_edit`.
+- End with the built-in tools in any case: they check and draw the file as the user will see it.
+
+If the `doc_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 
@@ -154,6 +160,14 @@ doc_edit {"file": "report.docx", "output": "report-reviewed.docx", "track_change
 - When the user asks for a review, suggestions, or redlines, pass `track_changes: true` and make small edits, so that each one can be judged by itself. Explain reasons in comments.
 - If the document already tracks changes, edits are tracked by default. Accept or reject changes only when the user asks.
 - For contracts and other legal text, change only the words that must change.
+
+## Long documents and scripts
+
+Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
+
+- `json_file` in `doc_edit` and `doc_create` is the path of a JSON file with the operations or blocks. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.
+- `as: "json"` in `doc_read` gives blocks, lists, and the rows of tables as data, and `save_to` puts them into a new JSON file for a script.
+- `overview: true` in `doc_render` shows up to 96 pages small, 12 on a picture. Look at a long document as a whole first, then draw the pages that need a closer look.
 
 ## Quality
 

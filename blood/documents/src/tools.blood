@@ -278,7 +278,7 @@ priv fn read_tool() -> Tool {
             ("start", r#"{"type":"integer","minimum":1,"description":"First block to read, counted from 1."}"#),
             ("count", r#"{"type":"integer","minimum":1,"description":"How many blocks to read, from 'start' or 'block'."}"#),
             ("pages", words_schema("Read the blocks on these pages, such as '3' or '2-4'.")),
-            ("formatting", switch("Also show fonts, sizes, colors, links, spacing, column widths, and the id of every paragraph inside table cells.")),
+            ("formatting", switch("Also show fonts, sizes, colors, links, spacing, cell fills, column widths, and the id of every paragraph inside table cells.")),
             ("comments", switch("Also show comments with their ids, below the block they are on.")),
             ("changes", switch("Also show tracked changes with their ids. The text itself always reads as if they were accepted.")),
         ]), "\"file\"")

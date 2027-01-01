@@ -136,7 +136,7 @@ test "pages are drawn as pictures" {
         let two = draw_pages(mut fonts, file, DrawRequest { pages: .Some("3, 1"), dpi: 1.0 }, quiet())?
         assert two.pages.len() == 2 && two.pages[0].index == 2 && two.pages[1].index == 0 && two.pages[1].png == usual.pages[0].png
         assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some("x") }, quiet())) == "'pages' is \"x\", but the document has ${usual.total} page(s). Pass pages such as '1-3,5' or '2-last'."
-        assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some("1-9") }, quiet())) == "That is 9 pages; doc_render draws at most 8 per call."
+        assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some("1-9") }, quiet())) == "That is 9 pages; doc_render draws at most 8 per call. Pass overview: true to see many pages small."
         assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some(",") }, quiet())) == "'pages' is \",\", but the document has ${usual.total} page(s). Pass pages such as '1-3,5' or '2-last'."
         let odd = draw_pages(mut fonts, file, DrawRequest { pages: .Some("1"), dpi: 0.0 / 0.0 }, quiet())?
         assert odd.pages[0].png == usual.pages[0].png

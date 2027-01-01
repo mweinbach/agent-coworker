@@ -3,6 +3,7 @@
 ///
 /// - [[open]] and [[open_with_fonts]] open a file of any format as an [[OpenBook]]: the workbook, the .xlsx behind it, and the
 ///   pictures. [[read]] gives only the workbook, [[to_text]] its text, and [[answer]] answers a [[Question]] of a model.
+/// - [[data]] gives the cells as JSON for programs, and [[check]] looks for what is wrong in a workbook. Rust has neither.
 /// - [[OpenBook.pages]], [[OpenBook.range]] and [[OpenBook.to_pdf]] draw it.
 /// - [[kind]], [[is_old]] and [[check_in_place]] say what a file is, and [[convert]] and [[convert_with_fonts]] make an .xlsx of
 ///   an older one.

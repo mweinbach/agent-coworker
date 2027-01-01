@@ -1,0 +1,61 @@
+/// Operations, rows and blocks that a script wrote into a JSON file, in place of arguments that a model would have to write out.
+namespace office_tools
+
+const MAX_SCRIPT_BYTES: u64 = 32 * 1024 * 1024
+const JSON_FILE: str = "json_file"
+
+/// What a JSON file with only a list holds.
+fn main_field(tool: str) -> Option<str> {
+    match tool {
+        "sheet_edit" | "doc_edit" | "slides_edit" => .Some("operations")
+        "sheet_create" => .Some("sheets")
+        "doc_create" => .Some("blocks")
+        "slides_create" => .Some("slides")
+        _ => .None
+    }
+}
+
+/// The arguments together with those in the file that `json_file` names. The file can't say which files are read or written, as the
+/// user sees only the call, and what it says is checked like any argument.
+fn with_file(ctx: tool_core.Context, tool: str, args: std.json.Value) -> std.json.Value
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let name = text_arg(args, JSON_FILE) ?? return args.clone()
+    let main = main_field(tool) ?? fail tool_core.error("$tool takes no 'json_file'.")
+    let item = tool_files.read_snapshot(ctx, name, MAX_SCRIPT_BYTES)?
+    if item.truncated { fail tool_core.error("$name is larger than 32 MiB. Split it into several calls.") }
+    let bytes = std.mem.take(mut item.bytes) ?? fail tool_core.error("File not found: $name")
+    let text = std.bytes.to_str(bytes) ?? fail tool_core.error("$name is not UTF-8 text.")
+    if text.starts_with("\u{feff}") { text = text[3..].clone() }
+    let given = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail tool_core.error("$name is not valid JSON. ${where_it_ends(text)}") }
+    let out = std.json.object()
+    let .Object { keys, values } = args else { fail tool_core.error("Tool arguments must be a JSON object") }
+    for i in 0..keys.len() { if keys[i] != JSON_FILE { out.push(keys[i], values[i]) } }
+    match given {
+        .List { .. } => {
+            if args.get_view(main).is_some() { fail tool_core.error("Give '$main' either in the call or in $name, not in both.") }
+            out.push(main, given)
+        }
+        .Object { keys: own, values: content } => {
+            no_privileges(given)?
+            for i in 0..own.len() {
+                if own[i] is "file" | "output" | "in_place" | "json_file" { fail tool_core.error("'${own[i]}' belongs in the call itself, not in $name.") }
+                if args.get_view(own[i]).is_some() { fail tool_core.error("Give '${own[i]}' either in the call or in $name, not in both.") }
+                out.push(own[i], content[i])
+            }
+        }
+        _ => fail tool_core.error("$name has to hold a list of $main, or an object with the arguments of $tool.")
+    }
+    let whole = out.finish()
+    for d in definitions() {
+        if d.name != tool { continue }
+        return tool_core.validate_known(d.parameters, whole) catch { tool_core.Error { message } => fail tool_core.error("$name: $message") }
+    }
+    whole
+}
+
+/// A common mistake is a file that was cut off.
+fn where_it_ends(text: str) -> str {
+    let end = text.trim()
+    if end.is_empty() { return "It is empty." }
+    if end.ends_with("]") || end.ends_with("}") { "Write it with a JSON library, such as json.dump." } else { "It doesn't end with ] or }, so it may be cut off." }
+}

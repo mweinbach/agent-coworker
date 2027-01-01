@@ -5,8 +5,14 @@ const MAX_LIST_UNITS: u64 = 255
 const MAX_CHECK_TITLE: u64 = 32
 const MAX_CHECK_TEXT: u64 = 255
 
-/// The value of a rule as a formula in the form of files.
+/// The value of a rule as a formula in the form of files. Text as a formula writes it, such as `"Done"` in its quotes, and a fixed
+/// cell without the equals sign, such as `$$C$$15`, are what they look like. Taken as plain text, no cell would ever match them.
 fn Editor.rule_value(mut e: Editor, value: std.json.Value) -> str fails { Error } {
+    if value is .Str { value: raw } {
+        let text = sheet_model.trim(raw)
+        if literal_inside(text) is .Some(own) { return value_text(.Text(own))? }
+        if e.is_fixed_cell(text) { return rule_formula(text.to_owned())? }
+    }
     let place = e.formats.place("General")
     match read_content(value, .ByModel, e.formats.at(place), e.day())? {
         .Formula(formula) => rule_formula(formula)?
@@ -14,6 +20,26 @@ fn Editor.rule_value(mut e: Editor, value: std.json.Value) -> str fails { Error 
         .Formatted(own) => value_text(own.value)?
         .Kept(own) => value_text(.Text(own.text.clone()))?
         .Empty => fail error(NO_RULE_VALUE)
+    }
+}
+
+/// The text of a literal that is all of `text`.
+fn literal_inside(text: str) -> Option<str> {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return .None }
+    let inner = text[1..text.len() - 1].clone()
+    if inner.replace("\"\"", "").contains("\"") { return .None }
+    .Some(inner.replace("\"\"", "\""))
+}
+
+/// Whether the text can only mean a cell: one with a dollar sign first, or one of a sheet that the workbook has.
+fn Editor.is_fixed_cell(e: Editor, text: str) -> bool {
+    if !text.contains("$$") && !text.contains("!") { return false }
+    let parts = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => return false }
+    let area = sheet_model.Area.parse(parts.cells) ?? return false
+    if !area.is_cell() { return false }
+    match parts.sheet {
+        .Some(name) => e.book.sheet_index(name).is_some()
+        .None => parts.cells.starts_with("$$")
     }
 }
 
@@ -103,7 +129,8 @@ fn Editor.add_check(mut e: Editor, op: NewCheck) -> str fails { Error } {
         "list" => formulas.push(e.choices(sheet, op.list)?)
         "custom" => {
             let value = op.value ?? fail error("Give a formula that is true for allowed input as \"value\".")
-            formulas.push(e.rule_value(value)?)
+            // Any text is the formula here, also without its equals sign.
+            formulas.push(if value is .Str { value: text } && !sheet_model.trim(text).is_empty() { rule_formula(without_equals(text).to_owned())? } else { e.rule_value(value)? })
         }
         _ => {
             let value = op.value ?? fail error("Give the limit as \"value\".")

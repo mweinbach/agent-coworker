@@ -49,6 +49,20 @@ test "a rule of the file changes only in what is given" {
     assert e.failure(r##"{"op":"change_conditional_format","sheet":"Budget","number":1}"##).contains("Say what changes")
 }
 
+test "text in quotes and cells without an equals sign are what they look like" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"cell","operator":"=","value":"\"Late\""},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"cell","operator":"=","value":"Late"},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"cell","operator":"between","value":"$B$2","value2":"Notes!A1"},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"cell","operator":"=","value":"\"say \"\"no\"\"\""},"format":{"bold":true}}"##)?
+    assert rules[0].kind == .CellIs { operator: "equal", formulas: ["\"Late\""] } && rules[1].kind == rules[0].kind
+    assert rules[2].kind == .CellIs { operator: "between", formulas: ["$$B$$2", "Notes!A1"] }
+    assert rules[3].kind == .CellIs { operator: "equal", formulas: ["\"say \"\"no\"\"\""] }
+    // Prices, codes and cells of sheets that don't exist stay text, and an apostrophe keeps anything as text.
+    for (given, kept) in [("$$5", "$$5"), ("US$$5", "US$$5"), ("C15", "C15"), ("Hello!A1", "Hello!A1"), ("'$$C$$15", "$$C$$15"), ("\"a\" or \"b\"", "\"\"a\"\" or \"\"b\"\"")] {
+        assert e.rule_value(word(given))? == "\"$kept\""
+    }
+    let _ = e.does(r##"{"op":"validation","range":"Budget!B2:B4","type":"custom","value":"ISNUMBER(B2)"}"##)?
+    assert e.book.sheets[0].validations[0].formula1 == .Some("ISNUMBER(B2)")
+}
+
 test "rules change their order and go away by their number" {
     let e = budget()?
     let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"data_bar"}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"icons"}},{"op":"conditional_format","range":"Budget!C2:C4","rule":{"type":"color_scale","colors":["#FFFFFF","#000000"]}},{"op":"change_conditional_format","sheet":"Budget","number":3,"priority":1}"##)?

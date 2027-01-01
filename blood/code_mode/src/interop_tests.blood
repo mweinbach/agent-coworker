@@ -60,6 +60,8 @@ test "searches find the same" {
                 "all" => {
                     check_same(what, found.answer, get(c, "answer"))
                     check_same(what, names_json(found.names), get(c, "names"))
+                    // Rust gives programs all schemas when they don't say.
+                    if q.include_schema.is_none() { q.include_schema = .Some(true) }
                     check_same(what, x.search_in_code(q, errors).answer, get(c, "inCode"))
                 }
                 "set" => {

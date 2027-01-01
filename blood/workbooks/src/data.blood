@@ -1,0 +1,143 @@
+/// The cells of a workbook as JSON, for programs that work with them.
+namespace workbooks
+
+/// Gives cells as data, in about `room` bytes: an object with `ranges`, and `notes` when there are any. Each range has its `sheet`
+/// and its `range`, whose first cell is the first one of `values`. Those are rows of numbers, texts, true, false and null, with
+/// dates as `2026-01-31` or `2026-01-31T08:30:00` and errors as `#REF!`. `formulas` has the formulas by their cells, such as
+/// `{"B4": "=SUM(B2:B3)"}`. `rest` names what had no room.
+///
+/// Without `ranges`, all sheets are given. [[Question.show]] can ask for formulas in place of their values, or for dates as the
+/// numbers that the file has.
+pub fn data(book: sheet_model.Workbook, question: Question, ranges: [str], room: u64) -> std.json.Value fails { Error } {
+    let places: Vec<(u32, Option<sheet_model.Area>)> = []
+    if ranges.len == 0 && question.range.is_none() && question.sheet.is_none() {
+        for i in 0..book.sheets.len() { places.push((i.to_u32(), .None)) }
+    } else if ranges.len == 0 {
+        let place = place_of(book, question.range, question.sheet)?
+        places.push((find_sheet(book, place.sheet)?, place.area))
+    } else {
+        for text in ranges {
+            let place = place_of(book, .Some(text.clone()), question.sheet)?
+            places.push((find_sheet(book, place.sheet)?, place.area))
+        }
+    }
+    let left = room
+    let parts: Vec<std.json.Value> = []
+    for (sheet, area) in places { parts.push(range_data(book, book.sheets[sheet.to_u64()], area, question.show, mut left)) }
+    let out = std.json.object()
+    out.push("ranges", .List { items: parts.items })
+    let notes: Vec<std.json.Value> = [string(note) for note in book.notes]
+    for line in restrictions(book) { notes.push(string(line)) }
+    if !notes.is_empty() { out.push("notes", .List { items: notes.items }) }
+    out.finish()
+}
+
+fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn range_data(
+    book: sheet_model.Workbook, sheet: sheet_model.Sheet, wanted: Option<sheet_model.Area>, show: sheet_parts.GridText, mut left: u64,
+) -> std.json.Value {
+    let out = std.json.object()
+    out.push("sheet", string(sheet.name))
+    let used = sheet.used_area() ?? return empty_range(move out)
+    let area = wanted ?? used
+    if area.top > used.bottom || area.left > used.right { return empty_range(move out) }
+    area.bottom = std.num.min(area.bottom, used.bottom)
+    area.right = std.num.min(area.right, used.right)
+    let rows: Vec<std.json.Value> = []
+    let formulas = std.json.object()
+    let any_formula = false
+    let formats = sheet_model.FormatCache.new()
+    let end: Option<u32> = .None
+    for row in area.top..area.bottom + 1 {
+        let cells: Vec<std.json.Value> = []
+        let size: u64 = 2
+        if sheet.rows.get(row) is .Some(line) {
+            for cell in line.cells_in(area.left, area.right) {
+                if !cell.has_content() { continue }
+                while cells.len() < (cell.column() - area.left).to_u64() {
+                    cells.push(.Null)
+                    size += 5
+                }
+                let formula = sheet.rows.formula(cell)
+                let value = cell_data(book, sheet, cell, show, mut formats)
+                size += value.encode().len() + 1
+                cells.push(value)
+                if formula is .Some(text) { size += text.len() + 14 }
+            }
+        }
+        while cells.len() < area.cols().to_u64() {
+            cells.push(.Null)
+            size += 5
+        }
+        if size > left && !rows.is_empty() {
+            end = .Some(row)
+            break
+        }
+        left -= std.num.min(size, left)
+        rows.push(.List { items: cells.items })
+        if sheet.rows.get(row) is .Some(line) {
+            for cell in line.cells_in(area.left, area.right) {
+                if show == .Formulas { break }
+                let .Some(text) = sheet.rows.formula(cell) else { continue }
+                formulas.push(sheet_model.cell_name(row, cell.column()), string("=$text"))
+                any_formula = true
+            }
+        }
+    }
+    let shown = area
+    if end is .Some(row) { shown.bottom = row - 1 }
+    out.push("range", string("$shown"))
+    out.push("values", .List { items: rows.items })
+    if any_formula { out.push("formulas", formulas.finish()) }
+    if end is .Some(row) {
+        let rest = sheet_model.Area { top: row, left: area.left, bottom: area.bottom, right: area.right }
+        out.push("rest", string("${sheet_formulas.quote_sheet(sheet.name)}!$rest"))
+    }
+    out.finish()
+}
+
+fn empty_range(move out: std.json.ObjectBuilder) -> std.json.Value {
+    let none: Vec<std.json.Value> = []
+    out.push("values", .List { items: none.items })
+    out.finish()
+}
+
+fn cell_data(
+    book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: sheet_model.Cell, show: sheet_parts.GridText, mut formats: sheet_model.FormatCache,
+) -> std.json.Value {
+    if show == .Formulas { if sheet.rows.formula(cell) is .Some(text) { return string("=$text") } }
+    match sheet.rows.value(cell) {
+        .Empty => .Null
+        .Number(number) => {
+            if show != .Raw {
+                let code = book.style(cell.style).number_format.clone()
+                let at = formats.place(code)
+                if formats.at(at).is_date() && !counts_time(code) { if date_text(number, book.date1904) is .Some(date) { return string(date) } }
+            }
+            if std.f64.abs(number) < 1e15 && std.f64.trunc(number) == number { std.json.Value.from_i64(number.to_i64()) } else { std.json.Value.from_f64(number) }
+        }
+        .Text(text) => string(text)
+        .Bool(is_on) => .Bool { value: is_on }
+        .Error(kind) => string(kind.name())
+    }
+}
+
+/// Whether a format such as `[h]:mm` shows a length of time, which is no date.
+fn counts_time(code: str) -> bool {
+    let small = std.text.ascii_lower_str(code)
+    small.contains("[h") || small.contains("[m]") || small.contains("[mm]") || small.contains("[s")
+}
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn date_text(number: f64, date1904: bool) -> Option<str> {
+    let at = sheet_model.date_parts(number, date1904, 0) ?? return .None
+    if at.day == 0 && number >= 1.0 { return .None }
+    let time = "${two(at.hour)}:${two(at.minute)}:${two(at.second)}"
+    if number >= 0.0 && number < 1.0 { return .Some(time) }
+    let year = "${at.year}"
+    while year.len() < 4 { year = "0$year" }
+    let day = "$year-${two(at.month)}-${two(at.day)}"
+    .Some(if at.hour == 0 && at.minute == 0 && at.second == 0 { day } else { "${day}T$time" })
+}

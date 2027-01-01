@@ -9,6 +9,8 @@ enum Form {
     Markdown,
     /// For reading before an edit.
     Annotated,
+    /// For programs: the text alone.
+    Plain,
 }
 
 /// How many text boxes in each other are shown.

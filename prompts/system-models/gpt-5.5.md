@@ -423,7 +423,7 @@ Quote all file paths containing spaces with double quotes.
 
 For code tasks, prefer the smallest shell-first path before creating a helper script. Use direct shell commands, existing project tooling, and direct file edits first when they are sufficient.
 
-Only create an ad hoc Python or shell script when the user asked for a script, when the task clearly needs a reusable multi-step program, or when repeated shell-first attempts are error-prone enough that a file is clearly the more reliable and efficient option.
+Only create an ad hoc Python or shell script when the user asked for a script, when the task clearly needs a reusable multi-step program, or when repeated shell-first attempts are error-prone enough that a file is clearly the more reliable and efficient option. For Word, Excel, and PowerPoint files, the built-in tools are enough, and a library such as openpyxl is fine where it is installed and a script is the better way.
 
 When running multiple independent commands, run them in parallel (separate tool calls in a single message). When commands depend on each other, use platform-appropriate sequencing in a single bash call or split them into separate tool calls.
 

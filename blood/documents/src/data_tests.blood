@@ -1,0 +1,42 @@
+namespace documents
+
+fn data(bytes: [u8], request: ReadRequest) -> std.json.Value needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    read_data(mut fonts, bytes, request, office_files.Progress.new())?
+}
+
+/// What is at a path such as `blocks/0/type`.
+fn part_at(value: std.json.Value, path: str) -> std.json.Value {
+    let own = value.clone()
+    for step in path.split("/") {
+        let c = step.byte(0)
+        if c >= '0' && c <= '9' {
+            let next = own.at_view((c - '0').to_u64()) ?? .Null
+            own = next.to_owned()
+        } else {
+            let next = own.get_view(step) ?? .Null
+            own = next.to_owned()
+        }
+    }
+    own
+}
+
+test "blocks as data have their types, texts and rows" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let file = document("## Plan\n\nAsk <ann@example.com>.\n\n- one\n\n| Item | Cost |\n| --- | --- |\n| a \\| b | 2 |\n")?
+        let all = data(file, ReadRequest {})?
+        let list = part_at(all, "blocks")
+        assert part_at(all, "total").as_u64() == .Some(5) && list.len() == 5 && part_at(all, "next_start").is_null()
+        let kinds = ""
+        for i in 0..4 { kinds.push("${part_at(list, "$i/type").as_str() ?? ""} ") }
+        assert kinds == "heading paragraph list_item table "
+        assert part_at(list, "0/level").as_u64() == .Some(2)
+        assert part_at(list, "1/text").as_str() == .Some("Ask ann@example.com.")
+        assert part_at(list, "3/rows").encode() == "[[\"Item\",\"Cost\"],[\"a | b\",\"2\"]]"
+        assert part_at(list, "3/fills").is_null()
+        let small = data(file, ReadRequest { start: .Some(2), options: ReadOptions { formatting: true, limit: 10 } })?
+        assert part_at(small, "blocks").len() == 1 && part_at(small, "next_start").as_u64() == .Some(3)
+        let table = data(file, ReadRequest { start: .Some(4), options: ReadOptions { formatting: true } })?
+        assert part_at(table, "blocks/0/fills").len() == 2
+    }
+}

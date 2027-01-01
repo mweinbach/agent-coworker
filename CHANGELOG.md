@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Highlights
 
 - **Office and PDF tools for agents:** Agents read, edit, create, and render Word, Excel, and PowerPoint files with built-in tools, and save them as PDF with `office_to_pdf`. LibreOffice, Python, and Node are not needed for this. `read` returns the text of Office and PDF files, and `grep` searches in it.
+- **Office tools next to scripts (Blood):** Operations, sheets, blocks, and slides can come from a JSON file, and reading gives JSON for scripts. `sheet_read` checks a workbook for errors and dead color rules and answers what-if questions. Overviews show up to 96 pages in one call. The skills let agents use openpyxl, python-docx, or python-pptx where they are installed, and never need them.
 - **Built-in document skills:** The `documents`, `spreadsheets`, `presentations`, and `pdfs` skills ship with the app and use these tools.
 - **Word editor:** Type in the real pages of a document, with styles, fonts, lists, tables, pictures, links, find and replace, comments, and tracked changes that can be accepted or rejected one at a time.
 - **Spreadsheet editor:** Sheets are drawn with their formats, conditional formats, and charts. Edit cells and formulas, fill, sort, format, and change rows, columns, and sheets, with undo and redo. Formulas are calculated again after each change. Older Excel files and OpenDocument spreadsheets open read-only.

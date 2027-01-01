@@ -5,7 +5,13 @@ description: Use when a PowerPoint deck is the input or the result (.pptx, .pptm
 
 # Presentations
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for PowerPoint, LibreOffice, or Python libraries. If the `slides_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
+The built-in `slides_*` tools are enough for everything here, and they work on every computer. A library such as python-pptx is fine too when it is installed and a script is the better way, for example to make a slide for each row of a file. You can also use both on the same deck. When you write such a script:
+
+- Use what is there. Check with an import before you plan around it, and do not install anything unless the user agrees. Without it, use the built-in tools.
+- python-pptx cannot copy slides, and setting the text of a shape loses its formatting. Change existing decks with `slides_edit`.
+- End with the built-in tools in any case: they check and draw the file as the user will see it.
+
+If the `slides_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 
@@ -58,6 +64,14 @@ slides_edit {"file": "review.pptx", "output": "review-new.pptx", "operations": [
 - Animations, transitions, video, and sound have their own operations. Add them when the user asks, or when they help to tell the story in steps.
 
 See [references/operations.md](references/operations.md) for an example of every operation.
+
+## Long decks and scripts
+
+Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
+
+- `json_file` in `slides_edit` and `slides_create` is the path of a JSON file with the operations or slides. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.
+- `find` in `slides_read` lists where a text is, also in tables, charts, and speaker notes. `save_to` puts all slides into a new JSON file for a script.
+- `overview: true` in `slides_render` shows up to 96 slides small, 12 on a picture, which shows whether the deck looks like one.
 
 ## Quality
 

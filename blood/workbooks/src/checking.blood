@@ -1,0 +1,242 @@
+/// Looking for what is wrong in a workbook before it goes to somebody.
+namespace workbooks
+
+/// How many cells each kind of finding names. The number of all is there too.
+const MAX_FOUND: u64 = 40
+/// Formulas that are compared with their neighbors. Larger workbooks are checked up to here, and the answer says so.
+const MAX_COMPARED: u64 = 400_000
+
+/// Findings of one kind.
+struct Findings { items: Vec<std.json.Value> = [], total: u64 = 0 }
+
+fn Findings.add(mut f: Findings, cell: str, more: [(str, str)]) {
+    f.total += 1
+    if f.items.len() == MAX_FOUND { return }
+    let o = std.json.object()
+    o.push("cell", string(cell))
+    for (name, text) in more { if !text.is_empty() { o.push(name, string(text)) } }
+    f.items.push(o.finish())
+}
+
+/// Checks a workbook as its file is, and changes nothing. The object has `ok`, the number of `formulas`, and for each kind of problem
+/// that was found a list with its cells:
+/// - `errors`: cells that show an error.
+/// - `outdated`: formulas whose value in the file isn't what they give now. Nothing for those that depend on the time or on chance.
+/// - `not_calculated`: formulas that can't be calculated here, with the reason.
+/// - `unlike_neighbors`: a formula or a number between two formulas that agree with each other and not with it.
+/// - `numbers_as_text`: texts that look like numbers in a column of numbers.
+/// - `rules`: color rules, input rules and names that can't work, as they compare with text in quotation marks or lost their cells.
+///
+/// `count_of` has the numbers of all, when there are more than the lists name.
+pub fn check(opened: OpenBook, clock: Clock) -> std.json.Value {
+    let book: view sheet_model.Workbook = opened.book
+    let (errors, outdated, left, unlike, texts, rules) = (Findings {}, Findings {}, Findings {}, Findings {}, Findings {}, Findings {})
+    let count: u64 = 0
+    let changes_by_itself = false
+    for s in 0..book.sheets.len() {
+        let sheet: view sheet_model.Sheet = book.sheets[s]
+        for place in sheet.rows.iter() {
+            for cell in sheet.rows.row(place).cells {
+                let formula = sheet.rows.formula(cell)
+                if formula is .Some(text) {
+                    count += 1
+                    if !changes_by_itself { changes_by_itself = is_changing(text) }
+                }
+                if cell.error() is .Some(kind) {
+                    errors.add(name_in(sheet, place.number, cell.column()), [("value", kind.name()), ("formula", shown_formula(formula))])
+                }
+            }
+        }
+        unlike_neighbors(sheet, mut unlike)
+        numbers_as_text(sheet, mut texts)
+        dead_rules(sheet, mut rules)
+    }
+    for name in book.names { if has_lost_cells(name.formula) { rules.add(name.name, [("problem", "The name refers to cells that were deleted."), ("formula", "=${name.formula}")]) } }
+    if count > 0 {
+        let again = opened.book.clone()
+        let formulas = sheet_formulas.Formulas.new()
+        let outcome = sheet_formulas.recalculate_all(mut again, clock.moment(book.date1904), mut formulas)
+        for kept in outcome.kept {
+            let sheet: view sheet_model.Sheet = book.sheets[kept.key.sheet.to_u64()]
+            left.add(name_in(sheet, kept.key.row, kept.key.col), [("reason", kept.reason.clone()), ("formula", shown_formula(sheet.formula(kept.key.row, kept.key.col)))])
+        }
+        if !changes_by_itself {
+            for key in outcome.changed {
+                let sheet: view sheet_model.Sheet = book.sheets[key.sheet.to_u64()]
+                let (old, new) = (sheet.value(key.row, key.col), again.sheets[key.sheet.to_u64()].value(key.row, key.col))
+                if is_about(old, new) { continue }
+                outdated.add(name_in(sheet, key.row, key.col), [("in_file", plain_value(old)), ("calculated", plain_value(new)), ("formula", shown_formula(sheet.formula(key.row, key.col)))])
+            }
+        }
+    }
+    let out = std.json.object()
+    let all = errors.total + outdated.total + left.total + unlike.total + texts.total + rules.total
+    out.push("ok", .Bool { value: all == 0 })
+    out.push("formulas", std.json.Value.from_u64(count))
+    if !opened.calculated.is_empty() {
+        out.push("without_saved_value", std.json.Value.from_u64(opened.calculated.len()))
+    }
+    let totals = std.json.object()
+    let is_more = false
+    for (name, found) in [("errors", errors), ("outdated", outdated), ("not_calculated", left), ("unlike_neighbors", unlike), ("numbers_as_text", texts), ("rules", rules)] {
+        if found.total == 0 { continue }
+        if found.total > found.items.len() {
+            totals.push(name, std.json.Value.from_u64(found.total))
+            is_more = true
+        }
+        out.push(name, .List { items: found.items.clone().items })
+    }
+    if is_more { out.push("count_of", totals.finish()) }
+    let notes: Vec<std.json.Value> = []
+    if !opened.calculated.is_empty() {
+        notes.push(string("${opened.calculated.len()} formulas have no value in the file, as when a script wrote them. They were calculated here. Programs that only read values see empty cells until sheet_edit or Excel saves the file."))
+    }
+    if changes_by_itself { notes.push(string("Formulas use the current time or random numbers, so values in the file were not compared with new ones.")) }
+    if count > MAX_COMPARED { notes.push(string("The workbook has very many formulas, so only the first $MAX_COMPARED of each sheet were compared with their neighbors.")) }
+    for note in book.notes { notes.push(string("$note")) }
+    if !notes.is_empty() { out.push("notes", .List { items: notes.items }) }
+    out.finish()
+}
+
+fn name_in(sheet: sheet_model.Sheet, row: u32, col: u32) -> str { "${sheet_formulas.quote_sheet(sheet.name)}!${sheet_model.cell_name(row, col)}" }
+
+fn shown_formula(formula: Option<view str>) -> str { if formula is .Some(text) { "=$text" } else { "" } }
+
+fn plain_value(value: sheet_model.Value) -> str {
+    match value {
+        .Empty => "empty"
+        .Number(n) => sheet_parts.format_number(n)
+        .Text(text) => if text.is_empty() { "\"\"" } else { text.clone() }
+        .Bool(is_on) => if is_on { "TRUE" } else { "FALSE" }
+        .Error(kind) => kind.name()
+    }
+}
+
+/// Whether two values are the same for a person. Programs differ in the last digits, and more where a workbook calculates in circles
+/// and each of them stops when it is close enough.
+fn is_about(a: sheet_model.Value, b: sheet_model.Value) -> bool {
+    if a == b { return true }
+    // A formula that gives an empty text is stored without a value by some programs.
+    if a.is_empty() && b == .Text("") || b.is_empty() && a == .Text("") { return true }
+    let (x, y) = (a.as_number() ?? return false, b.as_number() ?? return false)
+    std.f64.abs(x - y) <= 1e-6 * std.f64.max(1.0, std.f64.max(std.f64.abs(x), std.f64.abs(y)))
+}
+
+/// Whether a formula gives something else another time.
+fn is_changing(formula: str) -> bool {
+    let text = std.text.ascii_upper_str(formula)
+    for name in ["NOW(", "TODAY(", "RAND(", "RANDBETWEEN(", "RANDARRAY("] { if text.contains(name) { return true } }
+    false
+}
+
+fn has_lost_cells(formula: str) -> bool { formula.contains("#REF!") }
+
+/// Whether a formula compares with a text that is itself in quotation marks, such as `"""Late"""`. Somebody put them there twice.
+fn has_quotes_twice(formula: str) -> bool {
+    if !formula.contains("\"\"\"") { return false }
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => return false }
+    for token in tokens {
+        if !(token.tok is .Text) { continue }
+        let text = token.unquoted(formula)
+        if text.len() > 2 && text.starts_with("\"") && text.ends_with("\"") { return true }
+    }
+    false
+}
+
+fn dead_rules(sheet: sheet_model.Sheet, mut out: Findings) {
+    for rule in sheet.conditional {
+        let formulas: Vec<str> = match rule.kind {
+            .CellIs { formulas, .. } => formulas.clone()
+            .Expression(formula) => [formula.clone()]
+            _ => []
+        }
+        let first = if rule.areas.is_empty() { "" } else { "${sheet_formulas.quote_sheet(sheet.name)}!${sheet_model.area_list(rule.areas)}" }
+        for formula in formulas { rule_problem(mut out, first, "color rule", formula) }
+    }
+    for rule in sheet.validations {
+        let first = if rule.areas.is_empty() { "" } else { "${sheet_formulas.quote_sheet(sheet.name)}!${sheet_model.area_list(rule.areas)}" }
+        for formula in [rule.formula1.clone(), rule.formula2.clone()] { if formula is .Some(text) { rule_problem(mut out, first, "input rule", text) } }
+    }
+}
+
+fn rule_problem(mut out: Findings, cells: str, kind: str, formula: str) {
+    let problem = if has_lost_cells(formula) { "The $kind refers to cells that were deleted." }
+        else if has_quotes_twice(formula) { "The $kind compares with text that has quotation marks in it, so it will hardly match a cell." }
+        else { return }
+    out.add(cells, [("problem", problem), ("formula", "=$formula")])
+}
+
+fn place_key(row: u32, col: u32) -> u64 { row.to_u64() * sheet_model.MAX_COLS.to_u64() + col.to_u64() }
+
+/// Finds cells between two formulas that are copies of each other, in a row or in a column, when the cell is no copy of them. It is
+/// fine when it goes on with the cells of the other direction, as a column of totals does.
+fn unlike_neighbors(sheet: sheet_model.Sheet, mut out: Findings) {
+    // Copies of a formula are the same text when all are moved to the first cell.
+    let known: Map<str, u32> = Map.new()
+    let at: Map<u64, u32> = Map.new()
+    let formulas: u64 = 0
+    for place in sheet.rows.iter() {
+        for cell in sheet.rows.row(place).cells {
+            let .Some(formula) = sheet.rows.formula(cell) else { continue }
+            if formulas == MAX_COMPARED { break }
+            formulas += 1
+            let moved = sheet_formulas.wrapping_shift(formula.to_owned(), 0 - place.number.to_i64(), 0 - cell.column().to_i64())
+            let id = known.get_cloned(moved) ?? known.len().to_u32() + 1
+            known.insert(moved, id)
+            at.insert(place_key(place.number, cell.column()), id)
+        }
+    }
+    if formulas < 2 { return }
+    for place in sheet.rows.iter() {
+        for cell in sheet.rows.row(place).cells {
+            let is_formula = cell.has_formula()
+            if !is_formula && cell.number().is_none() { continue }
+            let (row, col) = (place.number, cell.column())
+            let own = at.get_cloned(place_key(row, col)) ?? 0
+            if is_formula && own == 0 { continue }
+            let left = if col > 0 { at.get_cloned(place_key(row, col - 1)) ?? 0 } else { 0 }
+            let right = at.get_cloned(place_key(row, col + 1)) ?? 0
+            let above = if row > 0 { at.get_cloned(place_key(row - 1, col)) ?? 0 } else { 0 }
+            let below = at.get_cloned(place_key(row + 1, col)) ?? 0
+            if own != 0 && (own == left || own == right || own == above || own == below) { continue }
+            let in_row = left != 0 && left == right
+            let in_column = above != 0 && above == below
+            if !in_row && !in_column { continue }
+            let (from_row, from_col) = if in_row { (row, col - 1) } else { (row - 1, col) }
+            let source = sheet.formula(from_row, from_col) ?? continue
+            let expected = sheet_formulas.copy_shift(source.to_owned(), row.to_i64() - from_row.to_i64(), col.to_i64() - from_col.to_i64())
+            let has = if is_formula { shown_formula(sheet.rows.formula(cell)) } else { plain_value(sheet.rows.value(cell)) }
+            out.add(name_in(sheet, row, col), [("has", has), ("neighbors_suggest", "=$expected")])
+        }
+    }
+}
+
+/// Whether a text is a number that somebody would calculate with. Codes such as `007` are none.
+fn is_written_number(text: str) -> bool {
+    let own = text.trim()
+    if own.is_empty() || own.len() > 24 { return false }
+    let digits = own.replace(",", "")
+    if digits.starts_with("$$") || digits.starts_with("-") { digits = digits[1..].clone() }
+    if digits.ends_with("%") { digits = digits[0..digits.len() - 1].clone() }
+    if digits.len() > 1 && digits.starts_with("0") && !digits.starts_with("0.") { return false }
+    let points: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b == '.' { points += 1 } else if b < '0' || b > '9' { return false }
+    }
+    points <= 1 && digits.len() > points
+}
+
+fn numbers_as_text(sheet: sheet_model.Sheet, mut out: Findings) {
+    for place in sheet.rows.iter() {
+        for cell in sheet.rows.row(place).cells {
+            if cell.has_formula() { continue }
+            let .Text(text) = sheet.rows.value(cell) else { continue }
+            if !is_written_number(text) { continue }
+            let (row, col) = (place.number, cell.column())
+            let above = row > 0 && sheet.value(row - 1, col).as_number().is_some()
+            // A header such as 2026 stands above numbers, and has none above itself.
+            if above { out.add(name_in(sheet, row, col), [("text", text)]) }
+        }
+    }
+}

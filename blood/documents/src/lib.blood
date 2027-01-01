@@ -1,7 +1,7 @@
 /// `documents`: Word documents of all formats, for the tools and the app: `.docx`, `.doc`, `.rtf`, `.odt`, XML of Word, and web pages.
 ///
 /// What the tools do with a file has one function each, which takes the bytes and gives the text for the model:
-/// - `doc_read`: [[read_file]]
+/// - `doc_read`: [[read_file]], and [[read_data]] for programs, which gives JSON
 /// - `doc_edit`: [[check_edit_names]] and [[edit_file]]
 /// - `doc_create`: [[create_file]]
 /// - `doc_render`: [[draw_pages]]
@@ -47,6 +47,7 @@
 ///   text, and [[edit_file]] fails with the kind `.Restricted`. A file with a password for changing it is only changed as a copy.
 ///   The restrictions of older files go along to the new one, as far as they can. Rust takes no notice of any of this.
 /// - [[read_file]] lists the fields of a form with their names, values and choices, for the operation `fill_in` of `doc_edit`.
+/// - With the formatting, tables say the colors behind their cells, and paragraphs the one behind them, see [[ReadOptions.fills]].
 /// - The descriptions of the tools also have equations, forms, restrictions, `.fodt`, XML and web pages.
 /// - A signed document can be changed as a copy without its signature, when the caller asks for that. Rust only refuses it.
 /// - Headings are compared in lower case letter by letter, so a capital sigma at the end of a word isn't the final small one.

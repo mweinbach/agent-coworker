@@ -106,9 +106,9 @@ priv fn rules(tools: [inference.ToolDefinition], limits: js_vm.CodeModeLimits, h
     let has_servers = false
     for t in tools { if server_of(t.name).is_some() { has_servers = true } }
     let search = if has_hidden {
-        "Most tools aren't described here. Find them with `await tools.search({ query?, namespace?, limit?, offset?, includeSchema: false })`: each match has `call`, its signature. Leave out includeSchema for the whole inputSchema."
+        "Most tools aren't described here. Find them with `await tools.search({ query?, namespace?, limit?, offset?, includeSchema? })`: each match has `call`, its signature. Use includeSchema: true for the whole inputSchema of a few tools."
     } else {
-        "`await tools.search(query)` finds every tool with its whole inputSchema, also where a signature here only says `object` or leaves something out, and tools that aren't listed."
+        "`await tools.search(query)` finds every tool, also those that aren't listed, each with its signature as `call`. Where a signature only says `object` or leaves something out, `await tools.search({ query, includeSchema: true })` gives the whole inputSchema."
     }
     let out = [
         "Run one async JavaScript or TypeScript function body (no fences) that calls tools as `await tools.<name>(input)` or `tools[\"odd-name\"](input)`, with one object. A call gives JSON or text, and throws if it fails.",

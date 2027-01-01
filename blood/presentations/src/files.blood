@@ -61,6 +61,11 @@ pub struct ReadRequest {
     pub from: Option<u64> = .None
     /// Only lists problems with the layout, on the given slides or on all of them.
     pub check: bool = false
+    /// Only lists where this text is, whatever its case, on the given slides or on all of them: in shapes, tables, charts,
+    /// diagrams, comments and speaker notes.
+    pub find: Option<str> = .None
+    /// Describes every chosen slide, or all of them, however long that gets. For a program or a file.
+    pub whole: bool = false
     pub options: ReadOptions = ReadOptions {}
 }
 
@@ -77,6 +82,10 @@ pub fn read_file(
 
 fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Progress) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
     let out = Fields {}
+    if given(request.find) is .Some(words) {
+        s.put_found(words.trim(), choose(s.all, given(request.slides) ?? "all")?, progress, mut out)?
+        return out.value()
+    }
     let choice = given(request.slides)
     if request.check {
         let chosen = choose(s.all, choice ?? "all")?
@@ -87,7 +96,10 @@ fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Pro
         out.count("slide_count", s.len())
         out.put("slides", list_value([design]))
     } else if choice is .Some(text) {
-        s.put_slides(choose(s.all, text)?, request.options, progress, mut out)?
+        s.put_slides(choose(s.all, text)?, request.options, request.whole, progress, mut out)?
+    } else if request.whole {
+        out.join(s.outline(0, 0)?)
+        s.put_slides(choose(s.all, "all")?, request.options, true, progress, mut out)?
     } else {
         let from = std.num.max(request.from ?? 1, 1) - 1
         out.join(s.outline(from, MAX_OUTLINE_SLIDES)?)
@@ -115,17 +127,84 @@ fn Slides.design_of(mut s: Slides, choice: Option<str>, options: ReadOptions) ->
     if choice is .Some(text) { s.read_design(text.trim(), options)? } else { .None }
 }
 
+/// Places of a text that one answer lists.
+const MAX_FOUND: u64 = 200
+
+/// Lists where a text is.
+fn Slides.put_found(mut s: Slides, words: str, chosen: Vec<u64>, progress: office_files.Progress, mut out: Fields) needs { drawing_fonts.FontFiles } fails { Error } {
+    let wanted = std.text.lower(words)
+    let list: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for index in chosen {
+        look(progress)?
+        let slide = s.read_slide(index, ReadOptions {})?
+        let places: Vec<(str, str)> = []
+        if slide.get_view("shapes") is .Some(shapes) { for i in 0..shapes.len() {
+            if shapes.at_view(i) is .Some(shape) {
+                let id = if shape.get_view("id") is .Some(own) { own.as_str() ?? "" } else { "" }
+                let texts: Vec<str> = []
+                add_texts(shape, 0, mut texts)
+                for text in texts { places.push((id.clone(), text.clone())) }
+            }
+        } }
+        for part in ["notes", "comments"] {
+            let texts: Vec<str> = []
+            if slide.get_view(part) is .Some(own) { add_texts(own, 1, mut texts) }
+            for text in texts { places.push((part.clone(), text.clone())) }
+        }
+        for (place, text) in places {
+            if !std.text.lower(text).contains(wanted) { continue }
+            total += 1
+            if list.len() == MAX_FOUND { continue }
+            let own = Fields {}
+            own.text("slide", s.all[index].id)
+            own.count("position", index + 1)
+            own.text("shape", place)
+            own.text("text", beginning_of(text))
+            list.push(own.value())
+        }
+    }
+    out.count("slide_count", s.len())
+    out.count("total", total)
+    out.put("found", list_value(list))
+    if total > MAX_FOUND { out.text("note", "Only the first $MAX_FOUND places are listed. Pass slides to search a part.") }
+}
+
+fn beginning_of(text: str) -> str {
+    if text.len() <= 400 { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= 400 { break }
+        out.push_char(c)
+    }
+    "$out..."
+}
+
+/// The texts in a description that people see on the slide. `depth` is 0 for a shape itself, whose name they don't.
+fn add_texts(value: std.json.Value, depth: u64, mut out: Vec<str>) {
+    match value {
+        .Str { value: text } => if !text.is_empty() { out.push(text.clone()) }
+        .List { items } => for i in 0..items.len() { add_texts(items[i], depth + 1, mut out) }
+        .Object { keys, values } => for i in 0..keys.len() {
+            if keys[i] == "name" && depth == 0 { continue }
+            if keys[i] is "id" | "type" | "kind" | "placeholder" | "group" | "fill" | "text_color" | "geometry" | "link" | "crop" | "color" | "font" | "date" { continue }
+            add_texts(values[i], depth + 1, mut out)
+        }
+        _ => {}
+    }
+}
+
 /// Describes slides until the answer is long enough.
 fn Slides.put_slides(
-    mut s: Slides, chosen: Vec<u64>, options: ReadOptions, progress: office_files.Progress, mut out: Fields,
+    mut s: Slides, chosen: Vec<u64>, options: ReadOptions, whole: bool, progress: office_files.Progress, mut out: Fields,
 ) needs { drawing_fonts.FontFiles } fails { Error } {
     let list: Vec<std.json.Value> = []
     let length: u64 = 0
-    for i in 0..std.num.min(chosen.len(), MAX_READ_SLIDES) {
+    for i in 0..if whole { chosen.len() } else { std.num.min(chosen.len(), MAX_READ_SLIDES) } {
         look(progress)?
         let slide = s.read_slide(chosen[i], options)?
         length += slide.encode().len()
-        if length > MAX_READ_BYTES && !list.is_empty() { break }
+        if length > MAX_READ_BYTES && !whole && !list.is_empty() { break }
         list.push(slide)
     }
     let done = list.len()
@@ -358,6 +437,8 @@ pub struct DrawRequest {
     pub slides: Option<str> = .None
     /// From 36 to 200.
     pub dpi: f64 = 96.0
+    /// The most slides in one call, for an overview with many small ones.
+    pub most: u64 = MAX_DRAWN_SLIDES
 }
 
 pub struct DrawnSlides {
@@ -370,7 +451,7 @@ pub struct DrawnSlides {
     pub notes: Vec<str>
 }
 
-/// Draws some slides of a file of any format, at most [[MAX_DRAWN_SLIDES]].
+/// Draws some slides of a file of any format, at most [[DrawRequest.most]].
 pub fn draw_slides(
     mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, today: str, progress: office_files.Progress,
 ) -> DrawnSlides needs { drawing_fonts.FontFiles } fails { Error } {
@@ -387,7 +468,7 @@ fn Slides.draw_some(mut s: Slides, request: DrawRequest, progress: office_files.
     let wanted = s.wanted(given(request.slides) ?? "all")?
     if wanted.is_empty() { return DrawnSlides { slides: [], total, notes: [] } }
     let dpi = if request.dpi >= 36.0 { std.f64.min(request.dpi, 200.0) } else { 36.0 }
-    let count = std.num.min(wanted.len(), MAX_DRAWN_SLIDES)
+    let count = std.num.min(wanted.len(), request.most)
     let slides: Vec<DrawnPage> = []
     let notes = slide_files.Remarks.new()
     for note in s.notes { notes.add(note) }

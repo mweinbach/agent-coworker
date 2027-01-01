@@ -196,9 +196,9 @@ test "hostile inputs stay bounded through extraction, selectors, named reads and
             assert (try to_text(bytes.to_vec(), path)).is_err()
         }
         for choice in ["-", "0", "-1", "2-1", "2-3-4", "18446744073709551616", "１", "😀", "3-"] {
-            assert (try by_number(.Some(choice.clone()))).is_err()
+            assert (try by_number(.Some(choice.clone()), MAX_PAGES)).is_err()
         }
-        let max = by_number(.Some("1-18446744073709551615"))?
+        let max = by_number(.Some("1-18446744073709551615"), MAX_PAGES)?
         assert max.first == 0 && max.count == MAX_PAGES
         let _ = call(ctx, "slides_create", r#"{"output":"one.pptx","slides":[{"title":"First"}]}"#)?
         let deck = saved(ctx, "one.pptx")?

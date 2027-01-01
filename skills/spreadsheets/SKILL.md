@@ -5,7 +5,14 @@ description: Use when a spreadsheet is the input or the result. Read, analyze, o
 
 # Spreadsheets
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, openpyxl, or pandas. If the `sheet_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
+The built-in `sheet_*` tools are enough for everything here, and they work on every computer. A Python library such as openpyxl or pandas is fine too when it is installed and a script is the better way, for example for loops over many cells or data that comes from a program. You can also use both on the same file. When you write such a script:
+
+- Use what is there. Check with an import before you plan around it, and do not install anything unless the user agrees. Without it, use the built-in tools.
+- openpyxl stores formulas without their results, so programs that only read values see empty cells until `sheet_edit` or Excel saves the file. `sheet_edit` with `"operations": []` and an `output` does that. Saving with openpyxl also loses slicers, shapes, some pictures and some chart formats of an existing file, so change existing workbooks with `sheet_edit`.
+- In a conditional format of openpyxl, text needs quotation marks inside of the formula, as in `formula=['"Late"']`. In `sheet_edit` it needs none: `"value": "Late"`.
+- End with the built-in tools in any case: they check and draw the file as the user will see it.
+
+If the `sheet_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 
@@ -93,6 +100,16 @@ sheet_render {"file": "budget-may.xlsx", "pages": "1-2"}
 ```
 
 - A range or sheet is drawn with row and column headings. Without either, you see the printed pages.
+
+## Long work and checks
+
+Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
+
+- `json_file` in `sheet_edit` and `sheet_create` is the path of a JSON file with the operations or sheets. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.
+- `as: "json"` in `sheet_read` gives numbers, texts, dates, and formulas as data, and `save_to` puts them into a new JSON file for a script.
+- `check: true` in `sheet_read` looks at the whole workbook: errors, values in the file that are out of date, formulas and numbers unlike their neighbors, numbers stored as text, and color rules that never match. Run it before you hand a workbook over, also when a script made it.
+- `inputs` in `sheet_read` answers a what-if question, such as `{"Inputs!B4": 0.08}`, and saves nothing.
+- `overview: true` in `sheet_render` shows up to 96 pages small, 12 on a picture.
 
 ## Macros
 

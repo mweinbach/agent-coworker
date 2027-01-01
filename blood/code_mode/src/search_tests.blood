@@ -132,7 +132,7 @@ priv fn query_of(json: str) -> Result<ToolQuery, str> fails { std.json.Bad } { T
 test "the arguments of a search" {
     assert query_of("{}")? == .Ok(ToolQuery {})
     assert query_of("null")? == .Ok(ToolQuery {})
-    assert query_of("{\"query\": \" a b \", \"namespace\": \"crm\", \"limit\": 7, \"offset\": 2, \"includeSchema\": false}")? == .Ok(ToolQuery { text: "a b", server: "crm", limit: 7, offset: 2, include_schema: false })
+    assert query_of("{\"query\": \" a b \", \"namespace\": \"crm\", \"limit\": 7, \"offset\": 2, \"includeSchema\": false}")? == .Ok(ToolQuery { text: "a b", server: "crm", limit: 7, offset: 2, include_schema: .Some(false) })
     // Models write null for what they leave out, and ask for more than there is.
     assert query_of("{\"query\": null, \"limit\": null, \"namespace\": null}")? == .Ok(ToolQuery {})
     assert query_of("{\"limit\": 500}")? == .Ok(ToolQuery { limit: MOST_MATCHES })
@@ -167,4 +167,23 @@ test "stems" {
         ("creating", "create"), ("created", "creates"), ("running", "run"), ("billing", "bills"), ("replies", "replied"), ("settings", "setting"), ("files", "file"),
     ] { std.test.assert_eq("${a} and ${b}", stem(a), stem(b)) }
     for (a, b) in [("news", "new"), ("setting", "set"), ("string", "str"), ("status", "statu"), ("process", "proces"), ("analysis", "analysi")] { assert stem(a) != stem(b) }
+}
+
+test "programs get signatures, and long schemas give way to them" {
+    let x = ToolIndex.of(usual_tools())
+    let in_code = x.search_in_code(ToolQuery { text: "read" }, []).answer.encode()
+    assert in_code.contains("\"call\"") && !in_code.contains("inputSchema")
+    assert x.search_in_code(ToolQuery { text: "read", include_schema: .Some(true) }, []).answer.encode().contains("inputSchema")
+    assert x.search(ToolQuery { text: "read" }, []).answer.encode().contains("inputSchema")
+    // Three schemas of 40 KB.
+    let long = loose.object([("type", loose.text("object")), ("description", loose.text(std.text.repeat("x", 40_000)))])
+    let tools: Vec<inference.ToolDefinition> = [inference.ToolDefinition { name: "big_$i", description: "Big", parameters: long.clone() } for i in 0..3]
+    let answer = ToolIndex.of(tools).search(ToolQuery {}, []).answer.encode()
+    assert answer.len() < 50_000 && answer.contains("big_2") && answer.contains("only have their signature")
+}
+
+test "a question of names gives these tools only" {
+    let x = ToolIndex.of(usual_tools())
+    assert x.search(ToolQuery { text: "list_issues" }, []).names == ["mcp__github__list_issues"]
+    assert x.search(ToolQuery { text: "read" }, []).names.len() >= 1
 }

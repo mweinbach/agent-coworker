@@ -1,0 +1,65 @@
+namespace office_tools
+
+fn saying(ctx: tool_core.Context, name: str, args: str) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } {
+    let out = call(ctx, name, args) catch { tool_core.Error { message } => return "failed: $message" }
+    let _ = said(out)
+    // Without the warning, which is a part of its own.
+    if out.parts()[1] is .Text { text } { text.clone() } else { "" }
+}
+
+fn put(ctx: tool_core.Context, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(config.join(ctx.cwd, name), text)? }
+
+test "a script hands over operations in a file, and gets data in one" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("office-data")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local_tools(tmp.path())?
+        put(ctx, "sheets.json", r#"[{"name":"Inputs","values":[["Rate",0.1],["Base",200],["Total","=B1*B2"]]}]"#)?
+        assert saying(ctx, "sheet_create", r#"{"output":"m.xlsx","json_file":"sheets.json"}"#).contains("m.xlsx")
+        put(ctx, "ops.json", r#"{"operations":[{"op":"set","range":"Inputs!B2","value":300}]}"#)?
+        assert saying(ctx, "sheet_edit", r#"{"file":"m.xlsx","in_place":true,"json_file":"ops.json"}"#).contains("30")
+
+        // What a file can't do.
+        put(ctx, "other.json", r#"{"output":"elsewhere.xlsx","operations":[]}"#)?
+        assert saying(ctx, "sheet_edit", r#"{"file":"m.xlsx","in_place":true,"json_file":"other.json"}"#).contains("belongs in the call itself")
+        assert saying(ctx, "sheet_edit", r#"{"file":"m.xlsx","in_place":true,"json_file":"ops.json","operations":[{"op":"set","range":"A1","value":1}]}"#).contains("not in both")
+        put(ctx, "cut.json", r#"[{"op":"set""#)?
+        assert saying(ctx, "sheet_edit", r#"{"file":"m.xlsx","in_place":true,"json_file":"cut.json"}"#).contains("cut off")
+        assert saying(ctx, "sheet_edit", r#"{"file":"m.xlsx","in_place":true}"#).contains("'operations' is required")
+        assert saying(ctx, "sheet_read", r#"{"file":"m.xlsx","json_file":"ops.json"}"#).starts_with("failed: ")
+
+        // Data, what-if and the check.
+        let before = saved(ctx, "m.xlsx")?
+        let data = saying(ctx, "sheet_read", r#"{"file":"m.xlsx","as":"json"}"#)
+        assert data == r#"{"ranges":[{"sheet":"Inputs","range":"A1:B3","values":[["Rate",0.1],["Base",300],["Total",30]],"formulas":{"B3":"=B1*B2"}}]}"#
+        let all = saying(ctx, "sheet_read", r#"{"file":"m.xlsx","inputs":{"Inputs!B1":0.2}}"#)
+        assert all.contains("Nothing was saved") && all.contains("B3") && all.contains("60")
+        let one = saying(ctx, "sheet_read", r#"{"file":"m.xlsx","inputs":{"Inputs!B1":0.2},"range":"Inputs!B3","as":"json"}"#)
+        assert one.contains("[[60]]") && one.contains("Nothing was saved")
+        assert saying(ctx, "sheet_read", r#"{"file":"m.xlsx","check":true}"#) == r#"{"ok":true,"formulas":1}"#
+        assert saying(ctx, "sheet_read", r#"{"file":"m.xlsx","save_to":"cells.json"}"#).contains("cells.json")
+        assert std.bytes.to_str(saved(ctx, "cells.json")?)? == data
+        assert saying(ctx, "sheet_read", r#"{"file":"m.xlsx","save_to":"cells.txt"}"#).contains("must end in .json")
+        assert saved(ctx, "m.xlsx")? == before
+
+        put(ctx, "blocks.json", r#"[{"type":"heading","text":"Goals","level":2},{"type":"paragraph","text":"Grow."}]"#)?
+        assert saying(ctx, "doc_create", r#"{"output":"d.docx","json_file":"blocks.json"}"#).contains("d.docx")
+        let words = saying(ctx, "doc_read", r#"{"file":"d.docx","as":"json"}"#)
+        assert words.starts_with("{") && words.contains("\"text\":\"Goals\"") && words.contains("\"text\":\"Grow.\"")
+        put(ctx, "slides.json", r#"{"slides":[{"title":"First"},{"title":"Second"},{"title":"Third"}]}"#)?
+        assert saying(ctx, "slides_create", r#"{"output":"s.pptx","json_file":"slides.json"}"#).contains("s.pptx")
+
+        assert saying(ctx, "slides_read", r#"{"file":"s.pptx","save_to":"deck.json"}"#).contains("the slides")
+        assert std.json.Value.parse(std.bytes.to_str(saved(ctx, "deck.json")?)?)?.get("slides")?.len() == 3
+        assert saying(ctx, "slides_read", r#"{"file":"s.pptx","find":"second"}"#).contains(r#""total":1"#)
+
+        // Three small slides share one picture.
+        let out = call(ctx, "slides_render", r#"{"file":"s.pptx","overview":true}"#)?
+        let pictures: u64 = 0
+        for part in out.parts() { if part is .Media { .. } { pictures += 1 } }
+        let told = said(out)
+        assert told.contains("Slide 1") && told.contains("with 3 in a row")
+        assert pictures == 1
+    }
+}

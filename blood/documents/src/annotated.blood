@@ -17,6 +17,8 @@ pub enum Part {
 pub struct ReadOptions {
     /// Shows the formatting of runs and paragraphs, and the ids of paragraphs in cells.
     pub formatting: bool = false
+    /// With the formatting, also the colors behind cells and paragraphs.
+    pub fills: bool = true
     pub comments: bool = false
     pub changes: bool = false
     /// Most bytes to give, but at least 1000.
@@ -145,7 +147,7 @@ priv fn push_length(mut out: Vec<str>, name: str, value: Option<f64>) {
     if value is .Some(v) { if std.f64.abs(v) > 0.01 { out.push("$name ${exact(v)} pt") } }
 }
 
-priv fn describe_para(para: doc_files.Para) -> str {
+priv fn describe_para(para: doc_files.Para, options: ReadOptions) -> str {
     let p = para.props
     let out: Vec<str> = []
     if p.justify is .Some(justify) { out.push("align ${justify.name()}") }
@@ -157,6 +159,7 @@ priv fn describe_para(para: doc_files.Para) -> str {
     if p.keep_next == .Some(true) { out.push("keep with next") }
     if p.keep_lines == .Some(true) { out.push("keep together") }
     if p.page_break_before == .Some(true) { out.push("page break before") }
+    if options.fills { if p.fill is .Some(ink) { if ink is .Color(c) { out.push("shading ${doc_files.color_hex(c)}") } } }
     let mark = para.mark()
     if mark.font is .Some(font) { out.push("font $font") }
     if mark.size is .Some(size) { out.push("${exact(size)} pt") }
@@ -180,7 +183,7 @@ priv fn Writer.para(w: Writer, mut out: str, para: doc_files.Para, prefix: str, 
 }
 
 priv fn Writer.formatting(w: Writer, mut out: str, para: doc_files.Para, indent: str) {
-    let look = describe_para(para)
+    let look = describe_para(para, w.options)
     if !look.is_empty() { out.push("$indent    paragraph: $look\n") }
     let base = w.docx.formats.paragraph(doc_files.ParaProps { style: para.props.style.clone() }, .None).run
     // How many characters are before this many bytes.
@@ -232,6 +235,8 @@ priv fn Writer.table(w: Writer, mut out: str, table: doc_files.Table, prefix: st
         }
         out.push("\n")
         if w.options.formatting {
+            let fills = if w.options.fills { describe_fills(row.cells) } else { "" }
+            if !fills.is_empty() { out.push("      r${r + 1} fills: $fills\n") }
             for cell in row.cells {
                 if cell.rows == 0 { continue }
                 let place = "      r${r + 1} c${cell.column + 1} "
@@ -244,6 +249,21 @@ priv fn Writer.table(w: Writer, mut out: str, table: doc_files.Table, prefix: st
             for cell in row.cells { doc_layout.each_para(cell.blocks) { p => w.extras(mut out, p.id, "  ") } }
         }
     }
+}
+
+/// The colors of the cells of a row, such as `c1-3 1F3864, c5 FFF2CC`. They can come from the cell or from the style of the table.
+priv fn describe_fills(cells: [doc_files.Cell]) -> str {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < cells.len {
+        let first = at
+        at += 1
+        let .Some(color) = cells[first].fill else { continue }
+        while at < cells.len && cells[at].fill == .Some(color) { at += 1 }
+        let (from, to) = (cells[first].column + 1, cells[at - 1].column + std.num.max(cells[at - 1].span, 1))
+        out.push("c$from${if to > from { "-$to" } else { "" }} ${doc_files.color_hex(color)}")
+    }
+    std.text.join(out, ", ")
 }
 
 /// The lines of a block. They end early once there are more than [[Writer.most]] bytes.

@@ -8,6 +8,9 @@ pub const MOST_MATCHES: u64 = 50
 /// Of a longer question only the beginning counts.
 priv const MOST_QUERY_WORDS: u64 = 40
 
+/// Schemas in one answer, in bytes. What comes after them has only its signature.
+priv const MOST_SCHEMA_BYTES: u64 = 60_000
+
 /// What to search for, as `tools.search` in a program and the tool `toolSearch` take it.
 @derive(Eq, Show)
 pub struct ToolQuery {
@@ -17,7 +20,8 @@ pub struct ToolQuery {
     pub server: str = "",
     pub limit: u64 = USUAL_MATCHES,
     pub offset: u64 = 0,
-    pub include_schema: bool = true,
+    /// Whether each tool comes with its whole input schema. If it doesn't say, `toolSearch` gives them, and a program gets signatures.
+    pub include_schema: Option<bool> = .None,
 }
 
 /// Reads the arguments of a search. What the model gets to read if they are wrong is in `Err`.
@@ -42,7 +46,7 @@ pub fn ToolQuery.of(args: std.json.Value) -> Result<ToolQuery, str> {
     }
     if loose.value_at(args, "includeSchema") is .Some(v) {
         let .Some(on) = v.as_bool() else { return .Err("includeSchema has to be true or false.") }
-        q.include_schema = on
+        q.include_schema = .Some(on)
     }
     .Ok(q)
 }
@@ -214,14 +218,24 @@ priv fn ToolIndex.matches(x: ToolIndex, q: ToolQuery, errors: [ServerError], is_
     let to = std.num.min(from + q.limit, found.len())
     let names: Vec<str> = []
     let tools: Vec<std.json.Value> = []
+    let wants_schemas = q.include_schema ?? !is_for_code
+    let (used, is_short): (u64, bool) = (0, false)
     for i in from..to {
         let t = x.tools[found[i]].clone()
         names.push(t.name.clone())
         let o = std.json.object()
         o.push("name", loose.text(t.name))
         o.push("description", loose.text(t.description))
-        if q.include_schema { o.push("inputSchema", t.parameters) }
-        if is_for_code { o.push("call", loose.text(signature(t))) }
+        let has_schema = wants_schemas
+        if wants_schemas {
+            used += t.parameters.encode().len()
+            if used > MOST_SCHEMA_BYTES && i > from {
+                has_schema = false
+                is_short = true
+            }
+        }
+        if has_schema { o.push("inputSchema", t.parameters) }
+        if is_for_code || (wants_schemas && !has_schema) { o.push("call", loose.text(signature(t))) }
         tools.push(o.finish())
     }
     let answer = std.json.object()
@@ -230,6 +244,7 @@ priv fn ToolIndex.matches(x: ToolIndex, q: ToolQuery, errors: [ServerError], is_
     answer.push("offset", std.json.Value.from_u64(q.offset))
     answer.push("limit", std.json.Value.from_u64(q.limit))
     if to < found.len() { answer.push("nextOffset", std.json.Value.from_u64(q.offset + names.len())) }
+    if is_short { answer.push("note", loose.text("The schemas are long, so some tools only have their signature, as call. Search for one by its name to see its inputSchema.")) }
     if errors.len() > 0 { answer.push("errors", loose.list([loose.object([("server", loose.text(e.server)), ("error", loose.text(e.error))]) for e in errors])) }
     ToolMatches { answer: answer.finish(), names }
 }
@@ -241,6 +256,9 @@ fn ToolIndex.ranked(x: ToolIndex, q: ToolQuery) -> Vec<u64> {
     if text == "" || text == "*" { return [i for i in 0..x.tools.len() if in_scope[i]] }
     let scores = x.scores(text, in_scope)
     x.add_named(text, in_scope, mut scores)
+    // A question of nothing but names is about these tools, and others with the same words would only hide them.
+    let named: Vec<Score> = [s for s in scores if s.named > 0]
+    if is_all_names(text) && !named.is_empty() { scores = named }
     let found: Vec<Score> = [s for s in scores if s.points > 0 || s.named > 0]
     found.sort_by { a, b => better(a, b) }
     [s.tool for s in found]
@@ -360,14 +378,23 @@ priv fn query_words(text: str) -> Vec<Word> {
     if kept.is_empty() { all } else { kept }
 }
 
-/// Marks the tools that the question names. It has to consist of names only: in "read pdf", `read` is just a word.
-priv fn ToolIndex.add_named(x: ToolIndex, text: str, in_scope: [bool], mut scores: Vec<Score>) {
+/// The names that a question consists of, if it does.
+priv fn names_in(text: str) -> Vec<str> {
     let names: Vec<str> = []
     for piece in std.text.lower(text).replace(",", " ").split(" ") {
         let name = piece.trim()
         if name.starts_with("tools.") { name = name[6..name.len()].clone() }
         if name != "" { names.push(name) }
     }
+    names
+}
+
+/// Whether each word of the question looks like a name such as `doc_read`. Others may be just words.
+priv fn is_all_names(text: str) -> bool { names_in(text).all { name => words_of(name).len() > 1 } }
+
+/// Marks the tools that the question names. It has to consist of names only: in "read pdf", `read` is just a word.
+priv fn ToolIndex.add_named(x: ToolIndex, text: str, in_scope: [bool], mut scores: Vec<Score>) {
+    let names = names_in(text)
     if names.len() > MOST_MATCHES { return }
     let named: Vec<u64> = [0u64 for _i in 0..x.tools.len()]
     let found: Vec<bool> = [false for _i in 0..names.len()]

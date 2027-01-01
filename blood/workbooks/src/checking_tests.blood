@@ -1,0 +1,68 @@
+namespace workbooks
+
+fn checked(file: [u8]) -> std.json.Value fails { Error } {
+    let clock = Clock { seconds: 1_800_000_000 }
+    check(open(file.to_vec(), "book.xlsx", clock, office_files.Progress.new())?, clock)
+}
+
+fn made(operations: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error, sheet_edit.Error, sheet_files.Error, std.json.Bad } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let ops = sheet_edit.parse_ops(std.json.Value.parse(operations)?)?
+    edit_file(sheet_files.blank_xlsx(["Data", "My Plan"])?, "a.xlsx", "b.xlsx", ops, .None, Permission {}, Clock {}, office_files.Progress.new(), mut fonts)?.bytes
+}
+
+/// What is at a path such as `blocks/0/type`.
+fn part_at(value: std.json.Value, path: str) -> std.json.Value {
+    let own = value.clone()
+    for step in path.split("/") {
+        let c = step.byte(0)
+        if c >= '0' && c <= '9' {
+            let next = own.at_view((c - '0').to_u64()) ?? .Null
+            own = next.to_owned()
+        } else {
+            let next = own.get_view(step) ?? .Null
+            own = next.to_owned()
+        }
+    }
+    own
+}
+
+test "a check finds errors, odd formulas, numbers as text and dead rules" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let good = made(r##"[{"op":"set","range":"Data!A1","values":[["x","y","z"],[1,2,3],["=A2*2","=B2*2","=C2*2"],["=SUM(A2:A3)","=SUM(B2:B3)","=SUM(C2:C3)"]]},{"op":"conditional_format","range":"Data!A2:C2","rule":{"type":"cell","operator":"=","value":"Late"},"format":{"bold":true}}]"##)?
+        let fine = checked(good)?
+        assert part_at(fine, "ok").as_bool() == .Some(true) && part_at(fine, "formulas").as_u64() == .Some(6)
+        let bad = made(r##"[{"op":"set","range":"'My Plan'!A1","values":[[1,2,3,"=1/0"],["=A1*2",7,"=C1*2",""],["=A1+1","=B1+5","=C1+1",""],[5,"","",""],["6","","",""]]},{"op":"conditional_format","range":"Data!A2:C2","rule":{"type":"formula","formula":"=A2=\"\"\"Late\"\"\""},"format":{"bold":true}}]"##)?
+        let found = checked(bad)?
+        assert part_at(found, "ok").as_bool() == .Some(false)
+        assert part_at(found, "errors").encode() == "[{\"cell\":\"'My Plan'!D1\",\"value\":\"#DIV/0!\",\"formula\":\"=1/0\"}]"
+        assert part_at(found, "unlike_neighbors").encode() == "[{\"cell\":\"'My Plan'!B2\",\"has\":\"7\",\"neighbors_suggest\":\"=B1*2\"},{\"cell\":\"'My Plan'!B3\",\"has\":\"=B1+5\",\"neighbors_suggest\":\"=B1+1\"}]"
+        assert part_at(found, "numbers_as_text").encode() == "[{\"cell\":\"'My Plan'!A5\",\"text\":\"6\"}]"
+        assert part_at(found, "rules").len() == 1 && part_at(found, "outdated").is_null()
+    }
+}
+
+test "what looks like a number is one that people calculate with" {
+    for text in ["6", " 1,200.50 ", "-3", "$$5", "12%", "0.5", "0"] { assert is_written_number(text) }
+    for text in ["", "007", "1.2.3", "12a", "-", ".", "2026-01-31", "$$"] { assert !is_written_number(text) }
+}
+
+test "cells as data keep their types, dates and formulas" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let file = made(r##"[{"op":"set","range":"Data!B2","values":[["Day",true,1.5],["2026-01-31","=D2*2",null],["2026-01-31 08:30","=1/0","a\nb"]]}]"##)?
+        let book = read(file, "a.xlsx", Clock {}, office_files.Progress.new())?
+        let all = data(book, Question {}, [], 100_000)?
+        let first = part_at(all, "ranges/0")
+        assert part_at(first, "range").as_str() == .Some("B2:D4")
+        assert part_at(first, "values").encode() == r##"[["Day",true,1.5],["2026-01-31",3,null],["2026-01-31T08:30:00","#DIV/0!","a\nb"]]"##
+        assert part_at(first, "formulas").encode() == r##"{"C3":"=D2*2","C4":"=1/0"}"##
+        assert part_at(all, "ranges/1").encode() == r##"{"sheet":"My Plan","values":[]}"##
+        // The values start at the first cell that was asked for, and what has no room is named.
+        let part = part_at(data(book, Question { range: .Some("Data!A:C"), show: .Raw }, [], 40)?, "ranges/0").encode()
+        assert part.contains(r##""range":"A1:C2","values":[[null,null,null],[null,"Day",true]]"##) && part.contains(r##""rest":"Data!A3:C4""##)
+        let raw = data(book, Question { show: .Raw }, ["Data!B3"], 1000)?.encode()
+        assert raw.contains("\"values\":[[46053]]")
+        let written = data(book, Question { show: .Formulas }, ["Data!C3"], 1000)?.encode()
+        assert written.contains("\"values\":[[\"=D2*2\"]]") && !written.contains("\"formulas\"")
+    }
+}

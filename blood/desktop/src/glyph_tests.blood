@@ -182,7 +182,8 @@ test "the logo in the transcript of a helper pops too, and stands still when mot
         assert a.w.rect_of(in_window("pop-helper").child("glyph")).is_some()
         s.pages.options.still = true
         for h in mut s.helper { h.running = "helper-run" }
-        let _ = s.tend_glyph(a.w,20_000)
+        assert s.tend_glyph(a.w,20_000) && s.helper[0].is_still()
+        assert !s.tend_glyph(a.w,20_016)
         assert !s.glyph.moves && s.helper[0].logo_at_work() is .Rest && s.helper[0].glyph.pop == 0
     }
 }

@@ -61,6 +61,16 @@ fn fold_mark(mut v: ui.View<Msg>, p: Paint, key: str, open: bool, size: f32, ink
     v.decorative()
 }
 
+/// The open circle of something at work, like the icon `loader-circle`. The window turns it on every frame, without another
+/// `draw`, and all of them stand at the same angle. With reduced motion it rests.
+fn wheel(s: State, mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    let drift: ui.canvas.Drift = if s.is_still() { .Still } else { .Spin { rad_per_s: 6.0 } }
+    v.canvas_static(key,ui.Size { w: size, h: size }) { mut c =>
+        c.arc(ui.canvas.Pt.new(size/2.0,size/2.0),size*0.375,0.0,5.03,ui.canvas.StrokeStyle { width: std.num.max(1.25,size*0.079), ink, caps: ui.CAP_ROUND, drift })
+    }
+    v.decorative()
+}
+
 /// The widths of the columns at this moment. [[State.frame]] has those at rest.
 @derive(Copy)
 struct Shown { side: f32, side_full: f32, rail: f32, rail_full: f32, page: f32 }

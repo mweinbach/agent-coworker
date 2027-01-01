@@ -30,7 +30,7 @@ pub struct AwsProfileSet {
     priv sso_sessions: Map<str, Map<str, str>>,
 }
 
-pub impl std.Show for AwsProfileSet {
+impl std.Show for AwsProfileSet {
     fn show(ps: AwsProfileSet, mut s: str) {
         s.push("AwsProfileSet { profiles: [")
         let pkeys = ps.profiles.keys_view()

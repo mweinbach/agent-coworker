@@ -35,7 +35,7 @@ priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys
 fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }
 
 test "background worker runs a child on the real harness and a loopback-only provider, persists its answer and releases the slot" {
-    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+    provide { std.sys.Host,std.tasks.PoolTasks,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("job-runs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())

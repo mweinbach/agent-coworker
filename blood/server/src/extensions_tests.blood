@@ -18,7 +18,7 @@ fn ext_reply(home: harness.Home, method: str, params: str) -> protocol.Reply nee
 }
 
 test "MCP settings round trip without starting the program and reject a foreign workspace" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-mcp-routes")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -49,7 +49,7 @@ fn sample_skill(name: str, desc: str) -> str {
 }
 
 test "workspace skill discovery, content, shadowing, installation ids and improvement status are coherent" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("extension-skills")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -75,7 +75,7 @@ test "workspace skill discovery, content, shadowing, installation ids and improv
 }
 
 test "skill toggles preserve both contents and identity and deletion reveals the next layer" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-toggle-skill")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -104,7 +104,7 @@ test "skill toggles preserve both contents and identity and deletion reveals the
 }
 
 test "empty external catalogs stay within the explicit home and report invalid frontmatter" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-import-list")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -125,7 +125,7 @@ test "empty external catalogs stay within the explicit home and report invalid f
 }
 
 test "skill preview, install, check, update and copy share a bounded source snapshot and identity" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("ext-install-skill")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -168,7 +168,7 @@ test "skill preview, install, check, update and copy share a bounded source snap
 }
 
 test "skill import resolves a discovered source again and never uses arbitrary home files" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-import-skill")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -193,7 +193,7 @@ test "skill import resolves a discovered source again and never uses arbitrary h
 }
 
 test "plugin details and switches affect skills and MCP snapshots together" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-plugin-edit")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -225,7 +225,7 @@ test "plugin details and switches affect skills and MCP snapshots together" {
 }
 
 test "plugin lifecycle validates through preview, reads staged metadata, and detects local version changes" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-plugin-local")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -252,7 +252,7 @@ test "plugin lifecycle validates through preview, reads staged metadata, and det
 }
 
 test "Claude bundles convert into the target alone and are not imported with forged conversion flags" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-plugin-external")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -279,7 +279,7 @@ test "Claude bundles convert into the target alone and are not imported with for
 }
 
 test "marketplace registry round trips legacy user entries and never rewrites malformed data on a failed edit" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-marketplace")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -309,7 +309,7 @@ test "marketplace registry round trips legacy user entries and never rewrites ma
 }
 
 test "catalog snapshots expose detail and filter installed entries without outbound I/O" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-marketplace-src")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -337,7 +337,7 @@ test "catalog snapshots expose detail and filter installed entries without outbo
 }
 
 test "MCP live validation refuses an untrusted workspace program before considering transport" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tool_files.FileSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("ext-mcp-validation")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -363,7 +363,7 @@ test "MCP live validation refuses an untrusted workspace program before consider
 }
 
 test "untrusted input cannot select an external source, traverse an installation id, or delete an unrelated folder" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-owned")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -387,7 +387,7 @@ test "untrusted input cannot select an external source, traverse an installation
 }
 
 test "extension operations ignore directory links and reject linked data and stale import sources" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -421,7 +421,7 @@ test "extension operations ignore directory links and reject linked data and sta
 }
 
 test "an extension fixture does not bypass method validation or scope checks and unknown RPCs fall through" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-switch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -442,7 +442,7 @@ test "an extension fixture does not bypass method validation or scope checks and
 }
 
 test "installing a skill that is switched off replaces that copy" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-install-off")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -462,7 +462,7 @@ test "installing a skill that is switched off replaces that copy" {
 }
 
 test "the list says why connectors of a workspace do not start" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-mcp-trust")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?

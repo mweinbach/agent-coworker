@@ -19,7 +19,7 @@ test "slash prompt interpolation is literal, positional and bounded" {
 }
 
 test "command discovery is thread scoped and excludes program sources, project templates and names with paths" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let temp = std.r#test.TempDir.with_prefix("harness-command")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let h = settings_fixture(temp.path())?
@@ -76,7 +76,7 @@ test "command discovery is thread scoped and excludes program sources, project t
 }
 
 test "a command shows as it was typed, and a skill runs by its name with a reference" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let temp = std.r#test.TempDir.with_prefix("harness-skill-command")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let h = settings_fixture(temp.path())?

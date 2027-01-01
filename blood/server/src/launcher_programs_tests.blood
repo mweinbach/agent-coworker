@@ -84,7 +84,7 @@ priv fn launched_fixture(path: str, selected: [protocol.ProviderId], script: str
 
 test "startup wires installed commands without a probe, login, download or inherited environment" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("launcher-profile")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -126,7 +126,7 @@ test "startup wires installed commands without a probe, login, download or inher
 
 test "only an explicit request starts the selected Codex app server with Cowork's own profile" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
             let tmp = std.r#test.TempDir.with_prefix("launcher-codex")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -151,7 +151,7 @@ printf yes > "$HOME/started"
 
 test "startup-selected Claude Code can answer a turn with its own private profile" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+    provide { std.sys.Host, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("launcher-turn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let fake = r#"

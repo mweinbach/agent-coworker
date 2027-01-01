@@ -34,22 +34,22 @@ priv fn context_of(move messages: Vec<Message>) -> RequestContext {
     RequestContext { provider: "openai", model: "gpt", system_prompt: "Be \"brief\".\n", tools: [], messages, options: Map.new() }
 }
 
-priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } } }
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } } }
 
 priv fn map_of(text: str) -> Map<str, std.json.Value> { config_core.object_of(parsed(text)) ?? Map.new() }
 
-priv fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound { .. } => std.json.Value.Null } }
+fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound { .. } => std.json.Value.Null } }
 
-priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+fn elements(v: std.json.Value) -> Vec<std.json.Value> {
     let std.json.Value.List { items } = v else { return [] }
     [items[i].clone() for i in 0..items.len()]
 }
 
 @derive(Copy)
-priv enum Fill { Everything, Required }
+enum Fill { Everything, Required }
 
 /// A value that fits `schema`. `pick` chooses among alternatives, so enough picks cover them all.
-priv fn sample(schema: std.json.Value, fill: Fill, pick: u64) -> std.json.Value {
+fn sample(schema: std.json.Value, fill: Fill, pick: u64) -> std.json.Value {
     if schema.get_view("const") is .Some(always) { return always.to_owned() }
     let options = elements(member(schema, "anyOf"))
     if !options.is_empty() { return sample(options[pick % options.len()], fill, pick / options.len()) }
@@ -119,9 +119,9 @@ test "fingerprints cover the whole context" {
     assert messages_fingerprint("codex", c.messages, true) == sha256_hex(reference_text(plain))
 }
 
-priv fn raw_number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+fn raw_number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
 
-priv fn carrying(v: std.json.Value) -> Message {
+fn carrying(v: std.json.Value) -> Message {
     let args: Map<str, std.json.Value> = Map.new()
     args.insert("v", v.clone())
     Message { id: "m", role: .Assistant, content: [.ToolCall { id: "c", name: "t", arguments: args }], created_at: "" }
@@ -142,7 +142,7 @@ test "fingerprints keep odd numbers, repeated keys and wide objects as before" {
     check_canonical(c)
 }
 
-priv fn nested(levels: u64) -> std.json.Value {
+fn nested(levels: u64) -> std.json.Value {
     let v = parsed(r#"{"b":1,"a":2,"b":3}"#)
     for i in 0..levels {
         if i % 2 == 0 {

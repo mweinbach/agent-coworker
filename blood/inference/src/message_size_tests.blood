@@ -1,0 +1,62 @@
+namespace inference
+
+priv fn check_size(m: Message) {
+    let written = wire.encode<Message>(m)
+    let counted = m.encoded_len()
+    if counted != written.len() { dbg("counted ${counted}, written ${written.len()}: ${written}") }
+    assert counted == written.len()
+    assert m.max_encoded_len() >= written.len()
+}
+
+test "the size of a message counts every field as its JSON encoding writes it" {
+    let schema = wire.schema<Message>()
+    for pick in 0..12 {
+        check_size(wire.decode<Message>(sample(schema, .Everything, pick))?)
+        check_size(wire.decode<Message>(sample(schema, .Required, pick))?)
+    }
+    check_size(Message { id: "", role: .User, content: [], created_at: "" })
+    check_size(Message { id: "", role: .Tool, content: [.ToolResult { tool_call_id: "" }, .ToolCall { id: "", name: "" }], created_at: "" })
+}
+
+test "the size of a message counts each provider field on its own" {
+    let schema = wire.schema<ProviderMeta>()
+    let std.json.Value.Object { keys, values } = sample(schema, .Everything, 0) else { assert false; return }
+    assert keys.len() >= 12
+    for i in 0..keys.len() {
+        let one = std.json.object()
+        one.push(keys[i], values[i])
+        let meta = wire.decode<ProviderMeta>(one.finish())?
+        check_size(Message { id: "m", role: .Assistant, content: [.Text { text: "t", provider_meta: meta.clone() }], provider_meta: meta, created_at: "" })
+    }
+}
+
+test "the size of a message covers escapes, long numbers, odd numbers and deep JSON" {
+    let every = ""
+    for c in 0..128 { every.push_char(std.text.Char(c.to_u32())) }
+    every.push("\u{85}\u{2028}😀")
+    let o = std.json.object()
+    o.push(every, text_value(every))
+    let odd: Vec<std.json.Value> = [raw_number(t) for t in ["0", "10", "007", "-0", "1.50", "2E+3", "", "abc", " 1", "1 ", "[1, 2]", "12345678901234567890123"]]
+    odd.push(o.finish())
+    odd.push(parsed(r#"{"b":1,"a":2,"b":3,"c":[],"d":{}}"#))
+    let uneven = std.json.object()
+    uneven.keys.push("a")
+    uneven.keys.push("b")
+    uneven.values.push(.Null)
+    odd.push(std.json.Value.Object { keys: uneven.keys, values: uneven.values })
+    for v in odd { check_size(carrying(v)) }
+    let all = list_value(odd)
+    let m = carrying(all)
+    m.id = every.clone()
+    m.provider_meta.extra.insert(every.clone(), all.clone())
+    m.provider_meta.openai_reasoning_item = .Some(all.clone())
+    let cited: Vec<Citation> = [Citation { url: every.clone(), start_index: .Some(n), end_index: .Some(n / 3) } for n in [0u64, 9, 10, 99, 100, 123_456, std.u64.MAX]]
+    m.content.push(.Text { text: every.clone(), citations: cited })
+    m.content.push(.ToolResult { tool_call_id: "c", structured_meta: .Some(all), is_error: true })
+    check_size(m)
+    for levels in [120u64, 127, 128, 129, 300] {
+        let deep = carrying(nested(levels))
+        deep.provider_meta.extra.insert("deep", nested(levels))
+        check_size(deep)
+    }
+}

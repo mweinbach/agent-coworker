@@ -1,0 +1,302 @@
+/// How many bytes `wire.encode<Message>(m)` has, counted without writing them.
+///
+/// The counts follow the `wire.Json` attributes in `messages.blood`. Each names every field, so a new field doesn't
+/// compile until it is counted here too.
+namespace inference
+
+/// JSON writes at most six bytes for one byte of text, as in `\u0001`.
+priv const MOST_PER_BYTE: u64 = 6
+
+/// How the text inside strings is counted.
+@derive(Copy)
+priv enum Count { Exact, Most }
+
+@derive(Copy)
+priv struct Tally {
+    how: Count,
+    bytes: u64 = 0,
+}
+
+/// `wire.encode<Message>(m).len()`.
+pub fn Message.encoded_len(m: Message) -> u64 {
+    let t = Tally { how: .Exact }
+    t.message(m)
+    t.bytes
+}
+
+/// At least [[Message.encoded_len]], without looking into the text of strings.
+pub fn Message.max_encoded_len(m: Message) -> u64 {
+    let t = Tally { how: .Most }
+    t.message(m)
+    t.bytes
+}
+
+// Any JSON.
+
+priv fn Tally.text(mut t: Tally, s: str) {
+    match t.how {
+        .Exact => t.bytes += std.json.str_encoded_len(s)
+        .Most => t.bytes += 2 + MOST_PER_BYTE * s.len()
+    }
+}
+
+/// A word that has no characters to escape.
+priv fn Tally.word(mut t: Tally, s: str) { t.bytes += 2 + s.len() }
+
+priv fn Tally.flag(mut t: Tally, on: bool) { t.bytes += if on { 4 } else { 5 } }
+
+/// The brackets of an object that has a field. [[Tally.field]] counts a comma for each.
+priv fn Tally.object(mut t: Tally) { t.bytes += 1 }
+
+/// The brackets and commas of a list or an object with `n` entries.
+priv fn Tally.entries(mut t: Tally, n: u64) { t.bytes += if n == 0 { 2 } else { 1 + n } }
+
+/// `name` has no characters to escape.
+priv fn Tally.field(mut t: Tally, name: str) { t.bytes += name.len() + 4 }
+
+priv fn Tally.word_field(mut t: Tally, name: str, word: str) {
+    t.field(name)
+    t.word(word)
+}
+
+priv fn Tally.text_field(mut t: Tally, name: str, text: str) {
+    t.field(name)
+    t.text(text)
+}
+
+priv fn Tally.flag_field(mut t: Tally, name: str, on: bool) {
+    t.field(name)
+    t.flag(on)
+}
+
+priv fn Tally.maybe_text(mut t: Tally, name: str, text: Option<str>) {
+    if text is .Some(s) { t.text_field(name, s) }
+}
+
+priv fn Tally.maybe_count(mut t: Tally, name: str, count: Option<u64>) {
+    if count is .Some(n) {
+        t.field(name)
+        t.bytes += 1
+        let rest = n / 10
+        while rest > 0 {
+            t.bytes += 1
+            rest /= 10
+        }
+    }
+}
+
+priv fn Tally.maybe_value(mut t: Tally, name: str, v: Option<std.json.Value>) {
+    if v is .Some(x) {
+        t.field(name)
+        t.value(x)
+    }
+}
+
+priv fn Tally.value(mut t: Tally, v: std.json.Value) {
+    match v {
+        .Null => t.bytes += 4
+        .Bool { value } => t.flag(value)
+        // What isn't a number is written as `null`.
+        .Number { value } => match t.how {
+            .Most => t.bytes += std.num.max(4, value.text.len())
+            .Exact => t.bytes += if is_plain_whole(value.text) { value.text.len() } else { v.encode().len() }
+        }
+        .Str { value } => t.text(value)
+        .List { items } => {
+            t.entries(items.len())
+            for i in 0..items.len() { t.value(items[i]) }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            t.members(keys.slice(0, n), values.slice(0, n))
+        }
+    }
+}
+
+priv fn Tally.members(mut t: Tally, keys: [str], values: [std.json.Value]) {
+    t.entries(keys.len())
+    for i in 0..keys.len() {
+        t.text(keys[i])
+        t.bytes += 1
+        t.value(values[i])
+    }
+}
+
+priv fn Tally.map_field(mut t: Tally, name: str, m: Map<str, std.json.Value>) {
+    t.field(name)
+    t.members(m.keys_view(), m.values_view())
+}
+
+/// Left out while empty.
+priv fn Tally.filled_map(mut t: Tally, name: str, m: Map<str, std.json.Value>) {
+    if !m.is_empty() { t.map_field(name, m) }
+}
+
+// Messages.
+
+priv fn Tally.message(mut t: Tally, m: Message) {
+    let Message { id, role, content, phase, provider, api, model, stop_reason, provider_meta, created_at } = m
+    t.object()
+    t.text_field("id", id)
+    t.word_field("role", match role {
+        .System => "system"
+        .Developer => "developer"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    })
+    t.field("content")
+    t.entries(content.len())
+    for b in content { t.block(b) }
+    if phase is .Some(p) { t.word_field("phase", p.text()) }
+    t.maybe_text("provider", provider)
+    t.maybe_text("api", api)
+    t.maybe_text("model", model)
+    if stop_reason is .Some(r) {
+        t.word_field("stopReason", match r {
+            .Stop => "stop"
+            .Length => "length"
+            .ToolUse => "toolUse"
+            .Error => "error"
+            .Aborted => "aborted"
+        })
+    }
+    t.meta("providerMeta", provider_meta)
+    t.text_field("createdAt", created_at)
+}
+
+priv fn Tally.block(mut t: Tally, b: ContentBlock) {
+    t.object()
+    match b {
+        .Text { text, phase, citations, provider_meta } => {
+            t.word_field("type", "text")
+            t.text_field("text", text)
+            if phase is .Some(p) { t.word_field("phase", p.text()) }
+            t.citations(citations)
+            t.meta("provider_meta", provider_meta)
+        }
+        .Thinking { text, summary, redacted, signature, provider_meta } => {
+            t.word_field("type", "thinking")
+            t.text_field("text", text)
+            t.maybe_text("summary", summary)
+            t.flag_field("redacted", redacted)
+            t.maybe_text("signature", signature)
+            t.meta("provider_meta", provider_meta)
+        }
+        .ToolCall { id, name, arguments, partial_json, provider_meta } => {
+            t.word_field("type", "toolCall")
+            t.text_field("id", id)
+            t.text_field("name", name)
+            t.map_field("arguments", arguments)
+            t.maybe_text("partial_json", partial_json)
+            t.meta("provider_meta", provider_meta)
+        }
+        .ProviderNativeTool { id, name, role, arguments, result, is_error, citations, provider_meta } => {
+            t.word_field("type", "providerNativeTool")
+            t.text_field("id", id)
+            t.text_field("name", name)
+            t.word_field("role", match role { .Call => "call", .Result => "result" })
+            t.filled_map("arguments", arguments)
+            t.maybe_value("result", result)
+            t.flag_field("is_error", is_error)
+            t.citations(citations)
+            t.meta("provider_meta", provider_meta)
+        }
+        .ToolResult { tool_call_id, tool_name, content, structured_meta, is_error, provider_meta } => {
+            t.word_field("type", "toolResult")
+            t.text_field("tool_call_id", tool_call_id)
+            t.maybe_text("tool_name", tool_name)
+            t.field("content")
+            t.entries(content.len())
+            for part in content {
+                t.object()
+                match part {
+                    .Text { text } => {
+                        t.word_field("type", "text")
+                        t.text_field("text", text)
+                    }
+                    .Media { kind, source } => {
+                        t.word_field("type", "media")
+                        t.word_field("kind", kind.text())
+                        t.source(source)
+                    }
+                }
+            }
+            t.maybe_value("structured_meta", structured_meta)
+            t.flag_field("is_error", is_error)
+            t.meta("provider_meta", provider_meta)
+        }
+        .Media { kind, source, provider_meta } => {
+            t.word_field("type", "media")
+            t.word_field("kind", kind.text())
+            t.source(source)
+            t.meta("provider_meta", provider_meta)
+        }
+    }
+}
+
+priv fn Tally.source(mut t: Tally, s: MediaSource) {
+    t.field("source")
+    t.object()
+    match s {
+        .Base64 { mime_type, data } => {
+            t.word_field("type", "base64")
+            t.text_field("mime_type", mime_type)
+            t.text_field("data", data)
+        }
+        .FileRef { path, mime_type } => {
+            t.word_field("type", "fileRef")
+            t.text_field("path", path)
+            t.maybe_text("mime_type", mime_type)
+        }
+        .Url { url, mime_type } => {
+            t.word_field("type", "url")
+            t.text_field("url", url)
+            t.maybe_text("mime_type", mime_type)
+        }
+    }
+}
+
+/// Left out while empty.
+priv fn Tally.citations(mut t: Tally, all: Vec<Citation>) {
+    if all.is_empty() { return }
+    t.field("citations")
+    t.entries(all.len())
+    for c in all {
+        let Citation { url, title, cited_text, start_index, end_index, source_type, provider_meta } = c
+        t.object()
+        t.text_field("url", url)
+        t.maybe_text("title", title)
+        t.maybe_text("citedText", cited_text)
+        t.maybe_count("startIndex", start_index)
+        t.maybe_count("endIndex", end_index)
+        t.maybe_text("sourceType", source_type)
+        t.filled_map("providerMeta", provider_meta)
+    }
+}
+
+/// Left out while it holds nothing.
+priv fn Tally.meta(mut t: Tally, name: str, meta: ProviderMeta) {
+    let ProviderMeta {
+        anthropic_thinking_signature, anthropic_redacted_thinking, anthropic_effort, openai_response_id, openai_item_id,
+        openai_call_id, openai_encrypted_reasoning, openai_reasoning_item, google_interaction_id, google_thought_signature,
+        google_signature_provider, extra,
+    } = meta
+    let before = t.bytes
+    t.maybe_text("anthropicThinkingSignature", anthropic_thinking_signature)
+    t.maybe_text("anthropicRedactedThinking", anthropic_redacted_thinking)
+    t.maybe_text("anthropicEffort", anthropic_effort)
+    t.maybe_text("openaiResponseId", openai_response_id)
+    t.maybe_text("openaiItemId", openai_item_id)
+    t.maybe_text("openaiCallId", openai_call_id)
+    t.maybe_value("openaiEncryptedReasoning", openai_encrypted_reasoning)
+    t.maybe_value("openaiReasoningItem", openai_reasoning_item)
+    t.maybe_text("googleInteractionId", google_interaction_id)
+    t.maybe_text("googleThoughtSignature", google_thought_signature)
+    t.maybe_text("googleSignatureProvider", google_signature_provider)
+    t.filled_map("extra", extra)
+    if t.bytes > before {
+        t.field(name)
+        t.object()
+    }
+}

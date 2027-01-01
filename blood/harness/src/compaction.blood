@@ -189,7 +189,7 @@ pub fn Compaction.recover(mut c: Compaction, messages: [inference.Message]) -> b
     let cost: u64 = 0
     for i in c.through..cut {
         if messages[i].role is .Assistant | .Tool {
-            cost += std.num.min(4096, wire.encode<inference.Message>(messages[i]).len())
+            cost += std.num.min(4096, messages[i].encoded_len())
             if cost > OMITTED.len() + 256 { break }
         }
     }
@@ -202,17 +202,33 @@ pub fn Compaction.recover(mut c: Compaction, messages: [inference.Message]) -> b
     true
 }
 
-priv fn Compaction.fits(c: Compaction, messages: [inference.Message], system_bytes: u64) -> bool {
+@derive(Copy)
+priv enum Measure { Most, Exact }
+
+priv fn Measure.of(how: Measure, m: inference.Message) -> u64 {
+    match how {
+        .Most => m.max_encoded_len()
+        .Exact => m.encoded_len()
+    }
+}
+
+fn Compaction.fits(c: Compaction, messages: [inference.Message], system_bytes: u64) -> bool {
     if system_bytes > MAX_HISTORY_BYTES || messages.len > MAX_HISTORY_MESSAGES { return false }
     let budget = MAX_HISTORY_BYTES - system_bytes
+    // This runs before every model step. Most conversations are far below the cap, so an upper bound settles it.
+    c.fits_in(messages, budget, .Most) || c.fits_in(messages, budget, .Exact)
+}
+
+priv fn Compaction.fits_in(c: Compaction, messages: [inference.Message], room: u64, how: Measure) -> bool {
+    let budget = room
     if c.active() && c.through <= messages.len && c.summary is .Some(summary) {
-        let size = wire.encode<inference.Message>(summary).len()
+        let size = how.of(summary)
         if size > budget { return false }
         budget -= size
     }
     for i in 0..messages.len {
         if c.active() && c.through <= messages.len && i < c.through && messages[i].role is .Assistant | .Tool { continue }
-        let size = wire.encode<inference.Message>(messages[i]).len()
+        let size = how.of(messages[i])
         if size > budget { return false }
         budget -= size
     }

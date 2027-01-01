@@ -67,7 +67,7 @@ fn State.send_resumption(mut s: State, ask: RetryAsk) -> bool {
     let params = std.json.object()
     params.push("threadId",loose.text(s.active))
     params.push("clientMessageId",loose.text(s.retry_turn.receipt))
-    if !ask.seen.is_null() { params.push("viewing",ask.seen.clone()) }
+    if !ask.seen.is_null() { params.push("viewing",ask.seen) }
     let thread = s.active.clone()
     if ask.command is .Some(call) {
         params.push("name",loose.text(call.name))
@@ -78,8 +78,8 @@ fn State.send_resumption(mut s: State, ask: RetryAsk) -> bool {
             s.pending.insert("desktop-${s.serial}",move sent)
         }
     } else {
-        params.push("input",ask.input.clone())
-        if !ask.retry.is_null() { params.push("retry",ask.retry.clone()) }
+        params.push("input",ask.input)
+        if !ask.retry.is_null() { params.push("retry",ask.retry) }
         if !ask.refs.is_empty() { params.push("references",loose.list([loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))]) for m in ask.refs])) }
         if ask.bare { params.push("tools",loose.text("none")) }
         s.waiting = s.issue("turn/start",params.finish(),thread,TOOL_RETRY)

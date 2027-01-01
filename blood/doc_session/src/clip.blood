@@ -47,9 +47,56 @@ fn filter_pictures(mut blocks: Vec<office_html.Block>, keep: u64 -> bool) {
     }
 }
 
+/// Whether other programs may get this address: a web, mail, or phone address, or `#name`. A document can hold any other, such
+/// as `javascript:` or `file:`.
+priv fn is_safe_address(address: str) -> bool {
+    let small = std.text.ascii_lower_str("${address[0..address.floor_char_boundary(std.num.min(address.len(), 8))]}")
+    let is_known = small.starts_with("http://") || small.starts_with("https://") || small.starts_with("mailto:") || small.starts_with("tel:")
+    let is_place = address.len() > 1 && address.starts_with("#")
+    if !(is_known || is_place) { return false }
+    for c in address.chars() { if c < 0x20 || c >= 0x7f && c < 0xa0 { return false } }
+    true
+}
+
+fn safe_link(link: Option<str>) -> Option<str> {
+    let address = (link?).trim()
+    if is_safe_address(address) { .Some("$address") } else { .None }
+}
+
+/// Takes out the links that other programs may not get. Their text and pictures stay.
+fn filter_links(mut blocks: Vec<office_html.Block>) {
+    for place in mut blocks {
+        let block = std.mem.replace(mut place, .Rule)
+        place = match move block {
+            .Paragraph(p) => {
+                for inline in mut p.inlines {
+                    let taken = std.mem.replace(mut inline, .Text(office_html.Span {}))
+                    inline = match move taken {
+                        .Text(span) => {
+                            span.link = safe_link(span.link)
+                            .Text(span)
+                        }
+                        .Picture(picture) => {
+                            picture.link = safe_link(picture.link)
+                            .Picture(picture)
+                        }
+                    }
+                }
+                .Paragraph(p)
+            }
+            .Table(t) => {
+                for r in 0..t.rows.len() { for c in 0..t.rows[r].len() { filter_links(mut t.rows[r][c].blocks) } }
+                .Table(t)
+            }
+            .Rule => .Rule
+        }
+    }
+}
+
 /// The HTML for other programs.
 priv fn html_of(copied: doc_edit.Copied, id: str) -> str {
     let rich = copied.rich()
+    filter_links(mut rich.blocks)
     let size: u64 = 0
     filter_pictures(mut rich.blocks) { bytes =>
         // As text, a picture takes four bytes for three.

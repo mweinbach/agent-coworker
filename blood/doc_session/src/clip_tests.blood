@@ -1,0 +1,81 @@
+/// The links that other programs get with a copy.
+namespace doc_session
+
+fn linked_run(id: str, text: str) -> str { "<w:hyperlink r:id=\"$id\">${run(text)}</w:hyperlink>" }
+
+/// A document with safe and unsafe links, in its text and in a table.
+fn linked_document() -> Vec<u8> fails { office_files.Error } {
+    let body = "<w:p>${linked_run("web", "web")}${run(" ")}${linked_run("script", "script")}${run(" ")}${linked_run("file", "file")}${run(" ")}<w:hyperlink w:anchor=\"here\">${run("here")}</w:hyperlink></w:p>"
+    body.push("<w:p><w:fldSimple w:instr=\"HYPERLINK &quot;JavaScript:alert(2)&quot;\">${run("field")}</w:fldSimple></w:p>")
+    body.push(table_of(row_of("${cell_of("<w:p>${linked_run("file", "cell")}</w:p>")}${cell_of("<w:p>${linked_run("mail", "mail")}</w:p>")}")))
+    body.push(para("End"))
+    let relations = ""
+    for (id, target) in [("web", "https://example.com/"), ("script", "javascript:alert(1)"), ("file", "file:///etc/passwd"), ("mail", "mailto:a@example.com")] {
+        relations.push("<Relationship Id=\"$id\" Type=\"$RELS/hyperlink\" Target=\"$target\" TargetMode=\"External\"/>")
+    }
+    let p = office_files.Package.open(document_with(body, [])?, .Word)?
+    let links = p.text("word/_rels/document.xml.rels")?
+    p.set("word/_rels/document.xml.rels", std.bytes.of_str(links.replace("</Relationships>", "$relations</Relationships>")))
+    p.save()?
+}
+
+fn links_in(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.paras() { for link in p.links { out.push(link.clone()) } }
+    out
+}
+
+test "other programs get only safe links, and the copy keeps them all" {
+    let d = desk_of(linked_document()?)?
+    let all = links_in(d)
+    assert all.contains("javascript:alert(1)") && all.contains("file:///etc/passwd") && all.contains("JavaScript:alert(2)")
+    d.s.select_all()
+    let .Some(clip) = d.s.copy_selection() else { fail error("nothing copied") }
+    let .Some(html) = clip.html() else { fail error("no HTML") }
+    assert count_of(html, "<a ") == 3
+    for link in ["https://example.com/", "#here", "mailto:a@example.com"] { assert html.contains("<a href=\"$link\">") }
+    let small = std.text.lower(html)
+    assert !small.contains("javascript:") && !small.contains("file:")
+    for text in ["script", "file", "field", "cell"] { assert html.contains(text) }
+    // Pasting the copy in another document or in this one brings every link back.
+    assert clip.is_on_clipboard(clip.text(), .Some("$html"))
+    let other = desk("x")?
+    other.s.doc.editor.docx.package.origin = 8
+    other.s.select_all()
+    assert other.s.paste(clip)?.is_none()
+    assert links_in(other) == all
+    assert d.s.paste(clip)?.is_none()
+    assert links_in(d) == all
+}
+
+test "only web, mail, phone, and place links are safe" {
+    for link in ["http://example.com", "HTTPS://example.com/a?b=c#d", "mailto:a@example.com", "tel:+123", "#here"] { assert safe_link(.Some(link.clone())) == .Some(link.clone()) }
+    assert safe_link(.Some("  https://example.com ")) == .Some("https://example.com")
+    assert safe_link(.None).is_none()
+    let unsafe_links = [
+        "", "#", "javascript:alert(1)", " JaVaScRiPt:alert(1)", "java\tscript:alert(1)", "\u{1}javascript:alert(1)", "javascript&colon;alert(1)",
+        "vbscript:x", "data:text/html,x", "file:///etc/passwd", "FILE://host/a", "./notes.docx", "//host/a", "\\\\host\\a", "C:\\a.docx",
+        "https:example.com", "https://exa\nmple.com", "ééééééé", "https://a\u{7f}b",
+    ]
+    for link in unsafe_links { assert safe_link(.Some(link.clone())).is_none() }
+}
+
+fn linked_block(link: str) -> office_html.Block {
+    let span = office_html.Span { text: "words", look: office_html.Look { bold: true }, link: .Some(link.clone()) }
+    let picture = office_html.Picture { bytes: [1, 2, 3], alt: "Dot", link: .Some(link.clone()) }
+    .Paragraph(office_html.Paragraph { inlines: [.Text(span), .Picture(picture)] })
+}
+
+fn table_block(move inner: office_html.Block) -> office_html.Block {
+    .Table(office_html.Table { rows: [[office_html.Cell { blocks: [inner] }]] })
+}
+
+test "unsafe links leave text and pictures, also in nested tables" {
+    let blocks: Vec<office_html.Block> = [linked_block("javascript:alert(1)"), table_block(table_block(linked_block("file:///a.pdf"))), linked_block("https://example.com/"), .Rule]
+    filter_links(mut blocks)
+    let plain: office_html.Block = .Paragraph(office_html.Paragraph {
+        inlines: [.Text(office_html.Span { text: "words", look: office_html.Look { bold: true } }), .Picture(office_html.Picture { bytes: [1, 2, 3], alt: "Dot" })],
+    })
+    let expected: Vec<office_html.Block> = [plain.clone(), table_block(table_block(plain)), linked_block("https://example.com/"), .Rule]
+    assert blocks == expected
+}

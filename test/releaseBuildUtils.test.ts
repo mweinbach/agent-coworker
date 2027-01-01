@@ -6,7 +6,6 @@ import { resolveBuildTarget, resolveRustCompileTarget, rmrf } from "../scripts/r
 describe("release build utils", () => {
   describe("resolveRustCompileTarget", () => {
     test.each([
-      { platform: "darwin", arch: "x64", target: "x86_64-apple-darwin" },
       { platform: "darwin", arch: "arm64", target: "aarch64-apple-darwin" },
       { platform: "win32", arch: "x64", target: "x86_64-pc-windows-msvc" },
       { platform: "win32", arch: "arm64", target: "aarch64-pc-windows-msvc" },
@@ -14,6 +13,12 @@ describe("release build utils", () => {
       { platform: "linux", arch: "arm64", target: "aarch64-unknown-linux-gnu" },
     ] as const)("maps $platform/$arch to $target", ({ platform, arch, target }) => {
       expect(resolveRustCompileTarget(platform, arch)).toBe(target);
+    });
+
+    test("rejects Intel macOS builds", () => {
+      expect(() => resolveRustCompileTarget("darwin", "x64")).toThrow(
+        "Unsupported macOS target architecture: x64; macOS builds support only arm64 (Apple silicon)",
+      );
     });
 
     test("rejects unsupported target platforms with an actionable error", () => {

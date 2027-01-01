@@ -97,7 +97,7 @@ jobs:
     name: macOS ARM64 smoke
     needs: changes
     if: needs.changes.outputs.macos_smoke == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -149,7 +149,7 @@ jobs:
     name: Blood (macos-arm64)
     needs: changes
     if: needs.changes.outputs.blood == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 35
     defaults:
       run:
@@ -182,7 +182,7 @@ jobs:
     name: Blood tests (macos-arm64, ${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.blood == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     # Compiling the server and harness tests needs far more memory than the runner has, so it takes about three
     # times as long as on Linux.
     timeout-minutes: 90

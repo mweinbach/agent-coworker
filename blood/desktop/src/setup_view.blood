@@ -183,7 +183,8 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     if chosen || narrow { action_icon(mut v,p,"change","folder-plus",if chosen { "Choose different folder" } else { "Choose folder" },.Soft,.ChooseFolder) }
-    // Only where the system has no folder dialog.
+    // zenity and yad exit 1 with no display, which looks like a cancel, so this is always offered.
+    action(mut v,p,"manual",if s.setup.manual { "Hide typed path" } else { "Type a folder path" },.Quiet,.Setup(.Manual))
     if s.setup.manual {
         folder_entry(s,mut v,p,"Open this folder")
         v.key(.Enter,ui.Mods {},.OpenTyped(false))

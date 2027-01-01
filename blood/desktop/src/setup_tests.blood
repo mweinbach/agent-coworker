@@ -160,6 +160,29 @@ test "setup handles native shortcuts before opening a window on disk" {
     assert s.setup.step == 1 && !s.setup_can_continue() && s.reconnect
 }
 
+test "onboarding offers a typed path without waiting for a dialog error" {
+    let s = first_window()
+    s.act(.Setup(.Next))
+    let scene = ui.Scene.open<Msg>(4096,960.0,760.0)
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+    let tree = accessibility_tree(scene)
+    assert tree.contains("Type a folder path")
+    assert !tree.contains("Folder path, such as")
+    let key = in_window("onboarding").child("guide").child("step-1").child("manual")
+    let .Some(box) = scene.rect_of(key) else { assert false; return }
+    let x = box.x+box.w/2.0
+    let y = box.y+box.h/2.0
+    scene.input_with(mut s,.Move { x,y },draw,on_scene)
+    scene.input_with(mut s,.Down { x,y },draw,on_scene)
+    assert scene.pressed() == key
+    scene.input_with(mut s,.Up { x,y },draw,on_scene)
+    assert s.setup.manual && s.setup.step == 1
+    scene.invalidate()
+    let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+    assert accessibility_tree(scene).contains("Folder path, such as")
+}
+
 test "the workspace server can only use an explicit folder or the previously granted working folder" {
     let s = State { profile_loaded: true, projects: ["/Opened directory"], setup: Setup { status: .Completed } }
     s.prepare_project("/Other",false)

@@ -68,6 +68,18 @@ test "text that arrives after an omitted field is still kept" {
     assert loose.text_at(items[0], "text") == .Some("hi")
 }
 
+test "an empty string that arrives after an omitted or null field is kept" {
+    let r = reader()
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0},{\"type\":\"reasoning.summary\",\"summary\":null,\"index\":1}]}}]}")?
+    feed(mut r, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"\",\"index\":0},{\"type\":\"reasoning.summary\",\"summary\":\"\",\"index\":1}]}}]}")?
+    let end = done(mut r)?
+    let .Some(raw) = end.message.provider_meta.extra.get_view(REASONING_DETAILS_KEY) else { assert false; return }
+    let items = loose.items_of(raw)
+    assert items.len() == 2
+    assert loose.string_at(items[0], "text") == .Some("")
+    assert loose.string_at(items[1], "summary") == .Some("")
+}
+
 test "long tool arguments aren't cloned every piece" {
     let r = reader()
     feed(mut r, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"k\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"text\\\":\\\"\"}}]}}]}")?

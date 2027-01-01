@@ -262,7 +262,8 @@ priv fn AnswerReader.keep_detail(mut r: AnswerReader, d: std.json.Value) {
         r.start_detail(d, field)
         return
     }
-    if loose.text_at(d, field) is .Some(more) {
+    // Even an empty string replaces a missing or null field.
+    if loose.string_at(d, field) is .Some(more) {
         let body = std.mem.replace(mut r.detail_bodies[i], "")
         body.push(more)
         r.detail_bodies[i] = body

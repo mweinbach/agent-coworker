@@ -27,7 +27,7 @@ fn pick_files(opts: ui_desktop.OpenFileOptions) -> Option<Vec<str>> needs { ui_d
 
 /// Opens a save-file dialog. On Linux, when the window library has no panel, zenity, kdialog or
 /// yad is used.
-fn pick_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { ui_desktop.Host, std.sys.Process } fails { ui_desktop.Error } {
+fn pick_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { ui_desktop.Host, std.sys.Process, std.sys.Env } fails { ui_desktop.Error } {
     try { return ui_desktop.save_file(opts)? } catch {
         ui_desktop.Error.Unsupported => {
             if std.os.target() is .Linux { return linux_save(opts)? }
@@ -47,7 +47,7 @@ priv fn linux_open(opts: ui_desktop.OpenFileOptions) -> Option<Vec<str>> needs {
     fail .Failed { message: "Install zenity, kdialog or yad to choose files." }
 }
 
-priv fn linux_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { std.sys.Process } fails { ui_desktop.Error } {
+priv fn linux_save(opts: ui_desktop.SaveFileOptions) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { ui_desktop.Error } {
     ui_desktop.validate_save_options(opts)?
     if take_save("zenity",.Zenity,opts)? is .Some(path) { return path }
     if take_save("kdialog",.Kdialog,opts)? is .Some(path) { return path }
@@ -64,7 +64,7 @@ priv fn take_open(program: str, kind: DialogKind, opts: ui_desktop.OpenFileOptio
     }
 }
 
-priv fn take_save(program: str, kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Option<Option<str>> needs { std.sys.Process } fails { ui_desktop.Error } {
+priv fn take_save(program: str, kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Option<Option<str>> needs { std.sys.Process, std.sys.Env } fails { ui_desktop.Error } {
     match run_dialog(program,dialog_save_args(kind,opts),kind) {
         .Missing => .None
         .Cancel => .Some(.None)
@@ -96,7 +96,7 @@ fn dialog_open_args(kind: DialogKind, opts: ui_desktop.OpenFileOptions) -> Vec<s
     }
 }
 
-fn dialog_save_args(kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+fn dialog_save_args(kind: DialogKind, opts: ui_desktop.SaveFileOptions) -> Vec<str> needs { std.sys.Env } {
     match kind {
         .Zenity => zenity_save_args(opts)
         .Kdialog => kdialog_save_args(opts)
@@ -168,7 +168,7 @@ priv fn kdialog_open_args(opts: ui_desktop.OpenFileOptions) -> Vec<str> {
     args
 }
 
-priv fn kdialog_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
+priv fn kdialog_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []
     if opts.title is .Some(t) {
         args.push("--title")
@@ -181,10 +181,15 @@ priv fn kdialog_save_args(opts: ui_desktop.SaveFileOptions) -> Vec<str> {
 }
 
 /// kdialog treats a bare filename as a directory, so the suggested name has to be an absolute path.
-priv fn kdialog_save_path(opts: ui_desktop.SaveFileOptions) -> str {
+/// Join it to the home folder, not `/`, so diagnostics export does not open at the filesystem root.
+priv fn kdialog_save_path(opts: ui_desktop.SaveFileOptions) -> str needs { std.sys.Env } {
     let start = save_start(opts) ?? "."
     if host_path.is_abs(start) { return start }
-    if std.os.target() is .Windows { host_path.join("C:\\",start) } else { host_path.join("/",start) }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if home != "" && host_path.is_abs(home) { return host_path.join(home,start) }
+    let tmp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? ""
+    if tmp != "" && host_path.is_abs(tmp) { return host_path.join(tmp,start) }
+    host_path.join("/tmp",start)
 }
 
 /// One filter for every extension, including uppercase, so yad and zenity show png and `.PNG` together.

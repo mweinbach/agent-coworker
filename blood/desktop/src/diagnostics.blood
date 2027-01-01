@@ -60,7 +60,7 @@ fn State.diagnostic_json(s: State) -> str {
     ]).encode()
 }
 
-fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui_desktop.Host, std.sys.Process } {
+fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui_desktop.Host, std.sys.Process, std.sys.Env } {
     let opts = ui_desktop.SaveFileOptions { title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"), allowed_extensions: ["json"] }
     let .Ok(choice) = try pick_save(opts) else { s.error = "A native save dialog is unavailable."; return }
     let .Some(file) = move choice else { return }

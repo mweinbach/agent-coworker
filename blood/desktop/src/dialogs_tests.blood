@@ -1,6 +1,7 @@
 namespace desktop
 
 test "zenity, kdialog and yad are asked for a folder, files, or a place to save" {
+    provide { std.sys.Env.Test } {
     let folder = ui_desktop.OpenFileOptions {
         title: .Some("Choose a project"), directory: .Some("/work/app"),
         can_choose_directories: true, can_choose_files: false, allows_multiple: false,
@@ -44,17 +45,18 @@ test "zenity, kdialog and yad are asked for a folder, files, or a place to save"
         "--file-filter=json | *.json *.JSON",
     ]
 
+    std.sys.Env.Test.set("HOME","/home/me")
+    std.sys.Env.Test.unset("USERPROFILE")
+    std.sys.Env.Test.unset("TMPDIR")
+    std.sys.Env.Test.unset("TEMP")
     let report = ui_desktop.SaveFileOptions {
         title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"),
         allowed_extensions: ["json"],
     }
-    let kdialog_report = dialog_save_args(.Kdialog,report)
-    assert kdialog_report.len() == 5
-    assert kdialog_report[0] == "--title" && kdialog_report[1] == "Save local diagnostics"
-    assert kdialog_report[2] == "--getsavefilename"
-    assert host_path.is_abs(kdialog_report[3])
-    assert host_path.file_name(kdialog_report[3])? == "cowork-diagnostics.json"
-    assert kdialog_report[4] == "*.json *.JSON"
+    assert dialog_save_args(.Kdialog,report) == [
+        "--title","Save local diagnostics","--getsavefilename","/home/me/cowork-diagnostics.json","*.json *.JSON",
+    ]
+    }
 }
 
 test "paths from a chooser stay absolute, and a cancel prints nothing" {

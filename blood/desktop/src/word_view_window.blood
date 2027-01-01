@@ -75,7 +75,7 @@ priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { u
 }
 
 /// Asks where the copy goes. It has to be in the workspace, which writes it.
-fn State.word_save_as(mut s: State) needs { ui_desktop.Host, std.sys.Process } {
+fn State.word_save_as(mut s: State) needs { ui_desktop.Host, std.sys.Process, std.sys.Env } {
     if s.word.doc.is_empty() { return }
     let file = s.word.doc[0].file
     let suggested = if file.copy.is_some() { file.new_path(1) } else { file.path.clone() }

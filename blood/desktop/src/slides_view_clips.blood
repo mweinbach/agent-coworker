@@ -112,7 +112,7 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
 }
 
 /// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
-fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Process } {
+fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Process, std.sys.Env } {
     if !s.slides.wants_window() { return false }
     let changed = s.slides.textures(mut win)
     if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }

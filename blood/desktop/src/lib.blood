@@ -362,7 +362,7 @@ priv fn AllWindows.disconnect(mut d: AllWindows) {
 }
 
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, std.sys.Process, drawing_fonts.FontFiles } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, drawing_fonts.FontFiles } {
     let dirty = d.settle()
     if d.tend_native(mut r) { dirty = true }
     if std.mem.take(mut d.native.pages_changed) { dirty = true }
@@ -373,7 +373,7 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, std.sys.Process, drawing_fonts.FontFiles } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, drawing_fonts.FontFiles } {
     let dirty = s.look_around(now)
     if r.find_slot(id) is .Some(i) && r.take_slot(i) is .Some(slot) {
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
@@ -476,7 +476,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
 }
 
 /// Pictures for the window, and the sizes of what it drew.
-fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let dirty = s.word_in_window(mut win,scene)
     if s.pdf_in_window(mut win,scene) { dirty = true }
     if s.text_in_window(mut win,scene) { dirty = true }
@@ -541,7 +541,7 @@ priv fn copied_files() -> Vec<str> needs { ui_desktop.Host, native_shell.System 
 
 /// Does what the reducer asked for outside the window.
 /// Without a connection that is `live`, nothing goes to the server.
-fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool needs { ui_desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool needs { ui_desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)

@@ -24,7 +24,7 @@ struct Monkey {
     away: u64 = 0,
 }
 
-bundle MonkeyHost = { ui.WindowHost, ui_desktop.Host, native_shell.System, drawing_fonts.FontFiles, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+bundle MonkeyHost = { ui.WindowHost, ui_desktop.Host, native_shell.System, drawing_fonts.FontFiles, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, std.tasks.Tasks }
 
 @overflow(wrap)
 priv fn Monkey.roll(mut m: Monkey, n: u64) -> u64 {

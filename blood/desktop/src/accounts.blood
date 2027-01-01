@@ -107,7 +107,7 @@ fn State.continue_challenge(mut s: State) {
     }
 }
 
-fn State.pick_credential(mut s: State, provider: str, method: str, callback: bool) needs { ui_desktop.Host, std.sys.Fs } {
+fn State.pick_credential(mut s: State, provider: str, method: str, callback: bool) needs { ui_desktop.Host, std.sys.Fs, std.sys.Process } {
     if s.pending_auth || s.link != .Open { return }
     let .Some(c) = s.challenge else { return }
     if c.provider != provider || c.method != method { return }
@@ -118,7 +118,7 @@ fn State.pick_credential(mut s: State, provider: str, method: str, callback: boo
         title: .Some(if callback { "Choose a one-time authorization code" } else if config { "Select the provider JSON file for $provider" } else { "Choose an API key file for $provider" }),
         can_choose_directories: false, can_choose_files: true, allows_multiple: false,
     }
-    let .Ok(found) = try ui_desktop.open_files(opts) else { s.error = "Could not open the credentials picker."; return }
+    let .Ok(found) = try pick_files(opts) else { s.error = "Could not open the credentials picker."; return }
     let .Some(paths) = move found else { return }
     if paths.len() != 1 || !host_path.is_abs(paths[0]) { return }
     let key: Option<str> = try {

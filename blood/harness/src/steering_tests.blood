@@ -252,6 +252,22 @@ test "references stay with a message that a program gets, and when its media has
             budget = wire.encode<inference.Message>(messages[1]).len() - 100
             assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
             assert messages[2].content.len() == 1 && input_text(messages[2]).starts_with("Use @chart.")
+            // The same holds for a message that never had media.
+            let note: protocol.SteerInput = .File(protocol.FileContent { filename: "note.txt", mime_type: "text/plain", content_base64: "YWJj" })
+            for plain in [steer_words(job,"four","Use @chart."),steer_file(job,"five",note,"Use @chart.")] {
+                let i = messages.len()
+                waiting.with_mutex { mut all => all.push(plain.clone()) }
+                let full: u64 = 0
+                provide { Steered(h,job,ctx,sink,heard,1_000_000) } {
+                    let .Some(left) = agent_program.RunningTurn.next_message() else { assert false; return }
+                    assert left.content.len() == 2 && behind_words(left).contains("draw-the-chart")
+                    full = wire.encode<inference.Message>(left).len()
+                    agent_program.RunningTurn.took(left.id,false)
+                }
+                budget = full - 1
+                assert accept_steering(h,job,ctx,mut budget,mut messages,sink,heard)?
+                assert messages.len() == i+1 && messages[i].content.len() == 1 && input_text(messages[i]).starts_with("Use @chart.")
+            }
         }
     }
 }

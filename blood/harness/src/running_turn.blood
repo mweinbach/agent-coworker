@@ -11,13 +11,11 @@ priv struct Said {
     input: PreparedInput, item: protocol.TurnItem,
     /// What a message with media was made from, in case the media doesn't fit any more.
     origin: Option<Origin> = .None,
-}
-
-priv struct Origin {
-    source: protocol.TurnSteerParams, request: str,
-    /// The context of the skills and plugins that the message names.
+    /// The context of the skills and plugins that the message names. It is the last block, while there is room for it.
     references: str = "",
 }
+
+priv struct Origin { source: protocol.TurnSteerParams, request: str }
 
 /// Bytes of media that all messages during one turn may carry. A turn has 16 MiB for all that is added to it, and this
 /// takes half of that as base64. Files beyond it go along as their path, so that they don't end the turn.
@@ -65,7 +63,8 @@ priv fn next_said(home: Home, job: Job, ctx: tool_core.Context, heard: std.sync.
     let input = decode_steer(source.input)?.with_references(source.references)?.with_viewing(source.viewing)
     let id = s.message_id ?? s.id
     let references = steer_reference_prompt(input,ctx,budget.saturating_sub(input.words_size()))
-    let taken = if references.is_empty() { 0 } else { loose.text(references).encode().len() }
+    // The whole block, and the comma before it.
+    let taken = if references.is_empty() { 0 } else { wire.encode<inference.ContentBlock>(.Text { text: references.clone() }).len() + 1 }
     if !input.files.is_empty() {
         let used: u64 = heard.with_mutex { mut h => h.media }
         // A third of what the words leave becomes less than half as base64, so the turn can go on.
@@ -80,16 +79,24 @@ priv fn next_said(home: Home, job: Job, ctx: tool_core.Context, heard: std.sync.
     let carried = prepared.media
     heard.with_mutex { mut h => h.media += carried }
     let item = steer_item(source,prepared.user,job.id,s.id)
-    prepared.refer(references,budget)
-    let origin: Option<Origin> = if carried > 0 { .Some(Origin { source: source.clone(), request: s.id.clone(), references }) } else { .None }
-    .Some(Said { input: prepared, item, origin })
+    let origin: Option<Origin> = if carried > 0 { .Some(Origin { source: source.clone(), request: s.id.clone() }) } else { .None }
+    let said = Said { input: prepared, item, origin }
+    said.refer(references,budget)
+    .Some(said)
 }
 
 /// Adds the context of references behind the user's words, if there is room for it.
-priv fn PreparedInput.refer(mut p: PreparedInput, references: str, budget: u64) {
+priv fn Said.refer(mut s: Said, references: str, budget: u64) {
     if references.is_empty() { return }
-    p.user.content.push(.Text { text: references.clone() })
-    if wire.encode<inference.Message>(p.user).len() > budget { let _ = p.user.content.pop() ?? return }
+    s.input.user.content.push(.Text { text: references.clone() })
+    s.references = references.clone()
+    if s.size() > budget { s.drop_references() }
+}
+
+priv fn Said.drop_references(mut s: Said) {
+    if s.references.is_empty() { return }
+    let _ = s.input.user.content.pop() ?? return
+    s.references = ""
 }
 
 /// About what a message takes without its media: its words, the note on what was open, and two notes for each file.
@@ -111,8 +118,9 @@ priv fn Said.without_media(s: Said, home: Home, job: Job, budget: u64) -> Said n
     s.input.discard()
     let prepared = prepare_input_at(home,job.record.data,input,s.input.user.id)?
     let item = steer_item(o.source,prepared.user,job.id,o.request)
-    prepared.refer(o.references,budget)
-    Said { input: prepared, item }
+    let out = Said { input: prepared, item }
+    out.refer(s.references,budget)
+    out
 }
 
 fn Said.size(s: Said) -> u64 { wire.encode<inference.Message>(s.input.user).len() }
@@ -198,6 +206,10 @@ fn accept_steering(
         // The answer of a program that left this message waiting may have taken the room.
         if size > budget && said.origin.is_some() {
             said = said.without_media(home,job,budget)?
+            size = said.size()
+        }
+        if size > budget && !said.references.is_empty() {
+            said.drop_references()
             size = said.size()
         }
         if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }

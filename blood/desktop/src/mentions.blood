@@ -1,0 +1,265 @@
+/// Skills and plugins that the user names with an @ anywhere in a message, and the card that a press on such a name opens.
+///
+/// Inside other text the chosen name stays where it was typed. The server finds it there, as `history_references.blood`
+/// of the harness does, so drafts, retries and follow-ups carry it with the text.
+namespace desktop
+
+const MOST_MENTIONS: u64 = 8
+priv const MENTION_BYTES: u64 = 99
+
+/// The word with an @ that the caret is in. `start` is the place of the @ in the message and `end` that behind the word.
+struct MentionWord { start: u64, end: u64, query: str, alone: bool = false }
+
+priv fn blank_byte(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' }
+
+/// The letters that the server reads in a name after an @.
+priv fn mention_byte(c: u8) -> bool { word_byte(c) || c == ':' }
+
+/// Whether the server finds this name in the text of a message.
+fn reads_inline(name: str) -> bool {
+    if name == "" || name.byte(name.len()-1) is '.' | ':' | '-' { return false }
+    for c in std.bytes.of_str(name) { if !mention_byte(c) { return false } }
+    true
+}
+
+/// The byte of the message at `at`, without putting the message together.
+priv fn State.draft_byte(s: State, at: u64) -> u8 {
+    let before = s.previous_lines.len()
+    if at < before { return s.previous_lines.byte(at) }
+    if at < before+s.draft.value.len() { return s.draft.value.byte(at-before) }
+    s.following_lines.byte(at-before-s.draft.value.len())
+}
+
+/// The word with an @ before the caret, also when it goes over the end of a wrapped line.
+fn State.word_at_caret(s: State) -> Option<MentionWord> {
+    if s.across.is_some() || !s.draft.selection.is_empty() || s.draft.selection.caret > s.draft.value.len() { return .None }
+    let caret = s.previous_lines.len()+s.draft.selection.caret
+    let total = s.message_length()
+    let start = caret
+    loop {
+        if start == 0 || caret-start > MENTION_BYTES { return .None }
+        start -= 1
+        let c = s.draft_byte(start)
+        if c == '@' { break }
+        if blank_byte(c) { return .None }
+    }
+    if start > 0 && !blank_byte(s.draft_byte(start-1)) { return .None }
+    let end = caret
+    while end < total && end-start <= MENTION_BYTES && mention_byte(s.draft_byte(end)) { end += 1 }
+    let query = ""
+    if start >= s.previous_lines.len() { query = s.draft.value[start+1-s.previous_lines.len()..s.draft.selection.caret].clone() }
+    else {
+        let from = start+1
+        if from < s.previous_lines.len() { query = s.previous_lines[from..].clone() }
+        query.push(s.draft.value[..s.draft.selection.caret])
+    }
+    .Some(MentionWord { start, end, query })
+}
+
+/// The word for which the menu offers skills and plugins. One inside other text has to be written just now, so that
+/// moving the caret over an old one leaves the arrow keys and Enter alone.
+fn State.mention_word(s: State) -> Option<MentionWord> {
+    let d = s.draft.value
+    if !s.has_draft_lines() && d.len() <= MENTION_BYTES+1 && d.starts_with("@") && !d.contains(" ") {
+        return .Some(MentionWord { start: 0, end: d.len(), query: d[1..].clone(), alone: true })
+    }
+    let .Some(at) = s.chat.naming else { return .None }
+    let .Some(word) = s.word_at_caret() else { return .None }
+    if word.start != at { return .None }
+    .Some(move word)
+}
+
+/// The user changed the message. A word with an @ at the caret gets the menu, unless Escape closed it for that word.
+fn State.follow_mention(mut s: State) {
+    let .Some(now) = s.word_at_caret() else { s.chat.naming = .None; s.chat.unnamed = .None; return }
+    if s.chat.unnamed == .Some(now.start) { s.chat.naming = .None; return }
+    s.chat.unnamed = .None
+    s.chat.naming = .Some(now.start)
+    if s.tools && !s.extensions.loaded && s.extensions.skills.is_empty() && (now.query == "" || s.extensions.problem == "") { s.read_extensions() }
+}
+
+fn State.hide_suggestions(mut s: State) {
+    if s.mention_word() is .Some(word) && !word.alone { s.chat.unnamed = .Some(word.start); s.chat.naming = .None; return }
+    s.chat.unwanted = s.draft.value.clone()
+}
+
+/// How well a row fits what was typed: 0 for the whole name, then its beginning, a part of it, and the description.
+priv fn Extension.fits_mention(e: Extension, query: str) -> Option<u64> {
+    if query == "" { return .Some(0) }
+    let name = std.text.ascii_lower_str(e.title)
+    if name == query { return .Some(0) }
+    let label = std.text.ascii_lower_str(e.label)
+    if name.starts_with(query) || label.starts_with(query) { return .Some(1) }
+    if name.contains(query) || label.contains(query) { return .Some(2) }
+    if std.text.ascii_lower_str(e.description).contains(query) { return .Some(3) }
+    .None
+}
+
+/// Skills and plugins for a word, the best first. Inside other text a description counts only from three letters on,
+/// because a shorter word would hold up the message for almost any letter.
+fn State.mention_offers(s: State, word: MentionWord, most: u64) -> Vec<Suggestion> {
+    let query = std.text.ascii_lower_str(word.query)
+    let worst: u64 = if word.alone || query.len() >= 3 { 3 } else { 2 }
+    let ranks: Vec<Vec<u64>> = []
+    for _ in 0..4 { ranks.push([]) }
+    let seen = Set.new<str>()
+    let skills = s.extensions.skills.len()
+    for i in 0..skills+s.extensions.plugins.len() {
+        let skill = i < skills
+        let row = if skill { s.extensions.skills[i].clone() } else { s.extensions.plugins[i-skills].clone() }
+        if !row.enabled || row.title == "" || (skill && row.state == "shadowed") { continue }
+        let inline = !word.alone && reads_inline(row.title)
+        // The server takes the skill when a plugin has the same name.
+        if inline && !seen.insert(std.text.ascii_lower_str(row.title)) { continue }
+        if !inline && !word.alone && s.references.len() >= MOST_MENTIONS { continue }
+        let .Some(rank) = row.fits_mention(query) else { continue }
+        if rank <= worst && ranks[rank].len() < most { ranks[rank].push(i) }
+        if ranks[0].len() >= most { break }
+    }
+    let found: Vec<Suggestion> = []
+    for rank in ranks {
+        for i in rank {
+            if found.len() >= most { return move found }
+            let skill = i < skills
+            let row = if skill { s.extensions.skills[i].clone() } else { s.extensions.plugins[i-skills].clone() }
+            found.push(Suggestion {
+                icon: if skill { "sparkles" } else { "plug" }, label: shorten(row.title,64), about: shorten(row.description,160),
+                badge: if skill { "Skill" } else { "Plugin" }, msg: .Mention(if skill { "skill" } else { "plugin" },row.id.clone(),s.extensions.revision),
+            })
+        }
+    }
+    move found
+}
+
+/// Puts the chosen name in the place of the word. A name that the server can't read there goes above the message.
+fn State.write_mention(mut s: State, word: MentionWord, reference: Mention) {
+    let body = s.draft_text()
+    let out = body[..word.start].clone()
+    let rest = word.end
+    if reads_inline(reference.name) {
+        out.push("@${reference.name}")
+        if rest == body.len() || body.byte(rest) == '\n' { out.push(" ") }
+        else if body.byte(rest) == ' ' { out.push(" "); rest += 1 }
+        else if !blank_byte(body.byte(rest)) && !(body.byte(rest) is ',' | ';' | '!' | '?' | ')') { out.push(" ") }
+    } else {
+        if s.references.len() >= MOST_MENTIONS { return }
+        if !s.references.contains(reference) { s.references.push(reference.clone()) }
+        if rest < body.len() && body.byte(rest) == ' ' { rest += 1 }
+        else if rest == body.len() && out.ends_with(" ") { out = out[..out.len()-1].clone() }
+    }
+    let caret = out.len()
+    out.push(body[rest..])
+    if out.len() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
+    s.keep_step(.Other,0)
+    s.position_line(out,caret)
+    s.chat.naming = .None
+    s.chat.suggested = 0
+}
+
+/// Whether a text has an @ that may begin a name.
+fn may_mention(text: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from("@",from) ?? return false
+        if (at == 0 || blank_byte(text.byte(at-1))) && at+1 < text.len() && word_byte(text.byte(at+1)) && text.byte(at+1) != '.' { return true }
+        from = at+1
+    }
+    false
+}
+
+/// Asks for the skills and plugins once, when a message of the open chat may name one. Without them it shows as plain text.
+fn State.learn_mentions(mut s: State) {
+    if s.link != .Open || s.extensions.loaded || s.extensions.loading || s.extensions.problem != "" || !s.tools { return }
+    if s.pending.len() >= 48 || s.effects.len() >= 96 { return }
+    for row in s.feed.rows { if row.role == .User && may_mention(row.text) { s.read_extensions(); return } }
+}
+
+/// The skill or plugin behind a name, and its place in its list. Skills come first, as on the server.
+fn Registry.mentioned(x: Registry, name: str) -> Option<(Extension,MentionPlace)> {
+    let wanted = std.text.ascii_lower_str(name)
+    let other: Option<u64> = .None
+    for i in 0..x.skills.len() {
+        if !x.skills[i].enabled || std.text.ascii_lower_str(x.skills[i].title) != wanted { continue }
+        if x.skills[i].state == "effective" { return .Some((x.skills[i].clone(),MentionPlace { at: i })) }
+        if other.is_none() { other = .Some(i) }
+    }
+    if other is .Some(i) { return .Some((x.skills[i].clone(),MentionPlace { at: i })) }
+    for i in 0..x.plugins.len() {
+        if x.plugins[i].enabled && std.text.ascii_lower_str(x.plugins[i].title) == wanted { return .Some((x.plugins[i].clone(),MentionPlace { at: i, plugin: true })) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct MentionPlace { at: u64, plugin: bool = false }
+
+const MENTION_WIDTH: f32 = 300.0
+priv const MENTION_PAD: f32 = 12.0
+priv const MENTION_HEAD: f32 = 24.0
+priv const MENTION_GAP: f32 = 6.0
+priv const MENTION_LINE: f32 = 20.0
+priv const MENTION_FOOT: f32 = 24.0
+
+fn mention_popup(name: str, at: ui.Rect) -> Popup { Popup { key: "@$name", at, card: .Mentioned, width: MENTION_WIDTH } }
+
+priv fn State.shown_mention(s: State) -> Option<(Extension,MentionPlace)> {
+    if !s.popup.key.starts_with("@") { return .None }
+    s.extensions.mentioned(s.popup.key[1..].clone())
+}
+
+priv fn MentionPlace.kind(m: MentionPlace) -> str { if m.plugin { "Plugin" } else { "Skill" } }
+
+priv fn mention_about(e: Extension, m: MentionPlace) -> str {
+    let words = std.text.join(std.text.split_whitespace(e.description)," ")
+    if words == "" { "This ${m.kind().lower()} has no description." } else { words }
+}
+
+/// Where it comes from, or what a plugin brings.
+priv fn mention_origin(e: Extension, m: MentionPlace) -> str {
+    let parts: Vec<str> = []
+    if e.label != "" && std.text.ascii_lower_str(e.label) != std.text.ascii_lower_str(e.title) { parts.push(e.label.clone()) }
+    if e.owner != "" { parts.push("From ${e.owner}") } else if e.scope is "project" | "workspace" | "global" | "user" | "built-in" { parts.push(skill_place(e.scope)) }
+    if m.plugin && e.skills > 0 { parts.push(counted(e.skills,"skill")) }
+    std.text.join(parts," · ")
+}
+
+/// The height at which the card shows all of its words.
+fn mention_height(s: State, mut v: ui.View<Msg>, width: f32) -> f32 {
+    let .Some((e,m)) = s.shown_mention() else { return 2.0*MENTION_PAD+MENTION_LINE }
+    let lines = line_ranges(mut v,mention_about(e,m),Type { size: 13.5, height: MENTION_LINE, ink: ui.Color.clear() },width-2.0*MENTION_PAD).len()
+    let tall = 2.0*MENTION_PAD+2.0+MENTION_HEAD+MENTION_GAP+lines.to_f32()*MENTION_LINE
+    if s.mode == .Main || mention_origin(e,m) != "" { tall += MENTION_GAP+MENTION_FOOT }
+    tall
+}
+
+fn mention_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some((e,m)) = s.shown_mention() else {
+        v.col("mentioned",ui.Box { pad: ui.Insets.all(MENTION_PAD) }) { mut v => caption(mut v,"gone","This skill or plugin is no longer available.",p.dim,13.0,0,true) }
+        return
+    }
+    let width = std.num.min(MENTION_WIDTH,v.vp().w-2.0*POPUP_EDGE)-2.0*MENTION_PAD
+    v.scroll("mentioned",ui.Box { h: .Fill, gap: MENTION_GAP, pad: ui.Insets.all(MENTION_PAD) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: MENTION_HEAD }, align: .Center, gap: 8.0 }) { mut v =>
+            symbol(mut v,"icon",if m.plugin { "plug" } else { "sparkles" },14.0,p.accent)
+            caption(mut v,"name","@${e.title}",p.text,14.0,1,true)
+            badge(mut v,p,"kind",m.kind())
+            small_glyph(mut v,p,"close","x","Close",false,.Popup(.Close))
+        }
+        set_text(mut v,"about",mention_about(e,m),Type { size: 13.5, height: MENTION_LINE, ink: p.dim },width)
+        let origin = mention_origin(e,m)
+        if s.mode == .Main || origin != "" {
+            v.row("foot",ui.Box { h: .Fixed { pt: MENTION_FOOT }, align: .Center, gap: 8.0 }) { mut v =>
+                caption(mut v,"origin",origin,p.faint,12.5,0,true)
+                if s.mode == .Main { quiet_button(mut v,p,"details","Details",.Chat(.MentionDetails(e.title.clone()))) }
+            }
+        }
+    }
+}
+
+/// Opens the page of the tools with all that is known about one of them.
+fn State.show_mention(mut s: State, name: str) {
+    let .Some(found) = s.extensions.mentioned(name) else { return }
+    let m = found.1
+    s.act(.Settings(.Tools))
+    if s.screen == .Settings && s.settings == .Tools { s.tool_action(.Open { plugin: m.plugin, at: m.at }) }
+}

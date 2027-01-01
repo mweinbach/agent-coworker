@@ -1,0 +1,142 @@
+namespace desktop
+
+priv fn naming_chat() -> State {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    s.extensions.revision = 2
+    s.extensions.loaded = true
+    s.extensions.skills = [
+        Extension { id: "a", title: "reslide", scope: "user", description: "Moves things around.", enabled: true },
+        Extension { id: "b", title: "slides", scope: "built-in", description: "Makes presentations.", enabled: true },
+        Extension { id: "c", title: "slides", scope: "user", description: "An older copy.", enabled: true, state: "shadowed" },
+        Extension { id: "d", title: "off", scope: "user", description: "", enabled: false },
+    ]
+    s.extensions.plugins = [
+        Extension { id: "e", title: "Slides", scope: "user", description: "Same name.", enabled: true },
+        Extension { id: "f", title: "acme", label: "Rocket Works", scope: "user", description: "Slide templates.", enabled: true, skills: 2 },
+    ]
+    s
+}
+
+priv fn State.type_mention(mut s: State, text: str) { s.act(.Draft(letters_typed(s,text))) }
+
+priv fn State.offered(s: State) -> Vec<str> { [one.label.clone() for one in s.suggestions()] }
+
+test "an @ inside a message offers skills and plugins and completes the name in place" {
+    let s = naming_chat()
+    s.set_draft("Please use ")
+    s.type_mention("@")
+    assert s.offered() == ["reslide","slides","acme"]
+    s.type_mention("sli")
+    assert s.offered() == ["slides","reslide","acme"]
+    s.act(.Chat(.TakeSuggestion))
+    assert s.draft_text() == "Please use @slides " && s.references.is_empty() && s.suggestions().is_empty()
+    s.undo_draft(false)
+    assert s.draft_text() == "Please use @sli" && s.suggestions().is_empty()
+    s.undo_draft(true)
+    s.type_mention("for this")
+    s.send()
+    let .Some(.Send(text)) = s.effects.get_cloned(0) else { assert false; return }
+    let sent = std.json.Value.parse(text)?
+    assert string(sent,"method") == "turn/start" && text.contains("Please use @slides for this")
+}
+
+test "the menu finds the word at the caret over lines and leaves the rest of the message" {
+    let s = naming_chat()
+    let body = "First line\nUse  for the deck"
+    s.position_line(body,15)
+    s.type_mention("@sl")
+    s.act(.Chat(.PickSuggestion(0)))
+    assert s.draft_text() == "First line\nUse @slides for the deck"
+    assert s.previous_lines.len()+s.draft.selection.caret == 23
+    s.set_draft("Ask @acme, then")
+    s.position_line("Ask @ac, then",7)
+    s.type_mention("m")
+    s.act(.Chat(.TakeSuggestion))
+    assert s.draft_text() == "Ask @acme, then"
+    // A word that wraps in the middle.
+    let w = even_letters()
+    w.extensions = s.extensions.clone()
+    w.extensions.skills[0].title = "abcdefghijklmnop"
+    w.set_draft("go ")
+    w.type_mention("@abcdefghijkl")
+    assert w.previous_lines != "" && w.offered() == ["abcdefghijklmnop"]
+    w.act(.Chat(.TakeSuggestion))
+    assert w.draft_text() == "go @abcdefghijklmnop "
+}
+
+test "addresses, unknown names and closed menus leave Enter to the message" {
+    let s = naming_chat()
+    for text in ["mail me@sli","meet @noon","meet @ noon","see @"] {
+        s.set_draft("")
+        s.type_mention(text)
+        assert s.suggestions().is_empty() == (text != "see @")
+    }
+    s.act(.Chat(.HideSuggestions))
+    assert s.suggestions().is_empty()
+    s.type_mention("s")
+    assert s.suggestions().is_empty()
+    s.type_mention(" @s")
+    assert !s.suggestions().is_empty()
+    // A draft that comes back, or a caret that only passes by, opens nothing.
+    s.set_draft("see @sli")
+    assert s.suggestions().is_empty()
+    s.type_mention("d")
+    assert !s.suggestions().is_empty()
+    s.tools = false
+    assert s.suggestions().is_empty()
+}
+
+test "names rank before descriptions and a name with spaces goes above the message" {
+    let s = naming_chat()
+    s.set_draft("Try ")
+    s.type_mention("@rocket")
+    assert s.offered() == ["acme"]
+    s.set_draft("Try ")
+    s.type_mention("@pr")
+    assert s.offered().is_empty()
+    s.type_mention("e")
+    assert s.offered() == ["slides"]
+    s.extensions.skills.push(Extension { id: "g", title: "team notes", scope: "user", description: "", enabled: true })
+    s.set_draft("Read ")
+    s.type_mention("@team")
+    s.act(.Chat(.TakeSuggestion))
+    assert s.draft_text() == "Read" && s.references == [Mention { kind: "skill", name: "team notes" }]
+    assert reads_inline("acme:notes-2") && !reads_inline("team notes") && !reads_inline("end.")
+}
+
+test "the catalog is read for an @ inside a message and for a chat that names something" {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    s.set_draft("Use ")
+    s.type_mention("@")
+    assert s.extensions.loading && s.pending.len() == 2
+    let t = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    t.feed.record("a","q",.User,"You","Write to me@example.com","",true)
+    t.learn_mentions()
+    assert t.pending.is_empty()
+    t.set_draft("Use @slides")
+    t.send()
+    t.receive(r#"{"id":"desktop-1","result":{"turn":{"id":"t1","threadId":"one","status":"inProgress","items":[]}}}"#)
+    assert t.extensions.loading
+    let spans = sent_spans("Use @slides. Not @slides.pro",["slides"])
+    assert spans.filter({ x => x.mention }).len() == 1 && spans[2].text.starts_with(". Not")
+}
+
+test "a press on a mention in a sent message shows what it is" {
+    provide { std.sys.Clock.Test } {
+        let s = fixture("composer-mention")
+        s.effects.clear()
+        let d = ChatWindow.new(mut s)
+        assert d.says("spreadsheets") && d.says("studio")
+        assert d.press(mut s,"@slides") && s.popup.card == .Mentioned
+        assert d.says("Built-in") && d.says("Make and edit PowerPoint")
+        assert d.press(mut s,"Close") && !s.popup.is_open()
+        assert d.press(mut s,"@slides") && d.press(mut s,"Details")
+        assert s.screen == .Settings && s.settings == .Tools && s.extensions.detail.id == "slides" && !s.popup.is_open()
+    }
+    let c = naming_chat()
+    let .Some(found) = c.extensions.mentioned("SLIDES") else { assert false; return }
+    assert found.0.id == "b" && !found.1.plugin
+    let .Some(other) = c.extensions.mentioned("acme") else { assert false; return }
+    assert mention_origin(other.0,other.1) == "Rocket Works · User · 2 skills"
+    assert c.extensions.mentioned("off").is_none()
+}

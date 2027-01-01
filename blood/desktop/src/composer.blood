@@ -53,6 +53,8 @@ fn State.set_draft(mut s: State, body: str) {
     if body.len() > MAX_DRAFT_BYTES { s.error = "Drafts can contain up to 256 KiB."; return }
     let clean = normalized_message(body)
     s.forget_steps()
+    s.chat.naming = .None
+    s.chat.unnamed = .None
     s.position_line(clean,clean.len())
 }
 

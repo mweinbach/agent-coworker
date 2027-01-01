@@ -111,8 +111,8 @@ fn by_script(spans: Vec<Span>) -> Vec<Span> {
     if finds_fonts_alone() || !spans.any({ s => may_have_scripts(s.text) }) { return spans.clone() }
     let out: Vec<Span> = []
     for s in spans {
-        // An equation is a picture, and the number of a source is one button.
-        if s.math || s.link.starts_with(CITED) { out.push(s.clone()); continue }
+        // An equation is a picture, and the number of a source and a mention are one button each.
+        if s.math || s.mention || s.link.starts_with(CITED) { out.push(s.clone()); continue }
         let from: u64 = 0
         for (end,script) in script_runs(s.text) {
             let part = Span { text: s.text[from..end].clone(), script, bold: s.bold, italic: s.italic, code: s.code, strike: s.strike, link: s.link.clone(), tint: s.tint, mention: s.mention }

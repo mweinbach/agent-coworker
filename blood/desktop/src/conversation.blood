@@ -12,6 +12,8 @@ struct ChatView {
     /// The row of the menu for @ and /, and the word for which the user closed it.
     suggested: u64 = 0,
     unwanted: str = "",
+    /// Where the @ inside other text is that the user writes now, and the one for which the menu was closed.
+    naming: Option<u64> = .None, unnamed: Option<u64> = .None,
     steers: Vec<Steer> = [],
     unsent: Option<Unsent> = .None,
     /// A lost message with files that is on its way again.
@@ -50,7 +52,7 @@ enum ChatAction {
     /// Opens or closes the plan of the chat, or that of its helper.
     Plan { helper: bool },
     Focus, EditLine(u64),
-    Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
+    Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions, MentionDetails(str),
     Resend, DropUnsent,
     Look(LookAction,Stage),
     Live(LiveEdit),
@@ -94,7 +96,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         }
         .PickSuggestion(at) => { s.chat.suggested = at; s.take_suggestion() }
         .TakeSuggestion => s.take_suggestion()
-        .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
+        .HideSuggestions => s.hide_suggestions()
+        .MentionDetails(name) => s.show_mention(name)
         .Resend => s.resend()
         .DropUnsent => s.drop_unsent()
         .Look(step,stage) => s.look(move step,stage)

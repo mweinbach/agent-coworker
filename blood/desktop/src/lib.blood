@@ -23,6 +23,7 @@
 /// on the screen is drawn, and text that still streams is read again only from its last finished block.
 /// Questions and approvals show one at a time above the composer, where Rust puts them in the chat.
 /// The sources of a chat are listed for all of its replies, with a letter where a site has no icon.
+/// An @ anywhere in a message offers skills and plugins. One chosen before any other text becomes a card above the message.
 /// Usage and the list of tools are in Settings, and also behind /usage and /tools.
 /// A table in a view sorts sizes, times and other amounts of the same unit by what they are worth.
 /// Notices lie above the composer. Rust lays them over its buttons in a narrow window.

@@ -142,8 +142,8 @@ fn State.tend_glyph(mut s: State, w: ui.Scene<Msg>, now: u64) -> bool {
     s.follow_work(w,now,chat_key(),shows)
     let still = s.is_still()
     for h in mut s.helper {
-        // A helper has no settings of its own.
-        h.pages.ease.still = still
+        // A helper has no settings of its own. Its wheels turn without a draw, so they need one to stop or to start.
+        if h.pages.ease.still != still { h.pages.ease.still = still; was = true }
         h.glyph.moves = false
         h.follow_work(w,now,helper_key(w),shows)
         if h.glyph.moves { s.glyph.moves = true }

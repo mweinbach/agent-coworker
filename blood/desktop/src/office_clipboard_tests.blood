@@ -1,0 +1,210 @@
+/// Formatted content that goes between the editors and other programs.
+namespace desktop
+
+priv const DOT_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn State.word_step(mut s: State, move a: WordAction) needs { drawing_fonts.FontFiles } {
+    s.word_action(move a)
+    let _ = s.word_turn(WORD_NOW)
+}
+
+priv fn State.look_of_words(mut s: State, words: str) -> doc_session.Look needs { drawing_fonts.FontFiles } {
+    let found = s.word.doc[0].session.matches(words)
+    assert !found.is_empty()
+    s.word.doc[0].session.select(found[0])
+    let _ = s.word_turn(WORD_NOW)
+    s.word.doc[0].session.look()
+}
+
+test "Word takes the formatting of what another program copied, as one step" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let _ = s.look_of_words("Choose Finch Films")
+        let html = r#"<p>Pick <i>slanted words</i> and <a href="https://example.com/a">this link</a></p><img src="https://example.com/a.png">"#
+        s.word_step(.PastedRich { text: "Pick slanted words and this link", html, is_marked: false })
+        assert s.has_words("Pick slanted words and this link")
+        assert s.word.doc[0].problem.contains("picture")
+        assert s.look_of_words("slanted").italic
+        assert s.look_of_words("this link").link == .Some("https://example.com/a")
+        s.word_step(.Undo)
+        assert !s.has_words("slanted words") && s.has_words("Choose Finch Films")
+        // HTML alone is enough.
+        let _ = s.look_of_words("Choose Finch Films")
+        s.word_step(.PastedRich { text: "", html: "<b>Only markup</b>", is_marked: false })
+        assert s.look_of_words("Only markup").bold
+    }
+}
+
+test "Word knows its own copy by the mark in its HTML" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let _ = s.look_of_words("capture")
+        s.word_step(.Toggle(.Bold))
+        assert s.look_of_words("capture").bold
+        s.word_step(.Copy)
+        let .Some(clip) = s.word.clip.clone() else { assert false; return }
+        let html = clip_html(clip) ?? ""
+        assert html.contains("data-cowork-copy")
+        // The same word from elsewhere comes as it is there.
+        let _ = s.look_of_words("Alder Studio and")
+        s.word_step(.PastedRich { text: "capture", html: "<i>capture</i>", is_marked: true })
+        let other = s.look_of_words("capture")
+        assert other.italic && !other.bold
+        s.word_step(.Undo)
+        let _ = s.look_of_words("Alder Studio and")
+        s.word_step(.PastedRich { text: "capture", html: "<meta charset=\"utf-8\">$html", is_marked: true })
+        let own = s.look_of_words("capture")
+        assert own.bold && !own.italic
+    }
+}
+
+priv fn notes_sheet() -> State needs { drawing_fonts.FontFiles } {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    assert s.show_sample_sheet([])
+    s.screen = .Preview
+    s.sheet_action(.Tab(1))
+    s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
+    s
+}
+
+priv fn State.shown_at(s: State, row: u32, col: u32) -> str { s.sheet.cells_text(sheet_model.Area.cell(row,col)) ?? "" }
+priv fn State.cell_style(s: State, row: u32, col: u32) -> sheet_model.Style { s.sheet.style_at(CellSpot { row, col }) }
+
+test "a table from the web comes into a sheet with its looks, merges and links" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = notes_sheet()
+        let text = office_html.read(WEB_TABLE).text()
+        assert s.sheet.takes_rich(text)
+        s.paste_cells(text,false,WEB_TABLE)
+        assert s.sheet.notice == ""
+        assert s.shown_at(2,0) == "Studio bookings" && s.shown_at(5,1) == "Tuesday" && s.shown_at(5,2) == "6" && s.shown_at(8,2) == "26"
+        assert s.sheet.page().merges.len() == 3 && s.sheet.page().merge_at(2,3) == .Some(sheet_model.Area.new(2,0,2,3))
+        assert s.sheet.page().links.len() == 1 && s.sheet.page().links[0].text == "https://example.com/rooms/a"
+        let title = s.cell_style(2,0)
+        assert title.font.bold && title.fill.is_some() && title.font.color.is_some() && title.align.horizontal == .Center
+        assert s.cell_style(3,1).font.bold && s.cell_style(3,1).fill.is_some()
+        assert s.cell_style(4,0).align.vertical == .Center
+        assert s.cell_style(7,1).font.italic && s.cell_style(7,3).font.color.is_some() && s.cell_style(6,0).borders.top.is_some()
+        assert s.sheet.area() == sheet_model.Area.new(2,0,8,3)
+        assert s.sheet.undo.len() == 1
+        s.act(.Sheet(.Do(.Undo)))
+        assert s.shown_at(2,0) == "" && s.sheet.page().merges.is_empty()
+        // Only the values.
+        s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
+        s.paste_cells(text,true,WEB_TABLE)
+        assert s.shown_at(2,0) == "Studio bookings" && !s.cell_style(2,0).font.bold && s.sheet.page().merges.is_empty()
+    }
+}
+
+test "cells that are copied give other programs their looks" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = notes_sheet()
+        s.sheet_action(.Tab(0))
+        s.sheet.choose(CellSpot { row: 0, col: 0 },CellSpot { row: 7, col: 2 })
+        s.sheet.copy_cells(false)
+        let text = (s.sheet.clipboard ?? "").clone()
+        assert !s.sheet.takes_rich(text) && s.sheet.copied_cells_html("other") == ""
+        let html = s.sheet.copied_cells_html(text)
+        assert html.contains("<table")
+        s.sheet.copied = .None
+        s.sheet_action(.Tab(1))
+        s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
+        s.paste_cells(text,false,html)
+        assert s.sheet.notice == "" && s.shown_at(2,0) == "Month" && s.shown_at(9,0) == "Total"
+        assert s.cell_style(2,1).font.bold && s.cell_style(2,1).fill.is_some() && s.cell_style(9,1).borders.bottom.is_some()
+    }
+}
+
+test "pasted looks are joined, and what a sheet can't hold is left out" {
+    assert rich_cells("<p>No table</p>").is_none()
+    let html = "<p>Before</p><table>"
+    for _ in 0..20 { html.push("<tr><td style=\"background:#ff0000\">a</td><td style=\"background:#ff0000\">b</td></tr>") }
+    html.push("<tr><td><a href=\"tel:123\">call</a></td><td style=\"color:#f0f0f0;background:#fff\">faint</td></tr></table>")
+    let .Some(cells) = rich_cells(html) else { assert false; return }
+    assert cells.rows.len() == 22 && cells.rows[0] == ["Before",""] && cells.links.is_empty()
+    assert cells.looks.len() == 1 && cells.looks[0].area == sheet_model.Area.new(1,0,20,1)
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = notes_sheet()
+        let small = "<table><tr><td colspan=\"2\"><b>x</b></td></tr><tr><td>1</td><td>2</td></tr></table>"
+        s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 5, col: 1 })
+        s.paste_cells("x\n1\t2",false,small)
+        assert s.sheet.notice == "" && s.shown_at(4,0) == "x" && s.cell_style(4,0).font.bold && s.sheet.page().merges.len() == 2
+        // Over merged cells the values still go in.
+        s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
+        s.paste_cells("x\n1\t2",false,small)
+        assert s.sheet.page().merges.len() == 2 && s.shown_at(3,1) == "2"
+        // A text file takes the values in their places.
+        let _ = s.sheet_scene("sheet-view-csv",[])
+        s.sheet.choose(CellSpot { row: 5, col: 0 },CellSpot { row: 5, col: 0 })
+        s.paste_cells(office_html.read(WEB_TABLE).text(),false,WEB_TABLE)
+        assert s.sheet.notice == "" && s.shown_at(8,1) == "Tuesday"
+    }
+}
+
+priv fn deck_for_paste(mut stand: SlideStand) -> State needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let s = fixture("slides-editor")
+    s.link = .Open
+    s.fill_slides_scene("slides-editor",mut stand)
+    s
+}
+
+priv fn State.slide_does(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    s.slides_action(move a)
+    s.answer_slides(mut stand)
+}
+
+priv fn State.chosen_kinds(s: State) -> Vec<str> { [shape.kind.clone() for shape in s.slides.shapes() if s.slides.selected.contains(shape.id)] }
+
+test "formatted text, tables and pictures go on a slide together" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+        let s = deck_for_paste(mut stand)
+        let before = s.slides.shapes().len()
+        let rich = office_html.read("$WEB_ARTICLE<p><img src=\"data:image/png;base64,$DOT_PNG\" width=\"40\" alt=\"Dot\"></p><img src=\"https://example.com/b.png\">")
+        s.slide_does(mut stand,.PastedRich(rich.text(),rich.clone()))
+        assert s.slides.error.contains("picture")
+        assert s.chosen_kinds() == ["text","table","picture"]
+        s.slide_does(mut stand,.Undo)
+        assert s.slides.shapes().len() == before
+
+        let words = office_html.read("<h1>Plan</h1><ol><li>One <i>two</i></li><li>Three</li></ol>")
+        s.slide_does(mut stand,.PastedRich(words.text(),words.clone()))
+        assert s.slides.error == "" && s.chosen_kinds() == ["text"]
+        let .Some(view) = s.slides.view.clone() else { assert false; return }
+        let .Some(look) = view.words.clone() else { assert false; return }
+        assert look.text == "Plan\nOne two\nThree"
+        assert look.runs[0].look.bold && look.runs[0].look.size == 24.0 && look.paragraphs[1].is_numbered
+        assert look.runs.any({ r => r.look.italic })
+    }
+}
+
+test "every kind of formatting is taken by a slide, and a table that is too large comes as text" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+        let s = deck_for_paste(mut stand)
+        let html = r##"<p style="text-align:justify"><u>u</u><s>s</s>x<sup>2</sup>H<sub>2</sub><code>c</code><mark>m</mark><a href="#here">here</a><a href="mailto:a@example.com">mail</a><br>next</p>
+<blockquote>Said</blockquote><pre>a = 1
+b = 2</pre><ul><li><p>one</p><p>more</p><ul><li>deep</li></ul></li></ul><hr>
+<table><colgroup><col width="100"><col width="200"><col width="100"></colgroup>
+<tr><td style="background:#123456;color:#fff" colspan="2" align="center">Head</td><td rowspan="2">Side</td></tr>
+<tr><td>1</td><td><table><tr><td>in</td></tr></table></td></tr><tr><td></td></tr></table>"##
+        let rich = office_html.read(html)
+        let .Some(page) = rich_on_slide(rich,s.slides.current,960.0,540.0) else { assert false; return }
+        let all = loose.list(page.ops).encode()
+        let parts: Vec<str> = ["\"script\"","\"highlight\"","Courier New","mailto:a@example.com","merge_table_cells","column_widths","\"style\""]
+        for part in parts { assert all.contains(part) }
+        assert !all.contains("#here")
+        let slide = s.slides.current.clone()
+        // Without a way out, a refusal would show.
+        s.slides.ask(.PasteRich { slide, rich: move rich, plain: [], at: s.slides.place() })
+        s.answer_slides(mut stand)
+        assert s.slides.error == "" && s.chosen_kinds() == ["text","table"]
+
+        let long = "<table>"
+        for _ in 0..201 { long.push("<tr><td>a</td><td>b</td></tr>") }
+        long.push("</table>")
+        let big = office_html.read(long)
+        s.slide_does(mut stand,.PastedRich(big.text(),big.clone()))
+        assert s.slides.error == "" && s.chosen_kinds() == ["text"]
+    }
+}

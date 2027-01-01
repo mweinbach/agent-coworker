@@ -1,0 +1,109 @@
+/// Copying and pasting in the Word, sheet and slide editors. Other programs get formatted text as HTML beside the plain text,
+/// and what they copied keeps its formatting here.
+namespace desktop
+
+/// Longer text is copied without HTML, because `ui` reads no more than that back on Linux.
+priv const MAX_RICH_TEXT: u64 = 4_000_000
+
+/// Puts text with its HTML on the clipboard, where the system takes that. Gives whether it is there.
+fn copy_as_html(text: str, html: str) -> bool needs { native_shell.System } {
+    html != "" && text.len() <= MAX_RICH_TEXT && native_shell.System.copy_html(text,html)
+}
+
+/// The HTML on the clipboard, or nothing.
+fn copied_html() -> str needs { native_shell.System } { native_shell.System.clipboard_html() ?? "" }
+
+/// Formatted content that is worth pasting.
+fn rich_of(html: str) -> Option<office_html.Rich> {
+    if html == "" { return .None }
+    let rich = office_html.read(html)
+    if rich.has_content() { .Some(move rich) } else { .None }
+}
+
+/// Does what the open editors asked of the clipboard. Gives whether something changed, which `keep_window` then shows.
+fn State.office_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, drawing_fonts.FontFiles } {
+    let changed = false
+    if s.word.to_clipboard.is_some() || s.word.paste.is_some() {
+        if s.word_clipboard(mut win) { changed = true }
+    }
+    if s.slides.is_open() && s.slides_clipboard(mut win) { changed = true }
+    if s.sheet.is_open() && (s.sheet.clipboard.is_some() || s.sheet.paste_wanted.is_some()) && s.file_shown() {
+        if std.mem.take(mut s.sheet.clipboard) is .Some(text) {
+            let html = s.sheet.copied_cells_html(text)
+            if !copy_as_html(text,html) && !win.clipboard_write(text) { s.error = "The system clipboard is unavailable."; changed = true }
+        }
+        if std.mem.replace(mut s.sheet.paste_wanted,.None) is .Some(plain) {
+            let text = win.clipboard_read() ?? ""
+            let html = if plain || !s.sheet.takes_rich(text) { "" } else { copied_html() }
+            s.paste_cells(text,plain,html)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn rich_hex(c: drawing.Color) -> str { hex_color((c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()) }
+
+fn is_white(c: drawing.Color) -> bool { c.r == 255 && c.g == 255 && c.b == 255 }
+
+fn rich_align(a: office_html.Align) -> str { match a { .Left => "left", .Center => "center", .Right => "right", .Justify => "justify" } }
+
+/// Whether an address leads out of the page that it was copied from.
+fn is_outside_link(link: str) -> bool {
+    let small = std.text.lower(link[0..link.floor_char_boundary(std.num.min(link.len(),8))])
+    small.starts_with("http://") || small.starts_with("https://") || small.starts_with("mailto:") || small.starts_with("tel:")
+}
+
+/// Where a cell of a table lies, counted from its upper left corner.
+@derive(Copy,Eq)
+struct TableSpot { row: u64, col: u64, rows: u64, cols: u64 }
+
+/// The places of the cells of a table, in the order of its rows. A cell that reaches into one above it ends before that.
+/// Nothing when there are more than `most` places or `widest` columns.
+fn table_spots(table: office_html.Table, most: u64, widest: u64) -> Option<Vec<TableSpot>> {
+    let count = table.rows.len()
+    // The first row in which each column is free again.
+    let free: Vec<u64> = []
+    let out: Vec<TableSpot> = []
+    let used: u64 = 0
+    for r in 0..count {
+        let col: u64 = 0
+        for cell in table.rows[r] {
+            while col < free.len() && free[col] > r { col += 1 }
+            let down = std.num.clamp(cell.rows,1,count-r)
+            let across = std.num.max(cell.columns,1)
+            if col+across > widest { return .None }
+            if free.len() < col+across {
+                free.reserve(col+across-free.len())
+                while free.len() < col+across { free.push(0) }
+            }
+            for c in 1..across { if free[col+c] > r { across = c; break } }
+            used += down*across
+            if used > most { return .None }
+            for c in col..col+across { free[c] = r+down }
+            out.push(TableSpot { row: r, col, rows: down, cols: across })
+            col += across
+        }
+    }
+    .Some(move out)
+}
+
+/// A table that a browser puts on the clipboard, for the scenes.
+const WEB_TABLE: str = r##"<table border="1" style="border-collapse:collapse">
+<tr><td colspan="4" style="background:#1F4E78;color:#FFFFFF;text-align:center;font-weight:bold">Studio bookings</td></tr>
+<tr style="background:#DDEBF7"><th>Room</th><th>Day</th><th>Hours</th><th>Rate</th></tr>
+<tr><td rowspan="2" style="vertical-align:middle"><a href="https://example.com/rooms/a">Room A</a></td><td>Monday</td><td>8</td><td>$900</td></tr>
+<tr><td>Tuesday</td><td>6</td><td>$700</td></tr>
+<tr><td>Room B</td><td>Monday</td><td>8</td><td>$650</td></tr>
+<tr><td>Room C</td><td><i>Friday</i></td><td>4</td><td style="color:#C00000;font-weight:bold">$1,200</td></tr>
+<tr style="background:#E2EFDA;font-weight:bold"><td colspan="2">Total</td><td>26</td><td>$3,450</td></tr>
+</table>"##
+
+/// What a browser puts on the clipboard for a slide, for the scenes.
+const WEB_ARTICLE: str = r##"<h2>What customers told us</h2>
+<p>Most teams renew for <b>faster onboarding</b> and <span style="color:#C0392B">clear pricing</span>. Read the <a href="https://example.com/survey">full survey</a>.</p>
+<ul><li>Setup takes <b>two days</b> instead of nine</li><li>Support answers within <i>one hour</i></li></ul>
+<table border="1"><tr><th>Theme</th><th>Share</th><th>Trend</th></tr>
+<tr><td>Onboarding</td><td>46%</td><td>Rising</td></tr>
+<tr><td>Pricing</td><td>31%</td><td>Steady</td></tr>
+<tr><td colspan="3" style="text-align:center"><i>Based on 1,240 replies</i></td></tr></table>"##

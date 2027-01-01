@@ -155,7 +155,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | [`mobile_relay_fixture/`](mobile_relay_fixture/README.md) | `mobile_relay_fixture` | Local integration test only | Disposable loopback issuer, bridge and phone. No server dependency on the fixture |
 | `server/` | `server` | `crates/cowork-server/` | Harness, approved tool and provider programs, browser RPC, workspaces and paired-device events |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
-| `native_shell/` | `native_shell` | `crates/cowork-desktop/` | Files dropped on a window, where a window is, the menu bar of macOS, the tray icon, and files and pictures on the Linux clipboard. `ui` has none of these. AppKit on macOS, Win32 on Windows, XCB and D-Bus on Linux, where both are optional |
+| `native_shell/` | `native_shell` | `crates/cowork-desktop/` | Files dropped on a window, where a window is, the menu bar of macOS, the tray icon, HTML on the clipboard, and files and pictures on the Linux clipboard. `ui` has none of these. AppKit on macOS, Win32 on Windows, XCB and D-Bus on Linux, where both are optional |
 | [`desktop_kit/`](desktop_kit/README.md) | `desktop_kit` | `crates/cowork-desktop/src/views/base/` | Shared UI kit: theme tokens, typography, Lucide icons and reusable controls used by both the desktop and the UI gallery |
 | `cowork-ui-gallery/` | `cowork-ui-gallery` | New | Runnable gallery of every shared desktop element: `blood run cowork-ui-gallery` |
 | `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |

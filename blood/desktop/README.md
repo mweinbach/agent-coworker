@@ -216,6 +216,24 @@ moves and a notice offers a Show button. If you are in another chat, the file op
 when you come back. Only the desktop app can do this. From the command line or a
 phone, the assistant tells you the file and the place instead.
 
+### Copying and pasting with formatting
+
+What you copy in a Word document or a workbook goes on the clipboard with its
+formatting, so that other programs keep it. Pasting from a browser or another
+office program keeps formatting too:
+
+- A Word document takes headings, lists, tables, links and pictures that came
+  with the copy. Pictures that are only on the web are left out, with a note.
+- A workbook takes tables with their colors, alignment, borders, merged cells
+  and links. Other text comes in as plain values.
+- A slide gets a text box, a table for each table and a picture for each
+  picture. Fonts and sizes stay those of the presentation. While you type in a
+  shape, only the text goes in.
+
+Paste as plain text, or paste values only, to leave the formatting out. Where
+the formatting doesn't fit, the text is pasted alone. Under Wayland, copies go
+out as plain text and pasting with formatting needs `wl-paste`.
+
 ## Defaults for new chats
 
 Settings → Project defaults reads the effective configuration of the project.

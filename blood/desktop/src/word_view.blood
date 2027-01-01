@@ -39,6 +39,8 @@ enum WordAction {
     /// From the clipboard, with its formatting or as plain text.
     Paste { is_plain: bool }
     Pasted { text: str, is_plain: bool }
+    /// Text with the HTML that the clipboard holds beside it. `is_marked` says that the last copy here put its HTML there.
+    PastedRich { text: str, html: str, is_marked: bool }
     OpenLink
     Link(WordLinkStep)
     Find(WordFindStep)
@@ -182,6 +184,8 @@ struct WordView {
     blink: u64 = 0
     /// What was last copied here, with everything that other programs don't get.
     clip: Option<doc_session.Clip> = .None
+    /// Whether `clip` went on the clipboard with its HTML.
+    is_clip_rich: bool = false
     to_clipboard: Option<str> = .None
     paste: Option<bool> = .None
     file: WordFiles = WordFiles {}
@@ -219,7 +223,7 @@ fn WordAction.keeps_popup(a: WordAction) -> bool { a is .Focus(_) | .TableSize {
 priv fn WordAction.keeps_focus(a: WordAction) -> bool {
     if a is .Key { mods, .. } { return !(mods.cmd || mods.ctrl) }
     if a is .Find(step) { return !(step is .Toggle | .Open | .Close) }
-    a.keeps_popup() || a is .Type(_) | .Compose(_) | .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .Point { .. } | .Pasted { .. }
+    a.keeps_popup() || a is .Type(_) | .Compose(_) | .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .Point { .. } | .Pasted { .. } | .PastedRich { .. }
 }
 
 /// How long the caret shows, and hides.
@@ -293,7 +297,7 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
                 if !other.keeps_focus() { s.word.doc[0].focus = .Pages }
                 match s.word.doc[0].run(move other,s.word.clip) {
                     .None => {}
-                    .Clipboard(clip) => { s.word.to_clipboard = .Some("${clip.text()}"); s.word.clip = .Some(move clip) }
+                    .Clipboard(clip) => { s.word.to_clipboard = .Some("${clip.text()}"); s.word.clip = .Some(move clip); s.word.is_clip_rich = false }
                     .Paste(is_plain) => s.word.paste = .Some(is_plain)
                     .Picture => s.effects.push(.WordPicture)
                     .Open(url) => if safe_link(url) { s.effects.push(.OpenUrl(url)) }
@@ -497,6 +501,7 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
         }
         .Paste { is_plain } => if d.is_editable { return .Paste(is_plain) }
         .Pasted { text, is_plain } => d.paste(text,is_plain,clip)?
+        .PastedRich { text, html, is_marked } => d.paste_formatted(text,html,if is_marked { .Marked } else { .Unmarked },clip)?
         .OpenLink => return d.link_here()
         .Link(step) => d.link_step(step)?
         .Find(step) => d.find_step(step)?
@@ -642,15 +647,42 @@ priv fn WordDoc.chord(mut d: WordDoc, c: u32, m: ui.Mods) -> WordWish needs { dr
 priv fn WordDoc.paste(mut d: WordDoc, copied: str, is_plain: bool, clip: Option<doc_session.Clip>) fails { doc_session.Error } {
     let text = copied.replace("\r\n","\n")
     if text == "" { return }
-    if !is_plain && clip is .Some(own) && own.is_on_clipboard(text,own.html_text()) {
+    if !is_plain && clip is .Some(own) && own.is_on_clipboard(text,clip_html(own)) {
         if d.session.paste(own)? is .Some(note) { d.problem = note.clone() }
         return
     }
     d.session.insert(text)?
 }
 
+/// Whether the last copy put its HTML on the clipboard, which tells it from the same text of another program.
+@derive(Copy,Eq)
+enum ClipMark { Marked, Unmarked }
+
+/// Pastes with formatting: what was copied here with everything in it, and what other programs copied as their HTML has it.
+fn WordDoc.paste_formatted(mut d: WordDoc, copied: str, html: str, mark: ClipMark, clip: Option<doc_session.Clip>) fails { doc_session.Error } {
+    let text = copied.replace("\r\n","\n")
+    if clip is .Some(own) {
+        let held: Option<str> = if mark == .Unmarked { clip_html(own) } else if html == "" { .None } else { .Some(html.clone()) }
+        if text != "" && own.is_on_clipboard(text,held) {
+            if d.session.paste(own)? is .Some(note) { d.problem = note.clone() }
+            return
+        }
+    }
+    if rich_of(html) is .Some(rich) {
+        let note = d.session.paste_rich(rich) catch { doc_session.Error { message, kind } => {
+            // Where formatting doesn't fit, the text still may.
+            if text == "" { fail doc_session.Error { message, kind } }
+            d.session.insert(text)?
+            .Some("Only the text was pasted. $message")
+        } }
+        if note is .Some(words) { d.problem = words.clone() }
+        return
+    }
+    if text != "" { d.session.insert(text)? }
+}
+
 /// The formatted text of a clip as the clipboard would hold it.
-priv fn doc_session.Clip.html_text(c: doc_session.Clip) -> Option<str> { if c.html() is .Some(html) { .Some("$html") } else { .None } }
+fn clip_html(c: doc_session.Clip) -> Option<str> { if c.html() is .Some(html) { .Some("$html") } else { .None } }
 
 priv fn WordDoc.enter(mut d: WordDoc, field: WordField, move value: str) needs { drawing_fonts.FontFiles } {
     match field {

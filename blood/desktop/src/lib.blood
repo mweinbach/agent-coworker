@@ -4,6 +4,7 @@
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Word files, workbooks and decks are edited in the window, each with its own selection, undo and unsaved changes.
 /// A restriction that the author of a document set can be passed by the user after a question, never by an agent.
+/// Copying and pasting between them and other programs keeps formatting, as HTML on the clipboard. On Wayland, copies go out as plain text.
 /// The sheet editor also edits notes, tab colors, conditional formats, tables and filters, and completes formulas.
 /// The slide editor keeps its slides in a list and has no grid of them.
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
@@ -409,6 +410,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.clipboard(mut slot.sh) { dirty = true }
     if s.tend_window(mut slot.sh) { dirty = true }
     if s.keep_window(mut slot.sh,slot.session.scene) { dirty = true }
+    if s.office_clipboard(mut slot.sh) { let _ = s.keep_window(mut slot.sh,slot.session.scene); dirty = true }
     if s.sheet_frame(slot.session.scene,mut slot.sh) { dirty = true }
     if s.sheet.next_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
     if s.edit_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }

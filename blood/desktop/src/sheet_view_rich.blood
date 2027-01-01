@@ -1,0 +1,282 @@
+/// Formatted cells from web pages and other programs, and for them.
+namespace desktop
+
+/// Places in the largest table that is read. Longer ones are pasted as plain text.
+priv const MAX_RICH_PLACES: u64 = 200_000
+/// Operations that give pasted cells their look. Beyond that only the values are pasted.
+priv const MAX_RICH_LOOKS: u64 = 5_000
+
+/// The copied cells as an HTML table, when `text` is what they have on the clipboard.
+fn SheetView.copied_cells_html(mut v: SheetView, text: str) -> str {
+    let .Some(c) = v.copied else { return "" }
+    if text == "" || c.picture != "" || c.text != text || c.path != v.path || v.canvas.is_empty() || c.sheet != v.page().name { return "" }
+    let area = c.area
+    v.canvas[0].html(v.file[0].book(),area) ?? ""
+}
+
+/// Whether a paste of this text may take the formatting beside it.
+fn SheetView.takes_rich(v: SheetView, text: str) -> bool {
+    !v.read_only && v.entry is .None && v.has_cells() && !v.has_copied(text)
+}
+
+/// Members of a `format` operation for an area.
+priv struct CellLook { area: sheet_model.Area, members: str }
+
+/// A block of cells. Places are counted from its upper left corner.
+struct RichCells {
+    rows: Vec<Vec<str>> = []
+    looks: Vec<CellLook> = []
+    links: Vec<CellLook> = []
+    merges: Vec<sheet_model.Area> = []
+    borders: Vec<CellLook> = []
+}
+
+/// Reads the tables of formatted text, with the text around them. Nothing when there is no table, or not all of it can be read.
+fn rich_cells(html: str) -> Option<RichCells> {
+    if html == "" { return .None }
+    let rich = office_html.read(html)
+    if rich.is_cut || !rich.blocks.any({ b => b is .Table(_) }) { return .None }
+    let out = RichCells {}
+    for block in rich.blocks {
+        match block {
+            .Paragraph(p) => {
+                let text = std.text.trim(p.text())
+                if text != "" { out.put(office_html.Cell { blocks: [block.clone()] },move text,sheet_model.Area.cell(out.rows.len().to_u32(),0)) }
+            }
+            .Table(table) => if !out.put_table(table) { return .None }
+            .Rule => {}
+        }
+    }
+    let cols: u64 = 0
+    for row in out.rows { cols = std.num.max(cols,row.len()) }
+    if cols == 0 || cols*out.rows.len() > MAX_RICH_PLACES { return .None }
+    for r in 0..out.rows.len() { out.widen(r,cols) }
+    out.looks = joined_looks(std.mem.take(mut out.looks))
+    .Some(move out)
+}
+
+priv fn is_light_color(c: drawing.Color) -> bool { c.r.to_u32()*299 + c.g.to_u32()*587 + c.b.to_u32()*114 > 200_000 }
+
+priv fn add_member(mut out: str, key: str, json: str) {
+    if out != "" { out.push(",") }
+    out.push("\"$key\":$json")
+}
+
+priv fn is_cell_link(link: str) -> bool {
+    let small = std.text.lower(link)
+    if !(small.starts_with("https://") || small.starts_with("http://") || small.starts_with("mailto:")) { return false }
+    for c in link.chars() { if std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// What all the text of a cell has in common, and its link. The font and its size stay those of the sheet.
+priv fn cell_look(cell: office_html.Cell, text: str) -> (str,str) {
+    let shared = office_html.Look {}
+    let link = ""
+    let any = false
+    let align = cell.align
+    for block in cell.blocks {
+        let .Paragraph(p) = block else { continue }
+        if align.is_none() { align = p.align }
+        for inline in p.inlines {
+            let .Text(span) = inline else { continue }
+            if span.text.trim() == "" { continue }
+            let own = span.link ?? ""
+            if !any { shared = span.look.clone(); link = own.clone(); any = true; continue }
+            let l = span.look
+            shared.bold = shared.bold && l.bold
+            shared.italic = shared.italic && l.italic
+            shared.underline = shared.underline && l.underline
+            shared.strike = shared.strike && l.strike
+            if shared.color != l.color { shared.color = .None }
+            if link != own { link = "" }
+        }
+    }
+    let out = ""
+    if shared.bold { add_member(mut out,"bold","true") }
+    if shared.italic { add_member(mut out,"italic","true") }
+    if shared.underline { add_member(mut out,"underline","true") }
+    if shared.strike { add_member(mut out,"strike","true") }
+    let fill: Option<drawing.Color> = if cell.fill is .Some(f) && !is_white(f) { .Some(f) } else { .None }
+    // Light text on a dark page would be lost on the white of a sheet.
+    if shared.color is .Some(c) && (fill.is_some() || !is_light_color(c)) { add_member(mut out,"color",quoted(rich_hex(c))) }
+    // A white fill would only hide the lines between cells.
+    if fill is .Some(f) { add_member(mut out,"fill",quoted(rich_hex(f))) }
+    if align is .Some(a) { add_member(mut out,"align",quoted(rich_align(a))) }
+    if cell.vertical_align is .Some(a) { add_member(mut out,"valign",quoted(match a { .Top => "top", .Middle => "center", .Bottom => "bottom" })) }
+    if text.contains("\n") { add_member(mut out,"wrap","true") }
+    (out,if is_cell_link(link) { link.clone() } else { "" })
+}
+
+priv fn RichCells.grow(mut out: RichCells, rows: u64) {
+    if out.rows.len() >= rows { return }
+    out.rows.reserve(rows-out.rows.len())
+    while out.rows.len() < rows { out.rows.push([]) }
+}
+
+priv fn RichCells.widen(mut out: RichCells, row: u64, cols: u64) {
+    if out.rows[row].len() >= cols { return }
+    out.rows[row].reserve(cols-out.rows[row].len())
+    while out.rows[row].len() < cols { out.rows[row].push("") }
+}
+
+priv fn RichCells.put(mut out: RichCells, cell: office_html.Cell, move text: str, area: sheet_model.Area) {
+    let (row,col) = (area.top.to_u64(),area.left.to_u64())
+    out.grow(row+1)
+    out.widen(row,col+1)
+    let (look,link) = cell_look(cell,text)
+    if look != "" { out.looks.push(CellLook { area, members: look.clone() }) }
+    if link != "" { out.links.push(CellLook { area: sheet_model.Area.cell(area.top,area.left), members: link.clone() }) }
+    out.rows[row][col] = move text
+    if !area.is_cell() { out.merges.push(area) }
+}
+
+priv fn RichCells.put_table(mut out: RichCells, table: office_html.Table) -> bool {
+    let top = out.rows.len()
+    let count = table.rows.len()
+    if top+count > MAX_RICH_PLACES { return false }
+    let .Some(spots) = table_spots(table,MAX_RICH_PLACES,sheet_model.MAX_COLS.to_u64()) else { return false }
+    let lined: Vec<(sheet_model.Area,office_html.Lines)> = []
+    let width: u64 = 0
+    let i: u64 = 0
+    for row in table.rows {
+        for cell in row {
+            let at = spots[i]
+            i += 1
+            let area = sheet_model.Area.new((top+at.row).to_u32(),at.col.to_u32(),(top+at.row+at.rows-1).to_u32(),(at.col+at.cols-1).to_u32())
+            out.put(cell,std.text.trim(cell.text()).replace("\t"," "),area)
+            if cell.lines != (office_html.Lines {}) { lined.push((area,cell.lines.clone())) }
+            width = std.num.max(width,at.col+at.cols)
+        }
+    }
+    out.grow(top+count)
+    if width == 0 { return true }
+    // The last cells of the widest row can be merged ones.
+    out.widen(top,width)
+    if !lined.is_empty() { out.borders.append_move(cell_borders(lined)) }
+    else if table.has_borders {
+        let whole = sheet_model.Area.new(top.to_u32(),0,(top+count-1).to_u32(),(width-1).to_u32())
+        out.borders.push(CellLook { area: whole, members: border_member("all","thin #BFBFBF") })
+    }
+    true
+}
+
+/// A line as the `format` operation takes it.
+priv fn border_name(line: Option<office_html.Line>) -> str {
+    let .Some(l) = line else { return "" }
+    let name = match l.kind {
+        .Double => "double"
+        .Dotted => "dotted"
+        .Dashed => if l.width > 1.0 { "mediumDashed" } else { "dashed" }
+        // Word gives its thinnest lines a width of one point.
+        .Solid => if l.width <= 1.0 { "thin" } else if l.width < 2.0 { "medium" } else { "thick" }
+    }
+    "$name ${rich_hex(l.color)}"
+}
+
+priv fn border_member(side: str, line: str) -> str { "\"borders\":{\"$side\":\"$line\"}" }
+
+priv const BORDER_SIDES: [str; 4] = ["top","bottom","left","right"]
+
+priv struct BorderPiece { side: u64, area: sheet_model.Area, line: str }
+
+priv fn BorderPiece.order(b: BorderPiece) -> u64 {
+    let (first,second) = if b.side < 2 { (b.area.top,b.area.left) } else { (b.area.left,b.area.top) }
+    (b.side << 44) | (first.to_u64() << 22) | second.to_u64()
+}
+
+/// The lines around the cells of a table. Cells with the same line on all sides are one area, and others give the pieces of the lines.
+priv fn cell_borders(cells: Vec<(sheet_model.Area,office_html.Lines)>) -> Vec<CellLook> {
+    let grids: Vec<CellLook> = []
+    let pieces: Vec<BorderPiece> = []
+    for (area,lines) in cells {
+        let top = border_name(lines.top)
+        let bottom = border_name(lines.bottom)
+        let left = border_name(lines.left)
+        let right = border_name(lines.right)
+        if top != "" && top == bottom && top == left && top == right { grids.push(CellLook { area, members: border_member("all",top) }); continue }
+        if top != "" { pieces.push(BorderPiece { side: 0, area: sheet_model.Area { bottom: area.top, ..area }, line: top }) }
+        if bottom != "" { pieces.push(BorderPiece { side: 1, area: sheet_model.Area { top: area.bottom, ..area }, line: bottom }) }
+        if left != "" { pieces.push(BorderPiece { side: 2, area: sheet_model.Area { right: area.left, ..area }, line: left }) }
+        if right != "" { pieces.push(BorderPiece { side: 3, area: sheet_model.Area { left: area.right, ..area }, line: right }) }
+    }
+    let out = joined_looks(move grids)
+    pieces.sort_by_key { b => b.order() }
+    let runs: Vec<BorderPiece> = []
+    for b in move pieces {
+        let n = runs.len()
+        if n > 0 && runs[n-1].side == b.side && runs[n-1].line == b.line {
+            let last = runs[n-1].area
+            let next = if b.side < 2 { last.top == b.area.top && last.right+1 == b.area.left } else { last.left == b.area.left && last.bottom+1 == b.area.top }
+            if next { runs[n-1].area = last.union(b.area); continue }
+        }
+        runs.push(move b)
+    }
+    for b in runs { out.push(CellLook { area: b.area, members: border_member(BORDER_SIDES[b.side],b.line) }) }
+    out
+}
+
+/// Looks of neighbors that are the same, as one: first along rows, then down.
+priv fn joined_looks(move looks: Vec<CellLook>) -> Vec<CellLook> {
+    let rows: Vec<CellLook> = []
+    for look in move looks {
+        let n = rows.len()
+        if n > 0 {
+            let last = rows[n-1].area
+            if last.top == look.area.top && last.bottom == look.area.bottom && last.right+1 == look.area.left && rows[n-1].members == look.members {
+                rows[n-1].area.right = look.area.right
+                continue
+            }
+        }
+        rows.push(move look)
+    }
+    let out: Vec<CellLook> = []
+    // Where the area that ends above each column is, by its first column.
+    let above: std.BTreeMap<u32,u64> = std.BTreeMap.new()
+    for look in move rows {
+        if above.get_cloned(look.area.left) is .Some(at) {
+            let up = out[at].area
+            if up.bottom+1 == look.area.top && up.right == look.area.right && out[at].members == look.members { out[at].area.bottom = look.area.bottom; continue }
+        }
+        above.insert(look.area.left,out.len())
+        out.push(move look)
+    }
+    out
+}
+
+priv fn moved_area(area: sheet_model.Area, top: u32, left: u32, to: sheet_model.Area) -> Option<sheet_model.Area> {
+    sheet_model.Area { top: area.top+top, left: area.left+left, bottom: area.bottom+top, right: area.right+left }.intersect(to)
+}
+
+/// The operations that make cells look as they were copied, after their values are in `to`. The block can be there several times.
+fn RichCells.look_ops(cells: RichCells, v: SheetView, to: sheet_model.Area) -> Vec<str> {
+    let ops: Vec<str> = []
+    let rows = cells.rows.len().to_u32()
+    let cols = cells.rows[0].len().to_u32()
+    let times = std.num.max(to.rows()/rows,1).to_u64()*std.num.max(to.cols()/cols,1).to_u64()
+    let each = cells.looks.len()+cells.links.len()+cells.merges.len()+cells.borders.len()
+    let sheet = v.page()
+    if v.text_file || each*times > MAX_RICH_LOOKS || sheet.protection.is_some() { return ops }
+    let may_merge = !sheet.merges.any { m => m.touches(to) } && !sheet.tables.any { t => t.area.touches(to) }
+    let top = to.top
+    while top <= to.bottom {
+        let left = to.left
+        while left <= to.right {
+            if may_merge {
+                for m in cells.merges { if moved_area(m,top,left,to) is .Some(a) && !a.is_cell() { ops.push(sheet_op("merge").text("range",v.place(a)).done()) } }
+            }
+            for l in cells.links { if moved_area(l.area,top,left,to) is .Some(a) { ops.push(sheet_op("link").text("range",v.place(a)).text("address",l.members).done()) } }
+            for group in [cells.looks.clone(),cells.borders.clone()] {
+                for l in group {
+                    let .Some(a) = moved_area(l.area,top,left,to) else { continue }
+                    let op = sheet_op("format").text("range",v.place(a))
+                    op.body.push(",${l.members}")
+                    ops.push(op.done())
+                }
+            }
+            left += cols
+        }
+        top += rows
+    }
+    ops
+}

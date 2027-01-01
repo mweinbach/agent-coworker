@@ -51,6 +51,8 @@ enum SlideAsk {
     Words { slide: str, typed: SlideTyped, span: slide_files.Span, format: Option<std.json.Value>, at: DeckPlace },
     Copy { at: DeckPlace, slides: Vec<str> },
     Paste { slide: str, at: DeckPlace },
+    /// Formatted content of another program. `plain` puts its text there when that doesn't work.
+    PasteRich { slide: str, rich: office_html.Rich, plain: Vec<std.json.Value>, at: DeckPlace },
     /// A file that the user chose. Links to large ones start in `folder`, that of the presentation.
     Load { path: str, goal: SlideGoal, folder: str },
     /// Gives every slide a transition. The sound comes from a part of the deck.
@@ -116,7 +118,7 @@ enum SlideAnswer {
     Opened { facts: DeckFacts, notes: Vec<str>, is_old: bool, has_macros: bool, guard: slide_files.Guard },
     /// The file can't be opened. `needs` is whether a password helps, and `wrong` whether the last one did not fit.
     Refused { message: str, needs: bool, wrong: bool },
-    Changed { facts: DeckFacts, at: Option<DeckPlace>, then: SlideThen, made: Vec<str>, renamed: Vec<(str,str)> = [], animation: Option<u64> = .None },
+    Changed { facts: DeckFacts, at: Option<DeckPlace>, then: SlideThen, made: Vec<str>, renamed: Vec<(str,str)> = [], animation: Option<u64> = .None, note: str = "" },
     Failed { message: str },
     Typing { of: slide_files.WordsOf, words: slide_files.Words, is_new: bool },
     Copied { text: str, count: u64, is_slides: bool, token: u64 },
@@ -540,6 +542,31 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             o.keep(at,"")
             o.settle(mut d.count,if is_slides { ids.clone() } else { [slide] })?
             .Changed { facts: o.facts(), at: .None, then: if is_slides { .OpenSlides } else { .SelectNew }, made: ids }
+        }
+        .PasteRich { slide, rich, plain, at } => {
+            o.untype()
+            let size = o.ed.deck.size()
+            let made: Vec<std.json.Value> = []
+            let note = rich.left_out() ?? ""
+            let done = false
+            if rich_on_slide(rich,slide,size.w,size.h) is .Some(page) {
+                let tried = try o.ed.edit(loose.list(page.ops),d.files(page.files.clone()))
+                match move tried {
+                    .Ok(answers) => {
+                        made = answers
+                        done = true
+                        note = office_html.Rich { skipped_pictures: rich.skipped_pictures+page.lost, is_cut: rich.is_cut }.left_out() ?? ""
+                    }
+                    .Err(e) => if plain.is_empty() { fail e }
+                }
+            }
+            if !done {
+                if plain.is_empty() { fail office_files.Error { message: "There is nothing on the clipboard that can go on a slide." } }
+                made = o.ed.edit(loose.list(plain),d.files([]))?
+            }
+            o.keep(at,"")
+            o.settle(mut d.count,[slide])?
+            .Changed { facts: o.facts(), at: .None, then: .SelectNew, made: ids_made(made), note }
         }
         .Draw { want } => .Drawn(d.draw(mut o,want))
         .Thumb { slide, number, width } => {

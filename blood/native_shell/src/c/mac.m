@@ -768,8 +768,37 @@ uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
     return g_tray != nil;
 }
 
-// `ui.desktop` reads the clipboard here.
-uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
+// `ui.desktop` reads files and pictures off the clipboard here. This reads HTML.
+uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) {
+    if (kind != COWORK_CLIP_HTML) return 0;
+    @autoreleasepool {
+        // The second call, with enough room, gets what the first one read.
+        static NSData *kept;
+        if (!kept || cap < kept.length) {
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            NSString *html = [board stringForType:NSPasteboardTypeHTML];
+            kept = html ? [html dataUsingEncoding:NSUTF8StringEncoding] : [board dataForType:NSPasteboardTypeHTML];
+            if (kept.length == 0 || kept.length > COWORK_MAX_HTML) { kept = nil; return 0; }
+            if (kept.length > cap) return kept.length;
+        }
+        size_t len = kept.length;
+        memcpy(out, kept.bytes, len);
+        kept = nil;
+        return len;
+    }
+}
+
+uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) {
+    if (!text_len || !html_len || html_len > COWORK_MAX_HTML) return 0;
+    @autoreleasepool {
+        NSString *words = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
+        NSString *page = [[NSString alloc] initWithBytes:html length:html_len encoding:NSUTF8StringEncoding];
+        if (!words || !page) return 0;
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        [board clearContents];
+        return [board setString:words forType:NSPasteboardTypeString] && [board setString:page forType:NSPasteboardTypeHTML];
+    }
+}
 
 void cowork_shell_yield(void) {}
 

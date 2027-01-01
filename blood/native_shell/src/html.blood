@@ -1,0 +1,75 @@
+/// HTML on the clipboard, in the forms that systems and programs give it.
+namespace native_shell
+
+priv const BEFORE: str = "<html><head><meta charset=\"utf-8\"></head><body><!--StartFragment-->"
+priv const AFTER: str = "<!--EndFragment--></body></html>"
+
+/// The HTML that the bytes from the clipboard hold. Some programs write it in UTF-16, and Windows puts a header before it.
+fn read_html(bytes: [u8]) -> str {
+    let n = bytes.len
+    if n >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { return from_utf16(bytes[2..n], .Little) }
+    if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return from_utf16(bytes[2..n], .Big) }
+    if n >= 4 && bytes[0] != 0 && bytes[1] == 0 && bytes[3] == 0 { return from_utf16(bytes, .Little) }
+    if n >= 4 && bytes[0] == 0 && bytes[1] != 0 && bytes[2] == 0 { return from_utf16(bytes, .Big) }
+    let end = std.bytes.find_byte(bytes, 0, n, 0)
+    let all = bytes[0..end]
+    if std.bytes.starts_with(all, b"Version:") { return without_header(all) }
+    std.text.from_utf8_lossy(all)
+}
+
+@derive(Copy, Eq)
+priv enum ByteOrder { Little, Big }
+
+priv fn from_utf16(bytes: [u8], order: ByteOrder) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len / 2 {
+        let (a, b) = (bytes[i * 2].to_u16(), bytes[i * 2 + 1].to_u16())
+        let unit = if order == .Little { a | (b << 8) } else { (a << 8) | b }
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// One of the places that the header of Windows names.
+priv fn header_place(head: [u8], name: str) -> Option<u64> {
+    let at = std.bytes.find(head, 0, head.len, name)
+    if at == head.len { return .None }
+    let from = at + name.len()
+    let to = from
+    while to < head.len && head[to] >= '0' && head[to] <= '9' { to += 1 }
+    digits(head[from..to])
+}
+
+/// The document behind the header. Its styles and the table around copied cells stand outside of what was copied, so all of
+/// it stays.
+priv fn without_header(bytes: [u8]) -> str {
+    let first = std.bytes.find_byte(bytes, 0, bytes.len, '<')
+    let head = bytes[0..first]
+    let from = header_place(head, "StartHTML:") ?? header_place(head, "StartFragment:") ?? first
+    let to = header_place(head, "EndHTML:") ?? header_place(head, "EndFragment:") ?? bytes.len
+    if from < first || from >= to || to > bytes.len { return std.text.from_utf8_lossy(bytes[first..bytes.len]) }
+    std.text.from_utf8_lossy(bytes[from..to])
+}
+
+priv fn ten_digits(n: u64) -> str {
+    let text = "$n"
+    "${std.text.repeat("0", 10 - std.num.min(text.len(), 10))}$text"
+}
+
+priv fn header(start: u64, end: u64, from: u64, to: u64) -> str {
+    "Version:0.9\r\nStartHTML:${ten_digits(start)}\r\nEndHTML:${ten_digits(end)}\r\nStartFragment:${ten_digits(from)}\r\nEndFragment:${ten_digits(to)}\r\n"
+}
+
+/// HTML with the header that Windows wants before it.
+fn with_header(html: str) -> str {
+    let start = header(0, 0, 0, 0).len()
+    let from = start + BEFORE.len()
+    let to = from + html.len()
+    "${header(start, to + AFTER.len(), from, to)}$BEFORE$html$AFTER"
+}
+
+/// HTML that says how its letters are written, which other programs would guess.
+fn with_charset(html: str) -> str {
+    if html.starts_with("<meta charset") { html.clone() } else { "<meta charset=\"utf-8\">$html" }
+}

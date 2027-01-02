@@ -25,7 +25,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readBloodStringConst(source: string, name: string): string {
   const pattern = new RegExp(
-    `\\bpub\\s+const\\s+${name}\\s*:\\s*str\\s*=\\s*("(?:\\\\.|[^"\\\\])*")`,
+    `^\\s*pub\\s+const\\s+${name}\\s*:\\s*str\\s*=\\s*("(?:\\\\.|[^"\\\\])*")`,
+    "m",
   );
   const match = source.match(pattern);
   const raw = match ? match[1] : undefined;

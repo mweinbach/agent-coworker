@@ -264,7 +264,7 @@ describe("main CI workflow", () => {
       ["ci-macos.yml", macWorkflow],
     ] as const) {
       expect(content, name).not.toContain("setup-rust-cache");
-      expect(content, name).not.toContain("cargo ");
+      expect(content, name).not.toMatch(/\bcargo\b|CARGO_|\brustup\b|\brustc\b/i);
     }
   });
 

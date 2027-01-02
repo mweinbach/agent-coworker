@@ -73,6 +73,16 @@ jobs:
       - name: WebKit draws a page for html_preview
         run: ./html_preview/smoke.sh
 
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-bun
+
+      - name: Mobile Swift transport and release permissions
+        working-directory: .
+        run: >
+          bun run test --
+          test/mobile.native-transport-lifecycle.test.ts
+          test/mobile.native-permissions.test.ts
+
   blood-test:
     name: Blood tests (macos-arm64, ${{ matrix.part }})
     needs: gate

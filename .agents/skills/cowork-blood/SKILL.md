@@ -68,11 +68,11 @@ blood build protocol_schema.main -o /tmp/protocol-schema --dev
 
 ## 5. Interop Fixtures, Sandbox, & Dev Binaries
 
-- **Rust-Blood interop fixtures:** regenerate with `COWORK_WRITE_INTEROP_FIXTURE=1` (e.g. from `blood/`: `COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-storage --test integration write_rust_fixture` and `COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood`). Same env var applies to `config`, `inference`, `providers`, `sandbox`, `runtimes`, and `mcp`.
+- **Legacy Rust-Blood interop fixtures:** retained under `crates/*/tests/fixtures/interop/` (legacy; no longer required for Blood-only changes). If needed, regenerate Blood fixtures with `COWORK_WRITE_INTEROP_FIXTURE=1` (e.g. from `blood/`: `COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood`; same env var applies to `config`, `inference`, `providers`, `sandbox`, `runtimes`, and `mcp`).
 - **Sandbox live tests:** set `COWORK_TEST_NEEDS_SANDBOX=1` when running `sandbox/src/live_tests.blood` so missing `bwrap` fails instead of silently passing.
 - **Dev server, desktop, and CLI:** build into a scratch dir outside the workspace:
   `blood build server.main --dev --all-errors -o "$scratch/cowork-server"` (and `desktop.main`, `cli.main`; `--dev` reuses `blood test`'s object cache since `blood build` defaults to `--release`).
-  Run TS server integration tests with `COWORK_TEST_SERVER_BINARY="$scratch/cowork-server"` and a fresh `COWORK_HOME_OVERRIDE="$scratch/home"` outside the workspace using `bun run test`.
+  Run TS server integration tests from the repo root with `COWORK_TEST_SERVER_BINARY="$scratch/cowork-server"` and a fresh `COWORK_HOME_OVERRIDE="$scratch/home"` outside the workspace, passing explicit test file path(s) after `bun run test --` (e.g. `bun run test -- ./test/rust-server.http-and-rpc.integration.test.ts ./test/rust-server.jsonrpc-turns-and-tools.integration.test.ts ./test/rust-server.extensions-and-office.integration.test.ts`; unscoped `bun run test` skips server/CLI tests — see `blood/README.md`).
   Closing standard input (EOF) shuts down the Blood server. The Blood desktop's default home is `~/.cowork-blood-desktop` (distinct from Rust's `~/.cowork`).
 
 ## 6. High-Frequency Blood Syntax & Ownership Quick Reference

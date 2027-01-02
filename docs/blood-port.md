@@ -1,5 +1,7 @@
 # Porting Cowork from Rust to Blood
 
+> **Status:** Active development is now on Blood (`blood/`); Rust in `crates/` is legacy and is no longer maintained or checked in CI.
+
 This is the order we'll move Cowork from Rust to [Blood](https://github.com/anomalyco/blood). The Blood code lives in `blood/`, next to `crates/`. We're porting all of it, desktop app included. It's a rewrite, so we improve things as we go. Rust keeps shipping until the Blood version is ready to replace it.
 
 It's a big bet. `crates/` holds about 958,000 lines of Rust including tests, and Blood is a pre-alpha language with no compatibility promise before 1.0. So each step below ends in something we can check.

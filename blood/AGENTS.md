@@ -1,6 +1,6 @@
-# Cowork Blood Port (`blood/`)
+# Cowork Blood (`blood/`)
 
-In-progress Blood rewrite of Cowork (135+ packages; see [README.md](README.md), [desktop/README.md](desktop/README.md), [../docs/blood-port.md](../docs/blood-port.md), and [../.agents/skills/cowork-blood/SKILL.md](../.agents/skills/cowork-blood/SKILL.md)). Rust in `../crates/` still ships; keep shipping fixes in Rust and maintain Blood parity where tests expect it.
+Active, primary Blood codebase for Cowork (135+ packages; see [README.md](README.md), [desktop/README.md](desktop/README.md), [../docs/blood-port.md](../docs/blood-port.md), and [../.agents/skills/cowork-blood/SKILL.md](../.agents/skills/cowork-blood/SKILL.md)). Rust in `../crates/` is legacy and unmaintained; do not mirror fixes in Rust or maintain Rust parity.
 
 ## Toolchain & Setup
 
@@ -23,12 +23,12 @@ In-progress Blood rewrite of Cowork (135+ packages; see [README.md](README.md), 
 
 - **New package:** create `package.blood` with least `caps` (`caps: []` for pure code), add it to `workspace.blood`, add a dep and reachable call in `windows_check/{package.blood,src/main.blood}`, and document it in `blood/README.md`. **Never** list a binary `entry: "*.main"` package providing `std.sys.Host` in `windows_check` `deps` — CI cross-checks programs separately via `blood build <prog>.main --emit ir --target x86_64-pc-windows-msvc -o <tmp>`.
 - **Protocol (`protocol/src/`):** source of truth for `../crates/cowork-protocol/src/ws_jsonrpc_schema.json` (never hand-edit that JSON). Use `@derive(wire.Json)` (not `@derive(std.Json)`): `snake_case` fields serialize to `camelCase`; unknown keys are refused unless `open`; bare `Option<T>` means `null` (not omitted) — use `@wire.Json(optional)` for omitted keys (`null` is still refused unless `lenient`); `@wire.Json(non_empty)` rejects whitespace-only strings. Keep the **exact full wire method name** (including `cowork/` prefix) in `protocol/src/methods.blood`. Leave deprecated `task/*` methods out (`protocol_schema` copies them unchanged). Regenerate from `blood/` with:
-  `blood build protocol_schema.main -o /tmp/protocol-schema --dev && /tmp/protocol-schema ../crates/cowork-protocol/src/ws_jsonrpc_schema.json` (pass `--check` to verify), bump `WEBSOCKET_PROTOCOL_VERSION` identically in `protocol/src/versions.blood` and `../crates/cowork-protocol/src/lib.rs`, and keep `../src/shared/jsonrpcControlSchemas.ts` `.strict()`.
+  `blood build protocol_schema.main -o /tmp/protocol-schema --dev && /tmp/protocol-schema ../crates/cowork-protocol/src/ws_jsonrpc_schema.json` (pass `--check` to verify), bump `WEBSOCKET_PROTOCOL_VERSION` identically in `protocol/src/versions.blood`, `../src/shared/protocol.ts`, and `../docs/websocket-protocol.md`, and keep `../src/shared/jsonrpcControlSchemas.ts` `.strict()`.
 - **Embed scripts (all 5):** `config/*` -> `config_core/embed.sh`; `prompts/*` -> `prompts/embed.sh`; `skills/*` or `workflows/*` -> `builtin_files/embed.sh`; Noto Sans -> `drawing_fonts/embed.sh`; `desktop_kit/fonts/*` -> `desktop_kit/embed.sh` (`desktop_kit/src/inter.blood`).
 
 ## Interop, Sandbox, and Dev Binaries
 
-- **Rust-Blood interop fixtures:** regenerate with `COWORK_WRITE_INTEROP_FIXTURE=1` (e.g. `COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-storage --test integration write_rust_fixture` and `COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood`).
+- **Legacy Rust-Blood interop fixtures:** retained under `../crates/*/tests/fixtures/interop/` (legacy); if needed, regenerate Blood fixtures with `COWORK_WRITE_INTEROP_FIXTURE=1` (e.g. `COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood`).
 - **Sandbox live tests:** set `COWORK_TEST_NEEDS_SANDBOX=1` when running `sandbox/src/live_tests.blood` so missing `bwrap` fails instead of silently passing.
 - **Dev server, desktop, CLI:** build into a scratch dir outside the workspace with `blood build server.main --dev --all-errors -o "$scratch/cowork-server"` (and `desktop.main`, `cli.main`; pass `--dev` locally to reuse `blood test`'s object cache since `blood build` defaults to `--release`). Run TS server integration tests via `COWORK_TEST_SERVER_BINARY="$scratch/cowork-server"` and a fresh `COWORK_HOME_OVERRIDE="$scratch/home"` outside the workspace using `bun run test`. Closing stdin (EOF) shuts down the Blood server. The Blood desktop's default home is `~/.cowork-blood-desktop` (separate from Rust's `~/.cowork`).
 

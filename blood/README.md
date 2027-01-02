@@ -427,4 +427,4 @@ A method is one line in an enum in `protocol/src/methods.blood`, and its params 
 
 The `task/*` methods are the exception. Task mode is deprecated, so they have no Blood types and the generator copies them from the old file unchanged.
 
-If you change the protocol, also bump `WEBSOCKET_PROTOCOL_VERSION` in `protocol/src/versions.blood` and in `crates/cowork-protocol/src/lib.rs`.
+If you change the protocol, also bump `WEBSOCKET_PROTOCOL_VERSION` in `protocol/src/versions.blood`, `src/shared/protocol.ts`, and `docs/websocket-protocol.md`.

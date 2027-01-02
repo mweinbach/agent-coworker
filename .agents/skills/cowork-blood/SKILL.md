@@ -1,11 +1,11 @@
 ---
 name: cowork-blood
-description: "Use when writing, editing, testing, linting, or debugging Blood code in blood/, adding Blood packages, changing the WebSocket protocol (blood/protocol/ & wire.Json), running Blood desktop/server/CLI or interop tests, editing embedded config/prompts/skills/workflows/fonts, or adding/changing built-in Rust tools in crates/cowork-tools/ (Blood parity)."
+description: "Use when writing, editing, testing, linting, or debugging Blood code in blood/, adding Blood packages, changing the WebSocket protocol (blood/protocol/ & wire.Json), running Blood desktop/server/CLI or interop tests, or editing embedded config/prompts/skills/workflows/fonts."
 ---
 
-# Cowork Blood Port Workflow
+# Cowork Blood Workflow
 
-`blood/` is the in-progress Blood port of Cowork (135+ packages). Rust in `crates/` still ships, so keep shipping product fixes in Rust and mirror/maintain Blood parity where tests expect it. See `blood/AGENTS.md`, `docs/blood-port.md`, `blood/README.md`, and `blood/desktop/README.md`.
+`blood/` is the active Blood codebase for Cowork (135+ packages). Rust in `crates/` is legacy and unmaintained; implement product changes in Blood without mirroring them in Rust. See `blood/AGENTS.md`, `docs/blood-port.md`, `blood/README.md`, and `blood/desktop/README.md`.
 
 ## 1. Setup & Toolchain
 
@@ -49,7 +49,7 @@ Blood cannot embed files at compile time; gitignored generated files must be reg
 - Noto Sans font / fresh checkout -> `blood/drawing_fonts/embed.sh` (`drawing_fonts/src/noto_sans.blood`)
 - `blood/desktop_kit/fonts/*` (Inter) / fresh checkout -> `blood/desktop_kit/embed.sh` (`desktop_kit/src/inter.blood`)
 
-## 4. Packages, Protocol (`wire.Json`), & Rust-Blood Parity
+## 4. Packages & Protocol (`wire.Json`)
 
 - **Adding a new Blood package:** create `blood/<name>/package.blood` with least `caps` (`caps: []` for pure code), add `"<name>"` to `blood/workspace.blood`, add a dep + reachable call in `blood/windows_check/package.blood` and `blood/windows_check/src/main.blood`, and add a row in `blood/README.md`. **Never** add a binary `entry: "<pkg>.main"` package providing `std.sys.Host` to `windows_check` `deps` — CI cross-checks each program separately with `blood build <prog>.main --emit ir --target x86_64-pc-windows-msvc -o <tmp>`.
 - **Protocol source of truth (`blood/protocol/src/`):** generates `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. **Do not hand-edit `ws_jsonrpc_schema.json`.**
@@ -64,8 +64,7 @@ blood build protocol_schema.main -o /tmp/protocol-schema --dev
 ```
 
   Pass `--check` before the path to verify without writing.
-  - Bump `WEBSOCKET_PROTOCOL_VERSION` identically in **both** `blood/protocol/src/versions.blood` and `crates/cowork-protocol/src/lib.rs`, and keep matching TS schemas in `src/shared/jsonrpcControlSchemas.ts` `.strict()`.
-- **Built-in tool parity:** when adding or renaming a built-in Rust tool in `crates/cowork-tools/src/catalog.rs` or `crates/cowork-tools/tests/fixtures/interop/`, update the matching Blood package and parity tests (e.g. `blood/interactive_tools/src/lib.blood` and `blood/interactive_tools/src/interaction_tests.blood`).
+  - Bump `WEBSOCKET_PROTOCOL_VERSION` identically in `blood/protocol/src/versions.blood`, `src/shared/protocol.ts`, and `docs/websocket-protocol.md`, and keep matching TS schemas in `src/shared/jsonrpcControlSchemas.ts` `.strict()`.
 
 ## 5. Interop Fixtures, Sandbox, & Dev Binaries
 

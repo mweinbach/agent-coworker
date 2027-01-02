@@ -2,10 +2,12 @@
 
 This guide covers everything you need to start contributing to the project.
 
+> **Note:** Active development is in Blood (`blood/`). The Rust workspace in `crates/` is legacy and unmaintained (no longer checked in CI), retained for `crates/cowork-protocol/src/ws_jsonrpc_schema.json`, `crates/cowork-desktop/packaging/icons/`, and legacy interop fixtures.
+
 ## Prerequisites
 
-- **[Bun](https://bun.sh/)** v1.x or later (optional package manager, build/script runner, and TypeScript test runner)
-- **[Rust](https://rustup.rs/)** (`rustc` and `cargo`, Rust 2024 edition). On Linux, also install the desktop/Vulkan packages listed in `.github/actions/setup-linux-desktop/action.yml` and `bubblewrap` from `.github/actions/setup-linux-sandbox/action.yml` to run `cowork-desktop` and sandbox tests.
+- **[Bun](https://bun.sh/)** v1.x or later (package manager, dev/script runner, and TypeScript test runner)
+- **[Blood](https://github.com/anomalyco/blood)** — installed and updated via `blood/update.sh` (in a fresh git worktree, run `blood/bootstrap-worktree.sh` instead; see [blood/AGENTS.md](blood/AGENTS.md) for Linux/Windows LLVM prerequisites and `.github/actions/setup-linux-sandbox/action.yml` for `bubblewrap` on Linux)
 - **Node.js** v18+ (some build/mobile dependencies use Node APIs)
 - **Git**
 - At least one AI provider credential:
@@ -13,26 +15,23 @@ This guide covers everything you need to start contributing to the project.
   - **OpenAI** (`OPENAI_API_KEY`)
   - **Anthropic** (`ANTHROPIC_API_KEY`)
   - Optional: Codex CLI OAuth if you want an OpenAI-backed CLI login flow
+- *(Legacy/optional)* **Rust** (`rustc` and `cargo`) — only if working on the unmaintained `crates/` workspace.
 
 ## Getting Started
 
 ```bash
 git clone <repo-url> && cd agent-coworker
 
-# Native Rust surfaces (no JS install required):
-cargo build --workspace --bin cowork-server --bin cowork-desktop # Match `cargo test --workspace` feature unification
-./target/debug/cowork-desktop                  # Native Rune desktop app (default target directory)
-cargo run -p cowork-cli --bin cowork             # Rust CLI REPL
-cargo run -p cowork-server --bin cowork-server   # Standalone WebSocket server
-
-# Optional Bun/JS workspace deps (packaging scripts, docs checks, TS tests):
+# Install JS workspace deps and bootstrap the Blood toolchain/embeds:
 bun install
+blood/update.sh                 # Use blood/bootstrap-worktree.sh in a fresh git worktree
 
-# Bun convenience shortcuts:
-bun run start                   # Native Rune desktop app (builds sidecar + launches Rune)
-bun run dev                     # Hot-reload Blood desktop + auto-reload Blood server (use bun run dev:rust for the Rust Rune UI; pass -- --mode restart on Windows)
-bun run cli                     # Rust CLI REPL via cargo
-bun run serve                   # Standalone WebSocket server
+# Start the active Blood desktop + server with hot reload:
+bun run dev                     # Hot-reload Blood desktop + auto-reload Blood server
+
+# Legacy Rust Rune shortcuts (unmaintained):
+# bun run start                 # Native Rust Rune desktop app
+# bun run dev:rust              # Hot-reload Rust Rune desktop UI + Rust server
 ```
 
 ## Architecture Overview
@@ -138,11 +137,11 @@ The `ToolExecutionContext` in `crates/cowork-tools/src/context.rs` provides:
 
 ## Adding a WebSocket Message
 
-Follow these four steps whenever you add a new JSON-RPC request, result, or notification:
+Follow these steps whenever you add a new JSON-RPC request, result, or notification:
 
-1. **Add the type** to `blood/protocol/src/` and the method to `blood/protocol/src/methods.blood`, then [regenerate](blood/README.md#change-the-protocol) `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. Don't edit that file by hand. Add the Rust type to `crates/cowork-protocol/src/schemas.rs`, and update client control schemas in `src/shared/jsonrpcControlSchemas.ts` when consumed by TS clients.
-2. **Add validation** in `crates/cowork-protocol/` and `crates/cowork-server/src/jsonrpc.rs` when the message is client-originated.
-3. **Add the handler** in `crates/cowork-server/src/` (request routing) and/or `crates/cowork-harness/` (session logic).
+1. **Add the type** to `blood/protocol/src/` and the method to `blood/protocol/src/methods.blood`, then [regenerate](blood/README.md#change-the-protocol) `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. Don't edit that file by hand. Update client control schemas in `src/shared/jsonrpcControlSchemas.ts` (kept `.strict()`) when consumed by TS clients.
+2. **Bump `WEBSOCKET_PROTOCOL_VERSION`** identically in `blood/protocol/src/versions.blood`, `src/shared/protocol.ts`, and `docs/websocket-protocol.md`.
+3. **Add the handler** in `blood/` (server request routing and/or harness session logic; see [blood/README.md](blood/README.md)).
 4. **Update `docs/websocket-protocol.md`** with the new message format, fields, example JSON, and where it fits in the flow, then verify with `bun run docs:check`.
 
 The protocol doc is the source of truth for anyone building an alternative UI.
@@ -194,11 +193,13 @@ Credentials are stored separately from server configs:
 
 ## Testing
 
-Rust crate unit and integration tests (including the native Rune desktop app in `crates/cowork-desktop/`) run via **Cargo**, while TypeScript client, packaging, and black-box server integration tests use **Bun's test runner** (`test/`).
+Blood packages are checked, linted, and tested via `blood/check.sh` (never run bare `blood test` over the whole workspace — it OOMs), while TypeScript client, packaging, and server integration tests use **Bun's test runner** (`test/`).
 
 ```bash
-cargo test --workspace          # Run all Rust workspace tests (including cowork-desktop)
-bun run test                    # Run all TypeScript + black-box integration tests
+(cd blood && ./check.sh test --pkg <name>) # Run Blood tests for one or more packages (or --changed)
+(cd blood && ./check.sh check && ./check.sh lint) # Full Blood typecheck and lint
+bun run test                    # Run TypeScript unit tests (skips the 8 server/CLI tests by default)
+COWORK_TEST_INCLUDE_RUST=1 bun run test # Opt into the 8 server/CLI integration tests
 bun run test -- test/rust-server.http-and-rpc.integration.test.ts # Run a specific test file
 ```
 
@@ -212,10 +213,10 @@ Key testing patterns:
 ## Commits & PRs
 
 - **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`).
-- **Always run tests** before pushing: `cargo test --workspace && bun run test`
-- **CI**: CI does not run on pull requests or on single pushes, so test locally before merging. `.github/workflows/ci.yml`, `ci-macos.yml`, and `projections.yml` run on `main` every four hours. Each skips a scheduled run only when there are no new commits and its last run passed; after a failed run it tries again. To check a branch on demand, start one by hand with `gh workflow run ci.yml --ref <branch>`.
+- **Always run tests** before pushing: `(cd blood && ./check.sh check && ./check.sh lint)` (plus targeted `./check.sh test`) and `bun run test`
+- **CI**: CI does not run on pull requests or on single pushes, so test locally before merging. `.github/workflows/ci.yml` and `ci-macos.yml` run on `main` every four hours (skipping only when there are no new commits and the last run passed; after a failed run they try again). `.github/workflows/projections.yml` is manual-only (`workflow_dispatch`). To check a branch on demand, start one by hand with `gh workflow run ci.yml --ref <branch>`.
 - **Focused PRs**: Keep pull requests small and focused on a single concern.
-- **Code quality**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `bun run typecheck` (TypeScript strict, root + harness), `bun run check` (Biome), `bun run knip`, and `bun run docs:check` all run in CI.
+- **Code quality**: `blood/check.sh` (`check` and `lint`), `bun run typecheck` (TypeScript strict, root + harness), `bun run check` (Biome), `bun run knip`, and `bun run docs:check` all run in CI.
 
 Biome rejects unnecessary `else` branches, empty JavaScript blocks, and conditions made redundant
 by inferred types. Test fixtures are excluded from the latter two rules.

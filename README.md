@@ -4,6 +4,8 @@
 
 Cowork is a local-first AI work app for people who want an agent that can sit next to a real project, understand the files on disk, run the right tools, remember the thread, and hand work back in a form you can inspect.
 
+> **Active codebase:** Active development is on [Blood](https://github.com/anomalyco/blood) (`blood/`, run locally with `bun run dev`, published as `blood-dev-*` prereleases). The Rust workspace in `crates/` is legacy and no longer actively maintained.
+
 It is built for everyday computer work, not just chat. Open a workspace, pick your model, connect the tools you trust, and ask Cowork to help you make progress: change code, inspect files, research a question, create a plan, spin up helper agents, or resume a previous thread when you come back later.
 
 ## What You Can Do
@@ -284,17 +286,15 @@ The server creates an access token each time it starts and requires it from ever
 Common commands:
 
 ```bash
-cargo test --workspace      # run all Rust crate unit and integration tests
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-bun run test                # run all TS/client/black-box tests through the project runner
-bun run typecheck           # typecheck root and packages/harness
-bun run docs:check          # verify docs/protocol consistency against Rust's exported manifest
-bun run start               # build sidecar and run native Rune desktop app
 bun run dev                 # hot-reload Blood desktop UI + auto-reload Blood cowork-server
-bun run dev:rust            # hot-reload Rust Rune desktop UI + auto-reload Rust cowork-server (use -- --mode restart on Windows)
-bun run desktop:rune        # alias for bun run start
-bun run cli                 # run the Rust CLI REPL via cargo
+bun run test                # run TS/client tests through the project runner (skips 8 server/CLI tests by default)
+bun run typecheck           # typecheck root and packages/harness
+bun run check               # Biome lint and format check
+bun run docs:check          # verify docs/protocol consistency against the Blood-generated schema and versions.blood
+bun run start               # (legacy) build sidecar and run native Rust Rune desktop app
+bun run dev:rust            # (legacy) hot-reload Rust Rune desktop UI + Rust cowork-server
+bun run desktop:rune        # (legacy) alias for bun run start
+bun run cli                 # (legacy) run the Rust CLI REPL via cargo
 bun run harness:run         # run harness scenarios against cowork-server in report-only mode
 ```
 
@@ -319,7 +319,7 @@ Repository map:
 | `crates/cowork-harness/` | Agent turn loop, subagents, workflows, and session runtime |
 | `crates/cowork-mcp/` | MCP config, auth, and client lifecycle |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery |
-| `blood/` | In-progress [Blood](https://github.com/anomalyco/blood) port of the Rust code. Not shipped (see [docs/blood-port.md](./docs/blood-port.md)) |
+| `blood/` | Active [Blood](https://github.com/anomalyco/blood) codebase (server, harness, desktop, CLI; see [blood/README.md](./blood/README.md) and [docs/blood-port.md](./docs/blood-port.md)) |
 | `src/` | TypeScript client, shared contracts, model catalog, cost formatting, and platform helpers |
 | `apps/mobile/` | Optional Expo mobile companion |
 | `packages/harness/` | Developer harness scripts and validation |

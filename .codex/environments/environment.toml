@@ -5,24 +5,24 @@ name = "agent-coworker"
 script = 'bun install && { main_repo="$(git worktree list --porcelain 2>/dev/null | sed -n "1s/^worktree //p")"; if command -v blood >/dev/null 2>&1 || [ -x "${BLOOD_HOME:-$HOME/.blood}/default/blood" ] || { [ -n "$main_repo" ] && [ -d "$main_repo/blood/pkg" ] && [ -d "$main_repo/blood/vendor/psychoscript" ]; }; then blood/bootstrap-worktree.sh; fi; }'
 
 [[actions]]
-name = "Run Desktop"
-icon = "run"
-command = "bun run start"
-
-[[actions]]
 name = "Dev Desktop"
 icon = "run"
 command = "bun run dev"
 
 [[actions]]
-name = "Test (Rust)"
-icon = "tool"
-command = "cargo test --workspace"
+name = "Run Desktop (Legacy Rust)"
+icon = "run"
+command = "bun run start"
 
 [[actions]]
-name = "Check (Rust)"
+name = "Check & Lint (Blood)"
 icon = "tool"
-command = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings"
+command = "cd blood && ./check.sh check && ./check.sh lint"
+
+[[actions]]
+name = "Check (TS/Docs)"
+icon = "tool"
+command = "bun run docs:check && bun run providers:check && bun run typecheck && bun run check && bun run knip"
 
 [[actions]]
 name = "Test (TS)"

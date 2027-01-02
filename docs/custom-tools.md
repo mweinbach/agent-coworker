@@ -1,5 +1,7 @@
 # Building Custom Tools
 
+> **Legacy:** This guide covers the Rust `crates/cowork-tools/` crate, which is no longer maintained or checked in CI. Active development is in `blood/`.
+
 The `agent-coworker` toolbelt lives in the Rust `crates/cowork-tools/` crate. Developers can add new built-in tools by implementing the `BuiltinTool` trait and registering them in `create_builtin_tools()`. This guide explains how tools are structured, registered, and wired to approvals, cancellation, and path confinement.
 
 ## Tool Structure and Registration

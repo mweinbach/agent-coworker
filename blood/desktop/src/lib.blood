@@ -137,6 +137,7 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
     s.setup_models.grants = move startup
     if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
     s.user_home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    s.apply_env_flags(std.sys.Env.snapshot())
     if s.home == "" {
         // Blood has a home of its own. The one of the Rust app is only read, when the user brings it over.
         s.home = client.usual_home() catch { client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 } }

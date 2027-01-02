@@ -145,26 +145,25 @@ test "lead CRUD, folder validation, rollback, notices, and safe deletion work en
         assert clients.said.any({ s => s.frame.contains("cowork/lead/updated") && s.frame.contains(lead_id) })
 
         // Get & list & update.
-        let get_res = lead_route(home, .LeadGet(protocol.LeadIdParams { lead_id: lead_id.clone() }), clients)?
-        let .Some(.LeadGet(got)) = get_res else { assert false; return }
+        let .LeadGet(got) = lead_route(home, .LeadGet(protocol.LeadIdParams { lead_id: lead_id.clone() }), clients)?.reply else { assert false; return }
         assert got.lead.name == "Alpha Lead" && got.lead.folders.len() == 1 && got.lead.folders[0].path == real_a
 
-        let .Some(.LeadList(listed)) = lead_route(home, .LeadList(protocol.NoParams {}), clients)? else { assert false; return }
+        let .LeadList(listed) = lead_route(home, .LeadList(protocol.NoParams {}), clients)?.reply else { assert false; return }
         assert listed.leads.len() == 1
 
-        let .Some(.LeadUpdate(updated)) = lead_route(home, .LeadUpdate(protocol.LeadUpdateParams {
+        let .LeadUpdate(updated) = lead_route(home, .LeadUpdate(protocol.LeadUpdateParams {
             lead_id: lead_id.clone(),
             name: .Some("Beta Lead"),
             enabled: .Some(false),
-        }), clients)? else { assert false; return }
+        }), clients)?.reply else { assert false; return }
         assert updated.lead.name == "Beta Lead" && !updated.lead.enabled
 
-        // Add & remove folder (with symlink/trailing slash canonicalization).
-        let .Some(.LeadFolderAdd(after_add)) = lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
+        // Add & remove folder (with symlink/trailing slash canonicalization), plus no-op remove skips notice.
+        let .LeadFolderAdd(after_add) = lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
             lead_id: lead_id.clone(),
             path: real_b.clone(),
             access_mode: .Some(.ReadWrite),
-        }), clients)? else { assert false; return }
+        }), clients)?.reply else { assert false; return }
         assert after_add.lead.folders.len() == 2
 
         let remove_path = "${real_b}/"
@@ -173,11 +172,45 @@ test "lead CRUD, folder validation, rollback, notices, and safe deletion work en
             std.sys.Fs.symlink(real_b, link)?
             remove_path = link
         }
-        let .Some(.LeadFolderRemove(after_rm)) = lead_route(home, .LeadFolderRemove(protocol.LeadFolderRemoveParams {
-            lead_id: lead_id.clone(),
-            path: remove_path,
-        }), clients)? else { assert false; return }
+        let said_before = clients.said.len()
+        let rm_req = loose.object([
+            ("id", std.json.Value.from_u64(131)),
+            ("method", loose.text("cowork/lead/folder/remove")),
+            ("params", loose.object([("leadId", loose.text(lead_id)), ("path", loose.text(remove_path))])),
+        ]).encode()
+        let rm_raw = dispatch(home, mut peer, rm_req, mut clients)[0]
+        assert !rm_raw.contains("error") && clients.said.len() == said_before + 1
+        assert clients.said[said_before].frame.contains("cowork/lead/updated")
+
+        let noop_rm_req = loose.object([
+            ("id", std.json.Value.from_u64(132)),
+            ("method", loose.text("cowork/lead/folder/remove")),
+            ("params", loose.object([("leadId", loose.text(lead_id)), ("path", loose.text(real_b))])),
+        ]).encode()
+        let noop_raw = dispatch(home, mut peer, noop_rm_req, mut clients)[0]
+        assert !noop_raw.contains("error") && clients.said.len() == said_before + 1
+
+        let .LeadGet(after_rm) = lead_route(home, .LeadGet(protocol.LeadIdParams { lead_id: lead_id.clone() }), clients)?.reply else { assert false; return }
         assert after_rm.lead.folders.len() == 1 && after_rm.lead.folders[0].path == real_a
+
+        // Persisted unsettled root session (e.g. active in a sidecar) blocks deletion.
+        {
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            let .Some(row) = db.session(root_session_id)? else { assert false; return }
+            let busy_data = row.data.clone()
+            busy_data.has_pending_approval = true
+            let _ = db.save_session(storage.SessionChange { session_id: root_session_id.clone(), event_type: "test.busy", data: busy_data }, .Some(row.revision))?
+        }
+        assert (try lead_route(home, .LeadDelete(protocol.LeadIdParams { lead_id: lead_id.clone() }), clients)).is_err()
+        {
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            let .Some(row) = db.session(root_session_id)? else { assert false; return }
+            let clear_data = row.data.clone()
+            clear_data.has_pending_approval = false
+            let _ = db.save_session(storage.SessionChange { session_id: root_session_id.clone(), event_type: "test.clear", data: clear_data }, .Some(row.revision))?
+        }
 
         // Seed dedicated lead memory and delete; linked folder stays intact, private folders and session go.
         let mem_dir = lead_memory_dir(home, lead_id)
@@ -200,5 +233,84 @@ test "lead CRUD, folder validation, rollback, notices, and safe deletion work en
         defer storage.SessionDb.close(move db)
         assert db.get_lead(lead_id)?.is_none()
         assert db.is_deleted(root_session_id)?
+    }
+}
+
+test "lead routes reject paired phones, block unapproved folders without leaking existence, and stop escaping symlinks" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("server-leads-grants")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (base, work, home) = lead_fixture(tmp.path())?
+        let container = config.join(tmp.path(), "container")
+        let in_container = config.join(container, "child")
+        let opened_sidecar = config.join(tmp.path(), "opened-sidecar")
+        let outside_existing = config.join(tmp.path(), "outside-existing")
+        for dir in [container.clone(), in_container.clone(), opened_sidecar.clone(), outside_existing.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let real_opened = config.canonicalize_physical(opened_sidecar)
+        let real_outside = config.canonicalize_physical(outside_existing)
+        let outside_missing = config.join(config.canonicalize_physical(tmp.path()), "outside-missing")
+
+        // Standalone server (no --allow-workspace, no --allow-workspace-container).
+        let .Some(solo_roots) = launch_roots(Args { cwd: work.clone() }, base) else { assert false; return }
+        let solo_clients = Clients { workspaces: [project(work), project(real_opened)], roots: .Some(solo_roots) }
+        let peer = ready_peer(home, mut solo_clients)
+
+        // (a) Paired phones are rejected on cowork/lead/*.
+        let phone = Peer { phone: true }
+        let _ = dispatch(home, mut phone, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"cowork-mobile"}}}"#, mut solo_clients)
+        let _ = dispatch(home, mut phone, r#"{"method":"initialized","params":{}}"#, mut solo_clients)
+        let phone_resp = dispatch(home, mut phone, r#"{"id":2,"method":"cowork/lead/list","params":{}}"#, mut solo_clients)[0]
+        assert phone_resp.contains("-32600") && phone_resp.contains("paired phones")
+
+        // (b) Existing vs nonexistent unapproved dir produce the exact same error (no existence probe leak).
+        let req_existing = loose.object([
+            ("id", std.json.Value.from_u64(3)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([("name", loose.text("E")), ("folders", loose.list([loose.object([("path", loose.text(real_outside))])]))])),
+        ]).encode()
+        let req_missing = loose.object([
+            ("id", std.json.Value.from_u64(3)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([("name", loose.text("E")), ("folders", loose.list([loose.object([("path", loose.text(outside_missing))])]))])),
+        ]).encode()
+        let err_existing = dispatch(home, mut peer, req_existing, mut solo_clients)[0]
+        let err_missing = dispatch(home, mut peer, req_missing, mut solo_clients)[0]
+        assert err_existing.contains("error") && err_existing == err_missing
+
+        // (c) roots.primary and already-opened clients.workspaces are allowed.
+        let .LeadCreate(ok_solo) = lead_route(home, .LeadCreate(protocol.LeadCreateParams {
+            name: "Solo Lead",
+            folders: .Some([
+                protocol.LeadFolderInput { path: work.clone() },
+                protocol.LeadFolderInput { path: real_opened.clone() },
+            ]),
+        }), solo_clients)?.reply else { assert false; return }
+        assert ok_solo.lead.folders.len() == 2
+
+        // (d) Symlinks escaping an approved root (or container) are rejected.
+        if !(std.os.target() is .Windows) {
+            let escape_in_work = config.join(work, "escape")
+            std.sys.Fs.symlink(real_outside, escape_in_work)?
+            assert (try lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
+                lead_id: ok_solo.lead.id.clone(),
+                path: escape_in_work,
+            }), solo_clients)).is_err()
+
+            let escape_in_container = config.join(config.canonicalize_physical(container), "escape-child")
+            std.sys.Fs.symlink(real_outside, escape_in_container)?
+            let .Some(cont_roots) = launch_roots(Args { cwd: work.clone(), container: .Some(container) }, base) else { assert false; return }
+            let cont_clients = Clients { workspaces: cont_roots.projects.clone(), roots: .Some(cont_roots) }
+            assert (try lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
+                lead_id: ok_solo.lead.id.clone(),
+                path: escape_in_container,
+            }), cont_clients)).is_err()
+            let .LeadFolderAdd(with_child) = lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
+                lead_id: ok_solo.lead.id.clone(),
+                path: config.canonicalize_physical(in_container),
+            }), cont_clients)?.reply else { assert false; return }
+            assert with_child.lead.folders.len() == 3
+        }
     }
 }

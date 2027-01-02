@@ -22,6 +22,22 @@ test "a flag keeps only what differs from its default, and hides the page that n
     let busy = State { screen: .Settings, root: "/Example", link: .Open, running: "turn-1" }
     busy.act(.Set(.Flag("leads")))
     assert busy.flag("leads") && !busy.reconnect && busy.restart_due
+
+    let env_on = std.sys.EnvMap.empty().set("COWORK_ENABLE_LEADS", "1")?
+    let env_off = std.sys.EnvMap.empty().set("COWORK_ENABLE_LEADS", "0")?
+    let forced_on = State { screen: .Settings, root: "/Example", link: .Open }
+    forced_on.apply_env_flags(env_on)
+    assert forced_on.flag("leads") && forced_on.pages.env_leads == .Some(true)
+    forced_on.act(.Set(.Flag("leads")))
+    assert forced_on.flag("leads") && !forced_on.reconnect && forced_on.pages.options.flags.is_empty()
+    assert Options.read(forced_on.pages.options.saved(),true).flags.get_cloned("leads").is_none()
+
+    let forced_off = State { screen: .Settings, root: "/Example", link: .Open }
+    forced_off.pages.options.flags.insert("leads", true)
+    forced_off.apply_env_flags(env_off)
+    assert !forced_off.flag("leads") && forced_off.pages.env_leads == .Some(false)
+    forced_off.act(.Set(.Flag("leads")))
+    assert !forced_off.flag("leads") && forced_off.pages.options.flags.get_cloned("leads") == .Some(true)
 }
 
 test "without Canvas a file opens in the whole window, and closing that leaves the chat" {

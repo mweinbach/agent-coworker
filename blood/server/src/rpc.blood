@@ -148,6 +148,16 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if typed is .SessionDelete(r) && clients.live.contains(r.target_session_id) {
                 return [protocol.refuse(.Some(id.clone()),harness.invalid("End the running turn before deleting this thread."))]
             }
+            if is_lead_request(typed) {
+                if peer.phone {
+                    return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"Leads is not available from paired phones."))]
+                }
+                let handled = lead_route(home,typed,clients) catch {
+                    e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))]
+                }
+                if handled.notify { clients.tell(reply_news(home,typed,handled.reply)) }
+                return synchronous_frames(mut peer,id,handled.reply)
+            }
             let special = local_route(home,typed,mut peer,clients) catch {
                 e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))]
             }
@@ -285,7 +295,6 @@ fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sh
 fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clients: Clients) -> Option<protocol.Reply>
     needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
     if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
-    if lead_route(home,typed,clients)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
     if typed is .CommandList(p) { return .Some(harness.command_list(home,p.thread_id,skill_commands(home))?) }
     if extensions_route(home,typed)? is .Some(v) {

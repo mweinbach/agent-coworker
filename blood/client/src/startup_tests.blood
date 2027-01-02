@@ -70,3 +70,13 @@ test "a server that can't start says why, and only that" {
     assert did_not_start("It stopped.",.Some(" \n")).message.starts_with("It stopped. Check that the folder")
     assert did_not_start("It stopped.",.Some(std.text.repeat("é",2_000))).message.len() < 500
 }
+
+test "COWORK_ENABLE_LEADS in the captured environment overrides Options.leads" {
+    let env_on = std.sys.EnvMap.empty().set("COWORK_ENABLE_LEADS", "1")?
+    let env_off = std.sys.EnvMap.empty().set("COWORK_ENABLE_LEADS", "0")?
+    let empty = Runtime {}
+    assert !resolved_leads(Options { dir: "/w", leads: false }, empty)
+    assert resolved_leads(Options { dir: "/w", leads: true }, empty)
+    assert resolved_leads(Options { dir: "/w", leads: false }, Runtime { env: env_on })
+    assert !resolved_leads(Options { dir: "/w", leads: true }, Runtime { env: env_off })
+}

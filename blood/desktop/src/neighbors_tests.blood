@@ -219,3 +219,15 @@ test "with leads enabled idle project switches keep the server alive and respect
     assert d.near.orders.len() == 2 && d.near.orders[0] is .Shut(gone) && gone == PLANS && d.near.orders[1] is .Open("/Example/Extra")
     assert d.near.has(NOTES_PROJECT)
 }
+
+test "with leads enabled explicit restart reconnects the server when idle instead of staying joined" {
+    let d = at_work_in_notes()
+    d.main.running = ""
+    d.main.pages.options.flags.insert("leads",true)
+    assert d.main.link is .Open && !d.main.chrome.others_work
+    d.main.act(.Reconnect)
+    assert d.main.reconnect && !d.main.chrome.joining && d.main.error == ""
+    d.main.reconnect = false
+    d.main.connect_again()
+    assert d.main.reconnect && !d.main.chrome.joining
+}

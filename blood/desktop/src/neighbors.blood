@@ -83,7 +83,7 @@ fn State.join_project(mut s: State) {
 
 /// Connects again. The server itself starts again only if that stops nobody.
 fn State.connect_again(mut s: State) {
-    if (s.chrome.others_work || s.flag("leads")) && !s.chrome.joined.is_empty() { s.join_project() } else { s.reconnect = true }
+    if s.chrome.others_work && !s.chrome.joined.is_empty() { s.join_project() } else { s.reconnect = true }
 }
 
 /// The main window comes back to a project that was followed.

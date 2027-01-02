@@ -92,7 +92,7 @@ pub fn own_version() -> str needs { std.sys.Fs, std.sys.Process } { config.insta
 fn Runtime.capture() -> Runtime needs { std.sys.Env, std.sys.Process } {
     // The agent's commands need the user's own environment, and the server hands it on to them.
     let env = runtime_core.user_env(std.sys.Env.snapshot())
-    for k in ["COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH"] {
+    for k in ["COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH","COWORK_ENABLE_LEADS"] {
         if std.sys.Env.var(k) is .Some(value) { env = env.clone().set(k,value) ?? continue }
     }
     let program = if std.os.argv0_bytes() is .Some(raw) { raw.to_str() ?? "" } else { "" }
@@ -127,6 +127,10 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails
     sibling
 }
 
+fn resolved_leads(o: Options, runtime: Runtime) -> bool {
+    config.env_flag(runtime.env, "COWORK_ENABLE_LEADS") ?? o.leads
+}
+
 fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let dir = config.canonicalize(o.dir)
     let metadata = std.sys.Fs.stat(dir) catch { _ => fail problem(FOLDER_GONE) }
@@ -139,7 +143,7 @@ fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys
     // attaches to a server never changes how long it lives.
     env = env.set("COWORK_DESKTOP_PARENT_MANAGED","1") catch { _ => fail problem("Could not tell cowork-server who started it.") }
     env = env.set("COWORK_ENABLE_WORKFLOWS",if o.workflows { "1" } else { "0" }) catch { _ => fail problem("Could not set up workflows.") }
-    env = env.set("COWORK_ENABLE_LEADS",if o.leads { "1" } else { "0" }) catch { _ => fail problem("Could not set up Leads.") }
+    env = env.set("COWORK_ENABLE_LEADS",if resolved_leads(o, runtime) { "1" } else { "0" }) catch { _ => fail problem("Could not set up Leads.") }
     let args: Vec<str> = ["--dir", dir.clone(), "--host", "127.0.0.1", "--port", "${o.port}", "--json"]
     o.append_mobile(mut args)?
     o.startup.append_to(mut args)?

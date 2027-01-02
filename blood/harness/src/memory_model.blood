@@ -59,15 +59,17 @@ pub fn generate_memories(home: Home, cwd: Option<str>, folder: Option<str>, thre
     check_scope(home,cwd)?
     let row = stored_chat(home,thread.trim())?
     settled_session(row.data)?
+    let lead_folder = lead_memory_folder(home,row.session_id)?
+    let target = if folder.is_some() { folder.clone() } else { lead_folder.clone() }
     let models = memory_models(workspace_home(home)?,row.data)?
-    if models.is_empty() { return provide { tool_core.NoHost } { notes(home,cwd,folder,.Generate(thread.clone()))? } }
+    if models.is_empty() { return provide { tool_core.NoHost } { notes(home,cwd,target,.Generate(thread.clone()))? } }
     // The folder is checked before anybody is asked.
-    let _ = provide { tool_core.NoHost } { notes(home,cwd,folder,.Read)? }
-    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,folder,0)? }
-    let own = advanced_memory_store(home).workspace_folder_key()
-    if (folder ?? own).trim() == own { remember_progress(home,row.session_id,done.through)? }
+    let _ = provide { tool_core.NoHost } { notes(home,cwd,target,.Read)? }
+    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,target,0)? }
+    let own = lead_folder ?? advanced_memory_store(home).workspace_folder_key()
+    if (target ?? own).trim() == own { remember_progress(home,row.session_id,done.through)? }
     if done.problem != "" { fail invalid(done.problem) }
-    provide { tool_core.NoHost } { notes(home,cwd,folder,.Read)? }
+    provide { tool_core.NoHost } { notes(home,cwd,target,.Read)? }
 }
 
 priv fn stored_chat(home: Home, thread: str) -> storage.SessionRecord needs { Disk } fails { protocol.Fault } {

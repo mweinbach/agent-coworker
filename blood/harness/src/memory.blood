@@ -120,11 +120,19 @@ fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryEdit)
             defer storage.SessionDb.close(move db)
             let row = require(mut db,home,id.trim())?
             settled_session(row.data)?
+            let lead_folder = lead_memory_folder_in(home,mut db,row.session_id)?
+            let target = if folder.is_some() { folder.clone() } else { lead_folder.clone() }
+            if folder.is_none() && target is .Some(resolved) {
+                label = resolved.clone()
+                dir = store.resolve_scope_dir("workspace",target) catch { _ => fail invalid("Invalid memory folder.") }
+                managed_path(home.root,dir)?
+            }
             // This is full-history backfill, regardless of the automatic writeback
             // cursor. Writes are idempotent if a turn claims the revision mid-save.
-            let through = generate_memory_history(home,row,folder)?
+            let through = generate_memory_history(home,row,target)?
             if through > row.data.messages.len() { fail busy() }
-            if label == store.workspace_folder_key() && through > (row.data.last_memory_generated_index ?? 0) {
+            let own = lead_folder ?? store.workspace_folder_key()
+            if label == own && through > (row.data.last_memory_generated_index ?? 0) {
                 row.data.last_memory_generated_index = .Some(through)
                 let change = storage.SessionChange {
                     session_id: row.session_id.clone(), event_type: "advanced_memory_generate", data: row.data.clone(),

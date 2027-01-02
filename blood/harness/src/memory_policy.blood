@@ -28,13 +28,18 @@ fn with_memory(home: Home, muted: bool, mut ctx: tool_core.Context) needs { std.
     if current.workspace_settings is .Some(saved) { ctx.advanced_memory = saved.advanced_memory ?? false }
 }
 
+fn lead_memory_folder_in(home: Home, mut db: storage.SessionDb, session_id: str) -> Option<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    if !home.leads || session_id.trim().is_empty() { return .None }
+    let .Some(lead) = (db.get_lead_by_session(session_id) catch { _ => fail busy() }) else { return .None }
+    .Some("lead-${lead.id}")
+}
+
 fn lead_memory_folder(home: Home, session_id: str) -> Option<str> needs { Disk } fails { protocol.Fault } {
     if !home.leads || home.root.trim().is_empty() || session_id.trim().is_empty() { return .None }
     if !(std.sys.Fs.exists(config.join(home.root, "sessions.db")) ?? false) { return .None }
     let db = open_store(home.root)?
     defer storage.SessionDb.close(move db)
-    let .Some(lead) = (db.get_lead_by_session(session_id) catch { _ => fail busy() }) else { return .None }
-    .Some("lead-${lead.id}")
+    lead_memory_folder_in(home, mut db, session_id)?
 }
 
 /// Applies dedicated writable memory and read-only linked folder memories when `session_id`

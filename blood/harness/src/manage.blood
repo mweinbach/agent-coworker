@@ -33,7 +33,7 @@ fn management_db(home: Home) -> storage.SessionDb needs { Disk } fails { protoco
     storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
 }
 
-fn settled_session(data: storage.SessionData) fails { protocol.Fault } {
+pub fn settled_session(data: storage.SessionData) fails { protocol.Fault } {
     if running(data) || (data.execution_state ?? .Completed).needs_owner() || data.has_pending_ask || data.has_pending_approval {
         fail invalid("Finish the pending turn or decision first.")
     }

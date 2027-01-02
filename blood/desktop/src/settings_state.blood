@@ -31,6 +31,8 @@ struct Pages {
     system_dark: bool = true,
     /// What the system asks of every app, whatever the settings here say.
     ease: SystemEase = SystemEase {},
+    /// Runtime-only override from `COWORK_ENABLE_LEADS`; not written to preferences.
+    env_leads: Option<bool> = .None,
 }
 
 /// The dialog that is open over the page.

@@ -37,10 +37,12 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         meta: if shared { "Stop the current session in Remote access before hiding this page." } else { "" } }) { mut v =>
         limited_switch(mut v,p,"remote","Remote access",Flip { on: s.flag("remoteAccess") || shared, can: !shared },.Set(.Flag("remoteAccess")))
     }
+    let leads_locked = s.pages.env_leads.is_some()
+    let leads_on = s.flag("leads")
     setting(mut v,p,"leads",Setting { title: "Leads (Alpha)", about: "Create persistent coordinators linked to folders. Restarts the server when idle; turning this off keeps existing Lead data.",
-        meta: if s.restart_due { "A chat is still working. The server restarts with your changes once it finishes." } else { "" },
-        badge: if s.flag("leads") { "Alpha" } else { "" } }) { mut v =>
-        switch(mut v,p,"leads","Leads (Alpha)",s.flag("leads"),.Set(.Flag("leads")))
+        meta: if leads_locked { "Controlled by the COWORK_ENABLE_LEADS environment variable." } else if s.restart_due { "A chat is still working. The server restarts with your changes once it finishes." } else { "" },
+        badge: if leads_on { "Alpha" } else { "" } }) { mut v =>
+        limited_switch(mut v,p,"leads","Leads (Alpha)",Flip { on: leads_on, can: !leads_locked },.Set(.Flag("leads")))
     }
 
     section_header(mut v,p,"start","Projects","Cowork keeps the folder paths and unsent messages on this computer only.",28.0) { mut v => nothing(mut v) }

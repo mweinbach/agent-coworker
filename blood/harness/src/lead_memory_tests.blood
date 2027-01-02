@@ -70,3 +70,55 @@ test "tool_access and turn_memory_prompt attach dedicated and linked memory for 
         assert ctx_plain.memory_folder_override.is_none() && ctx_plain.extra_read_memory_folders.is_empty() && !ctx_plain.advanced_memory
     }
 }
+
+test "advanced memory generation defaults to lead folder when leads is enabled and respects explicit folder or flag off" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-lead-gen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize_physical(tmp.path())
+        let root = config.join(base, ".cowork")
+        let lead_dir = config.join(config.join(root, "leads"), "lgen")
+        for dir in [root.clone(), lead_dir.clone()] { std.sys.Fs.make_dir_all(dir)? }
+
+        let now = config.now_iso()
+        let msg = std.json.Value.parse(r#"{"role":"user","content":"Remember that deployments happen on Tuesdays."}"#)?
+        let reply = std.json.Value.parse(r#"{"role":"assistant","content":"Noted."}"#)?
+        let data = storage.SessionData {
+            provider: .Openai,
+            model: "gpt-5.4",
+            title: "Lead",
+            working_directory: lead_dir.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            messages: [msg, reply],
+        }
+        {
+            let db = storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() })?
+            defer storage.SessionDb.close(move db)
+            let _ = db.save_session(storage.SessionChange { session_id: "lead-sess-gen", event_type: "session.created", data }, .Some(0))?
+            let _ = db.create_lead(storage.NewLead { id: "lgen", name: "Gen Lead", root_session_id: "lead-sess-gen" })?
+        }
+
+        let home = Home { cwd: lead_dir.clone(), root: root.clone(), provider: .Openai, model: "gpt-5.4", leads: true, memory: .Automatic }
+        let res = notes(home, .None, .None, .Generate("lead-sess-gen"))?
+        assert res.event.folder == "lead-lgen"
+        assert !res.event.memories.is_empty()
+        let lead_mem_dir = config.join(config.join(root, "memories"), "lead-lgen")
+        let chats = config.join(root, "chats")
+        let hashed_key = memory_tools.folder_key_for_workspace(lead_dir, chats)
+        assert std.sys.Fs.exists(lead_mem_dir)?
+        assert !(std.sys.Fs.exists(config.join(config.join(root, "memories"), hashed_key))?)
+
+        // Explicit folder overrides default.
+        let explicit = notes(home, .None, .Some("custom-folder"), .Generate("lead-sess-gen"))?
+        assert explicit.event.folder == "custom-folder"
+        assert std.sys.Fs.exists(config.join(config.join(root, "memories"), "custom-folder"))?
+
+        // With leads disabled, generation uses the hashed workspace folder.
+        let home_off = home.clone()
+        home_off.leads = false
+        let plain = notes(home_off, .None, .None, .Generate("lead-sess-gen"))?
+        assert plain.event.folder == hashed_key
+        assert std.sys.Fs.exists(config.join(config.join(root, "memories"), hashed_key))?
+    }
+}

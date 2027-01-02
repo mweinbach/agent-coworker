@@ -20,9 +20,17 @@ priv fn usual_flag(id: str) -> bool {
     false
 }
 
-fn State.flag(s: State, id: str) -> bool { s.pages.options.flags.get_cloned(id) ?? usual_flag(id) }
+fn State.apply_env_flags(mut s: State, env: std.sys.EnvMap) {
+    s.pages.env_leads = config.env_flag(env, "COWORK_ENABLE_LEADS")
+}
+
+fn State.flag(s: State, id: str) -> bool {
+    if id == "leads" && s.pages.env_leads is .Some(on) { return on }
+    s.pages.options.flags.get_cloned(id) ?? usual_flag(id)
+}
 
 fn State.flip_flag(mut s: State, id: str) {
+    if id == "leads" && s.pages.env_leads.is_some() { return }
     let on = !s.flag(id)
     if !on && ((id == "canvas" && s.pending_file_changes()) || (id == "remoteAccess" && s.remote.host != "")) { return }
     let known = id is "canvas" | "remoteAccess" | "leads" || experiments().any({ f => f.id == id })

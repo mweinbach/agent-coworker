@@ -14,13 +14,12 @@ import {
   resolveDocReferencePath,
   validateReferencedPaths,
 } from "../packages/harness/src/check_docs";
-import { loadRustProtocolSchemaManifest } from "../packages/harness/src/protocolManifest";
+import { loadProtocolSchemaManifest } from "../packages/harness/src/protocolManifest";
 import { WEBSOCKET_PROTOCOL_VERSION } from "../src/shared/protocol";
 
-// Export the Rust protocol manifest at suite load, outside per-test timeouts:
-// on a cold target dir `cargo run` compiles cowork-protocol first. Later calls
-// read the loader's in-process cache.
-loadRustProtocolSchemaManifest();
+// Warm the protocol manifest cache at suite load from ws_jsonrpc_schema.json
+// and blood/protocol/src/versions.blood.
+loadProtocolSchemaManifest();
 
 function repoRoot(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -214,14 +213,16 @@ describe("docs checker parity", () => {
     }
   });
 
-  test("Rust protocol schema manifest matches the TS protocol version and method counts", async () => {
-    const manifest = loadRustProtocolSchemaManifest();
+  test("protocol schema manifest matches versions, method counts, and ws_jsonrpc_schema.json", async () => {
+    const manifest = loadProtocolSchemaManifest();
 
+    expect(manifest.protocolVersion).toBe("0.1");
+    expect(manifest.subprotocol).toBe("cowork.jsonrpc.v1");
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
-    expect(manifest.namespaces).toHaveLength(21);
     expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(174);
     expect(manifest.methods.requests).toContain("cowork/workspace/office/open");
     expect(manifest.methods.requests).toContain("cowork/workspace/office/save");
+    expect(manifest.methods.results.length).toBeGreaterThanOrEqual(173);
     expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(35);
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",

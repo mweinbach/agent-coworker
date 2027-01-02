@@ -4,9 +4,6 @@ name: Projections
 # `projections compare --ci` reads only push and pull_request runs. To look at a result, download the artifact and
 # run `projections show --from <id>.json`.
 on:
-  schedule:
-    # Every four hours. GitHub runs schedules on the default branch only.
-    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 permissions:

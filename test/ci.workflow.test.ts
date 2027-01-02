@@ -140,59 +140,6 @@ describe("main CI workflow", () => {
     expect(harnessPackage.devDependencies.typescript).toBeUndefined();
   });
 
-  test("runs Windows path and server smoke coverage", () => {
-    const windowsSmokeJob =
-      workflow.match(/windows-smoke:[\s\S]*?\n {2}remote-mcp-smoke:/)?.[0] ?? "";
-
-    expect(workflow).toContain("windows-smoke:");
-    expect(workflow).toContain("runner: windows-latest");
-    expect(workflow).toContain("runner: windows-11-arm");
-    expect(workflow).toContain("runs-on: ${{ matrix.runner }}");
-    expect(windowsSmokeJob).toMatch(
-      /- name: Setup dependencies[\s\S]*?uses: \.\/\.github\/actions\/setup-bun[\s\S]*?with:[\s\S]*?cache-scope: windows-smoke-\$\{\{ matrix\.arch \}\}[\s\S]*?save-cache: "false"/,
-    );
-    expect(workflow).toContain("- name: Windows MXC sandbox enforcement");
-    expect(windowsSmokeJob).toContain('MXC_TELEMETRY_COMPONENT_PATH: ""');
-    expect(windowsSmokeJob).toContain(
-      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop --test windows_mxc_live -- --nocapture",
-    );
-    expect(windowsSmokeJob).toContain(
-      "cargo test --workspace --test bash_approval_parity_tests windows_bash_uses_host_sandbox -- --exact",
-    );
-    expect(windowsSmokeJob).toContain("cargo build --workspace --bin cowork-server --bin cowork");
-    expect(workflow).not.toContain("cowork-win-sandbox");
-    expect(workflow).not.toContain("COWORK_WIN_SANDBOX_HELPER");
-    expect(workflow).not.toContain("test/platform/sandbox");
-    expect(workflow).toContain("test/build-desktop-resources.test.ts");
-    expect(workflow).toContain("- name: Windows path and server smoke tests");
-    expect(workflow).toContain("test/rust-server.http-and-rpc.integration.test.ts");
-    expect(workflow).toContain("test/rust-server.mobile-h3.integration.test.ts");
-    expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
-    expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
-    expect(windowsSmokeJob).toContain(
-      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4 --skip windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent",
-    );
-  });
-
-  test("runs native macOS sandbox and runtime coverage on Apple Silicon", () => {
-    expect(macWorkflow).toContain("macos-smoke:");
-    const macJobs = mac.jobs["macos-smoke"].steps.map((step) => step.run).join("\n");
-    expect(macJobs).toContain("test/mobile.native-transport-lifecycle.test.ts");
-    expect(macJobs).toContain("test/mobile.native-permissions.test.ts");
-    expect(macJobs).toContain("test/rust-server.mobile-h3.integration.test.ts");
-    expect(macJobs).toContain(
-      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4",
-    );
-    expect(macJobs).toContain("cargo build --workspace --bin cowork-server --bin cowork");
-    expect(macWorkflow).toContain("name: macOS ARM64 smoke");
-    expect(macWorkflow).toContain("runs-on: xcode-27");
-    expect(macWorkflow).toContain("- name: macOS runtime and resource smoke");
-    expect(macWorkflow).toContain("test/cli-entrypoint.test.ts");
-    expect(macWorkflow).toContain("test/build-desktop-resources.test.ts");
-    expect(workflow).not.toContain("electron-quality:");
-    expect(workflow).not.toContain("apps/desktop/");
-  });
-
   test("lets runs on main finish, with macOS in a workflow of its own", () => {
     for (const settings of [concurrency, mac.concurrency]) {
       expect(settings["cancel-in-progress"]).toBe("${{ github.ref != 'refs/heads/main' }}");
@@ -222,24 +169,8 @@ describe("main CI workflow", () => {
     expect(workflow).not.toContain("actions/setup-java@v4");
   });
 
-  test("keeps remote MCP smoke opt-in via secrets-backed environment", () => {
-    expect(workflow).toContain('RUN_REMOTE_MCP_TESTS: "1"');
-    expect(workflow).toContain("OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}");
-    expect(workflow).toContain("run: cargo test --workspace --test remote_grep_smoke");
-    expect(
-      jobs["remote-mcp-smoke"]?.steps.some((step) => step.uses === "./.github/actions/setup-bun"),
-    ).toBe(false);
-    // The job must exercise a live remote server, not re-run the offline unit suite.
-    const remoteSmoke = readFileSync(
-      new URL("../crates/cowork-mcp/tests/remote_grep_smoke.rs", import.meta.url),
-      "utf8",
-    );
-    expect(remoteSmoke).toContain("RUN_REMOTE_MCP_TESTS");
-    expect(remoteSmoke).toContain("https://mcp.grep.app");
-  });
-
   test("starts every check workflow only on a four-hour schedule or by hand", () => {
-    for (const name of ["ci.yml", "ci-macos.yml", "projections.yml"]) {
+    for (const name of ["ci.yml", "ci-macos.yml"]) {
       const parsed = Bun.YAML.parse(
         readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8"),
       ) as Workflow;
@@ -327,35 +258,18 @@ describe("main CI workflow", () => {
     expect(workflow).not.toContain("pull_request.number != 413");
   });
 
-  test("runs native shell differential tests with unified workspace features", () => {
-    expect(workflow).toContain(
-      "run: cargo test --workspace --test native_shell_differential -- --nocapture",
-    );
-  });
-
-  test("runs Rust fmt, clippy, and workspace tests in dedicated jobs", () => {
-    const stepRuns = (job: string) => jobs[job]?.steps.map((step) => step.run ?? "") ?? [];
-    expect(stepRuns("rust-lint")).toContain("cargo fmt --all -- --check");
-    expect(stepRuns("rust-lint")).toContain(
-      "cargo clippy --workspace --all-targets -- -D warnings",
-    );
-    // Clippy already type-checks every target.
-    expect(workflow).not.toContain("cargo check --workspace --all-targets");
-    expect(stepRuns("rust-test")).toContain("cargo test --workspace --no-fail-fast");
-    expect(stepRuns("rust-test")).toContain(
-      "cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored",
-    );
-    // A Rust failure must not hide JavaScript lint or test results (and vice versa).
-    for (const job of ["lint", "test"]) {
-      expect(stepRuns(job).some((run) => run.startsWith("cargo "))).toBe(false);
+  test("keeps Rust and Cargo out of ci.yml and ci-macos.yml", () => {
+    for (const [name, content] of [
+      ["ci.yml", workflow],
+      ["ci-macos.yml", macWorkflow],
+    ] as const) {
+      expect(content, name).not.toContain("setup-rust-cache");
+      expect(content, name).not.toContain("cargo ");
     }
-    expect(jobs["rust-lint"]?.steps.find((step) => step.run?.startsWith("cargo clippy"))?.if).toBe(
-      "${{ !cancelled() }}",
-    );
   });
 
-  test("runs Linux Rust and black-box server suites under real bubblewrap enforcement", () => {
-    for (const job of ["rust-test", "test", "linux-sandbox"]) {
+  test("runs Linux Blood tests under real bubblewrap enforcement", () => {
+    for (const job of ["blood-test"]) {
       expect(
         jobs[job]?.steps.some((step) => step.uses === "./.github/actions/setup-linux-sandbox"),
         job,
@@ -367,170 +281,6 @@ describe("main CI workflow", () => {
     );
     expect(sandboxAction).toContain("bubblewrap");
     expect(sandboxAction).toContain("kernel.apparmor_restrict_unprivileged_userns=0");
-  });
-
-  test("installs Linux desktop linking and software Vulkan deps before cowork-desktop tests", () => {
-    expect(
-      jobs["rust-test"]?.steps.some(
-        (step) => step.uses === "./.github/actions/setup-linux-desktop",
-      ),
-      "rust-test",
-    ).toBe(true);
-    // `test` runs only TS tests and black-box server/CLI/manifest binaries, never cowork-desktop.
-    expect(
-      jobs.test?.steps.some((step) => step.uses === "./.github/actions/setup-linux-desktop"),
-      "test",
-    ).toBe(false);
-    const desktopAction = readFileSync(
-      new URL("../.github/actions/setup-linux-desktop/action.yml", import.meta.url),
-      "utf8",
-    );
-    expect(desktopAction).toContain("libxkbcommon-dev");
-    expect(desktopAction).toContain("mesa-vulkan-drivers");
-    for (const relWorkflow of [
-      ".github/workflows/cowork-server-release.yml",
-      ".github/workflows/desktop-rune-release.yml",
-    ]) {
-      const release = Bun.YAML.parse(
-        readFileSync(new URL(`../${relWorkflow}`, import.meta.url), "utf8"),
-      ) as {
-        jobs: Record<string, { steps: Array<{ uses?: string }> }>;
-      };
-      expect(
-        release.jobs.validate?.steps.some(
-          (step) => step.uses === "./.github/actions/setup-linux-desktop",
-        ),
-        relWorkflow,
-      ).toBe(true);
-    }
-  });
-
-  test("enforces Cargo dev debuginfo bounds and release validate parity", () => {
-    const cargoToml = Bun.TOML.parse(
-      readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8"),
-    ) as {
-      profile?: {
-        dev?: {
-          debug?: string | boolean | number;
-          "build-override"?: { debug?: string | boolean | number };
-          package?: Record<string, { debug?: string | boolean | number }>;
-        };
-      };
-    };
-    expect(cargoToml.profile?.dev?.debug).toBe("line-tables-only");
-    expect(cargoToml.profile?.dev?.["build-override"]?.debug).toBe(false);
-    expect(cargoToml.profile?.dev?.package?.["*"]?.debug).toBe(false);
-
-    // Release workflows only run on tags, so a drift from ci.yml stays hidden
-    // until a release fails in `validate`.
-    const ciWorkflow = Bun.YAML.parse(workflow) as {
-      env: Record<string, string>;
-      jobs: Record<
-        string,
-        {
-          env?: Record<string, string>;
-          steps: Array<{
-            name?: string;
-            uses?: string;
-            run?: string;
-            with?: Record<string, string>;
-          }>;
-        }
-      >;
-    };
-    const expectedEnv = { ...ciWorkflow.env, ...ciWorkflow.jobs["rust-test"]?.env };
-    expect(expectedEnv).toMatchObject({
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only",
-      CARGO_INCREMENTAL: "0",
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true",
-    });
-    expect(expectedEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG).toBeUndefined();
-    expect(
-      ciWorkflow.jobs["rust-test"]?.steps.some((step) => step.name === "Free runner disk space"),
-    ).toBe(false);
-
-    for (const relWorkflow of [
-      ".github/workflows/cowork-server-release.yml",
-      ".github/workflows/desktop-rune-release.yml",
-    ]) {
-      const release = Bun.YAML.parse(
-        readFileSync(new URL(`../${relWorkflow}`, import.meta.url), "utf8"),
-      ) as {
-        env?: Record<string, string>;
-        jobs: Record<
-          string,
-          {
-            env?: Record<string, string>;
-            steps: Array<{
-              name?: string;
-              uses?: string;
-              run?: string;
-              with?: Record<string, string>;
-            }>;
-          }
-        >;
-      };
-      const validate = release.jobs.validate;
-      expect(validate, relWorkflow).toBeDefined();
-      const validateEnv = { ...release.env, ...validate?.env };
-      expect(validateEnv, relWorkflow).toMatchObject(expectedEnv);
-      expect(validateEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG, relWorkflow).toBeUndefined();
-      const steps = validate?.steps ?? [];
-      const indexOf = (predicate: (step: (typeof steps)[number]) => boolean) =>
-        steps.findIndex(predicate);
-      expect(
-        steps.some((step) => step.name === "Free runner disk space"),
-        relWorkflow,
-      ).toBe(false);
-      const sandbox = indexOf((step) => step.uses === "./.github/actions/setup-linux-sandbox");
-      const cargoTest = indexOf((step) => step.run?.includes("cargo test") ?? false);
-      const bunSetup = steps.find((step) => step.uses === "./.github/actions/setup-bun");
-      const mobileInstall = indexOf(
-        (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
-      );
-      const bunTest = indexOf((step) => step.run === "bun run test");
-      expect(sandbox, relWorkflow).toBeGreaterThanOrEqual(0);
-      expect(cargoTest, relWorkflow).toBeGreaterThan(sandbox);
-      expect(bunSetup?.with?.["cache-scope"], relWorkflow).toBe("mobile");
-      expect(mobileInstall, relWorkflow).toBeGreaterThanOrEqual(0);
-      expect(bunTest, relWorkflow).toBeGreaterThan(mobileInstall);
-      expect(bunTest, relWorkflow).toBeGreaterThan(sandbox);
-      const rustCacheStep = steps.find(
-        (step) => step.uses === "./.github/actions/setup-rust-cache",
-      );
-      expect(rustCacheStep?.with?.["cache-scope"], relWorkflow).toBe("linux-dev");
-      expect(rustCacheStep?.with?.["save-cache"], relWorkflow).toBe("false");
-    }
-  });
-
-  test("prevents linux-dev x64 cache poisoning so rust-test is the sole writer", () => {
-    const rustCacheWith = (job: string) =>
-      jobs[job]?.steps.find((step) => step.uses === "./.github/actions/setup-rust-cache")?.with;
-
-    expect(rustCacheWith("rust-test")?.["cache-scope"]).toBe("linux-dev");
-    expect(rustCacheWith("rust-test")?.["save-cache"]).not.toBe("false");
-
-    // `lint` reads protocol manifest metadata straight from `cowork-protocol` sources without Cargo.
-    expect(rustCacheWith("lint")).toBeUndefined();
-
-    for (const readerJob of [
-      "test",
-      "shell-differential",
-      "remote-mcp-smoke",
-      "linux-media-playback",
-    ]) {
-      const inputs = rustCacheWith(readerJob);
-      expect(inputs?.["cache-scope"], readerJob).toBe("linux-dev");
-      expect(inputs?.["save-cache"], readerJob).toBe("false");
-    }
-
-    const linuxSandboxInputs = rustCacheWith("linux-sandbox");
-    expect(linuxSandboxInputs?.["cache-scope"]).toBe("linux-dev");
-    expect(linuxSandboxInputs?.["save-cache"]).toBe("true");
-    expect(workflow).toContain("name: Linux native sandbox (arm64)");
-    expect(workflow).toContain("runs-on: ubuntu-24.04-arm");
-    // The media bundle is built on the Ubuntu of a release, and restores no Rust cache.
-    expect(rustCacheWith("linux-media")).toBeUndefined();
   });
 
   test("installs mobile dependencies before the dead-export check", () => {

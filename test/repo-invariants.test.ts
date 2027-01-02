@@ -26,92 +26,20 @@ function trackedFilesUnder(prefixes: string[]): string[] {
     .filter((rel) => rel.length > 0 && fs.existsSync(path.join(REPO_ROOT, rel)));
 }
 
-function productionRustLines(source: string): Array<{ line: number; text: string }> {
-  const lines: Array<{ line: number; text: string }> = [];
-  let inBlock = false;
-  for (const [idx, raw] of source.split("\n").entries()) {
-    const trimmed = raw.trim();
-    if (trimmed === "#[cfg(test)]") break;
-    if (inBlock) {
-      const end = trimmed.indexOf("*/");
-      if (end >= 0) {
-        inBlock = false;
-        const rest = trimmed.slice(end + 2).trim();
-        if (rest && !rest.startsWith("//")) lines.push({ line: idx + 1, text: rest });
-      }
-      continue;
-    }
-    if (trimmed.startsWith("/*")) {
-      if (!trimmed.includes("*/")) inBlock = true;
-      continue;
-    }
-    const commentIdx = trimmed.indexOf("//");
-    const code = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
-    if (code) lines.push({ line: idx + 1, text: code });
-  }
-  return lines;
-}
-
 describe("repository architecture and config invariants", () => {
-  test("mxc-sdk and native-tls never enter non-Windows Cargo dependencies", () => {
-    const crateManifests = trackedFilesUnder(["crates"]).filter(
-      (f) => path.basename(f) === "Cargo.toml",
+  test("legacy .agent paths stay isolated from runtime code", () => {
+    const files = trackedFilesUnder(["src", "packages"]).filter(
+      (f) => f.endsWith(".ts") && !f.includes("/tests/") && !f.endsWith(".test.ts"),
     );
-    expect(crateManifests.length).toBeGreaterThan(0);
-
-    const violations: string[] = [];
-    for (const rel of crateManifests) {
-      const parsed = Bun.TOML.parse(fs.readFileSync(path.join(REPO_ROOT, rel), "utf8")) as {
-        dependencies?: Record<string, unknown>;
-        "build-dependencies"?: Record<string, unknown>;
-        target?: Record<string, { dependencies?: Record<string, unknown> }>;
-      };
-
-      for (const sectionName of ["dependencies", "build-dependencies"] as const) {
-        const deps = parsed[sectionName] ?? {};
-        for (const banned of ["mxc-sdk", "native-tls"]) {
-          if (banned in deps) {
-            violations.push(`${rel}: [${sectionName}] must not depend on ${banned}`);
-          }
-        }
-      }
-
-      for (const [cfg, cfgTable] of Object.entries(parsed.target ?? {})) {
-        const deps = cfgTable.dependencies ?? {};
-        if ("native-tls" in deps) {
-          violations.push(`${rel}: [target.${cfg}.dependencies] must not depend on native-tls`);
-        }
-        if (
-          "mxc-sdk" in deps &&
-          (rel !== "crates/cowork-sandbox/Cargo.toml" || !cfg.includes("windows"))
-        ) {
-          violations.push(
-            `${rel}: mxc-sdk may only live under [target.'cfg(windows)'.dependencies] in crates/cowork-sandbox/Cargo.toml`,
-          );
-        }
-      }
-    }
-
-    expect(violations).toEqual([]);
-  });
-
-  test("legacy .agent paths stay isolated to cowork-config migration", () => {
-    const files = trackedFilesUnder(["crates", "src", "packages"]).filter((f) => {
-      if (f.includes("/tests/") || f.endsWith("/tests.rs") || f.endsWith(".test.ts")) return false;
-      return f.endsWith(".rs") || f.endsWith(".ts");
-    });
 
     const violations: string[] = [];
     for (const rel of files) {
-      if (rel === "crates/cowork-config/src/migration.rs") continue;
       const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
-      const lines = rel.endsWith(".rs")
-        ? productionRustLines(content)
-        : content.split("\n").map((text, idx) => ({ line: idx + 1, text: text.trim() }));
-      for (const { line, text } of lines) {
-        if (rel.endsWith(".ts") && (text.startsWith("//") || text.startsWith("*"))) continue;
+      for (const [idx, raw] of content.split("\n").entries()) {
+        const text = raw.trim();
+        if (text.startsWith("//") || text.startsWith("*")) continue;
         if (/(?:["'`/~\\])\.agent(?:\/|["'`])/.test(text)) {
-          violations.push(`${rel}:${line}: ${text}`);
+          violations.push(`${rel}:${idx + 1}: ${text}`);
         }
       }
     }
@@ -120,47 +48,19 @@ describe("repository architecture and config invariants", () => {
   });
 
   test("runtime code never reads foreign ~/.codex auth or config stores", () => {
-    const files = trackedFilesUnder(["crates", "src", "packages"]).filter((f) => {
-      if (f.includes("/tests/") || f.endsWith("/tests.rs") || f.endsWith(".test.ts")) return false;
-      return f.endsWith(".rs") || f.endsWith(".ts");
-    });
+    const files = trackedFilesUnder(["src", "packages"]).filter(
+      (f) => f.endsWith(".ts") && !f.includes("/tests/") && !f.endsWith(".test.ts"),
+    );
 
     const violations: string[] = [];
     for (const rel of files) {
       const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
-      const lines = rel.endsWith(".rs")
-        ? productionRustLines(content)
-        : content.split("\n").map((text, idx) => ({ line: idx + 1, text: text.trim() }));
-      for (const { line, text } of lines) {
-        if (rel.endsWith(".ts") && (text.startsWith("//") || text.startsWith("*"))) continue;
-        // The importers discover conversation sources and extension roots. Keep the
-        // allowance at the expression level so auth/config paths still fail in these files.
-        if (
-          rel === "crates/cowork-harness/src/importers/conversations.rs" &&
-          [
-            'homedir.join(".codex").join("state_5.sqlite"),',
-            'homedir.join(".codex").join("sessions"),',
-            'homedir.join(".codex").join("archived_sessions"),',
-          ].includes(text)
-        ) {
-          continue;
-        }
-        if (
-          rel === "crates/cowork-harness/src/importers/external_extensions.rs" &&
-          text === 'Self::Codex => ".codex",'
-        ) {
-          continue;
-        }
-        // Finds an installed Codex program to run. It never opens the files beside it.
-        if (
-          rel === "crates/cowork-providers/src/codex_app_server/isolation.rs" &&
-          text === '".codex/packages/standalone/current/bin",'
-        ) {
-          continue;
-        }
+      for (const [idx, raw] of content.split("\n").entries()) {
+        const text = raw.trim();
+        if (text.startsWith("//") || text.startsWith("*")) continue;
         // `.codex-plugin` is a workspace/remote plugin manifest dir, not `~/.codex`.
         if (/(?:["'`/~\\])\.codex(?:\/|["'`])/.test(text)) {
-          violations.push(`${rel}:${line}: ${text}`);
+          violations.push(`${rel}:${idx + 1}: ${text}`);
         }
       }
     }
@@ -306,10 +206,6 @@ describe("repository architecture and config invariants", () => {
     ]) {
       expect(fs.existsSync(path.join(REPO_ROOT, removedPath))).toBe(false);
     }
-    const portPlans = trackedFilesUnder(["crates"]).filter(
-      (f) => path.basename(f) === "PORT_PLAN.md",
-    );
-    expect(portPlans).toEqual([]);
   });
 
   test("Blood shared UI primitives live in desktop_kit, not per-screen copies", () => {

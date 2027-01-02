@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { WEBSOCKET_PROTOCOL_VERSION } from "../../../src/shared/protocol";
 import { checkProviderSpecs } from "./generate_provider_specs";
-import { loadRustProtocolSchemaManifest } from "./protocolManifest";
+import { loadProtocolSchemaManifest } from "./protocolManifest";
 import { checkModelsDevSnapshot } from "./sync_models_dev";
 
 type CheckResult = { ok: true } | { ok: false; message: string };
@@ -60,7 +60,7 @@ export async function discoverCuratedDocsWithPathChecks(
   cwd: string = REPO_ROOT,
 ): Promise<string[]> {
   const candidates: string[] = [];
-  for (const rel of [...TOP_LEVEL_DOCS, "crates/cowork-desktop/README.md"]) {
+  for (const rel of TOP_LEVEL_DOCS) {
     if (await fileExists(path.join(cwd, rel))) {
       candidates.push(rel);
     }
@@ -75,7 +75,7 @@ export async function discoverCuratedDocsWithPathChecks(
 }
 
 export function protocolVersionNeedle(
-  version: string = loadRustProtocolSchemaManifest().websocketProtocolVersion,
+  version: string = loadProtocolSchemaManifest().websocketProtocolVersion,
 ): string {
   return `Current protocol version: \`${version}\``;
 }
@@ -243,7 +243,7 @@ const JSONRPC_DOC_METHOD_PATTERN = /`([A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_-]+)
 const JSONRPC_DOC_METHOD_ALLOWLIST = new Set<string>(["item/fileChange/requestApproval"]);
 
 export function registeredJsonRpcMethods(): Set<string> {
-  const manifest = loadRustProtocolSchemaManifest();
+  const manifest = loadProtocolSchemaManifest();
   return new Set([
     ...manifest.methods.requests,
     ...manifest.methods.notifications,
@@ -356,25 +356,14 @@ async function main() {
 
   const readme = await readText(path.join(cwd, "README.md"));
   const wsProtocol = await readText(path.join(cwd, "docs/websocket-protocol.md"));
-  const manifest = loadRustProtocolSchemaManifest();
-
-  const bloodVersions = await readText(path.join(cwd, "blood/protocol/src/versions.blood"));
-  const bloodWsVersion = bloodVersions.match(
-    /pub const WEBSOCKET_PROTOCOL_VERSION:\s*str\s*=\s*"([^"]+)"/,
-  )?.[1];
+  const manifest = loadProtocolSchemaManifest();
 
   const checks: CheckResult[] = [
     manifest.websocketProtocolVersion === WEBSOCKET_PROTOCOL_VERSION
       ? { ok: true }
       : {
           ok: false,
-          message: `WEBSOCKET_PROTOCOL_VERSION in src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION}) drifted from Rust cowork-protocol (${manifest.websocketProtocolVersion})`,
-        },
-    bloodWsVersion === WEBSOCKET_PROTOCOL_VERSION
-      ? { ok: true }
-      : {
-          ok: false,
-          message: `WEBSOCKET_PROTOCOL_VERSION in blood/protocol/src/versions.blood (${bloodWsVersion ?? "missing"}) drifted from src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION})`,
+          message: `WEBSOCKET_PROTOCOL_VERSION in blood/protocol/src/versions.blood (${manifest.websocketProtocolVersion}) drifted from src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION})`,
         },
     assertContains(readme, "docs/websocket-protocol.md", "README.md"),
     assertContains(wsProtocol, "cowork/session/harnessContext/get", "docs/websocket-protocol.md"),

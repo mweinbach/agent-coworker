@@ -5,12 +5,12 @@ import path from "node:path";
 import {
   buildBatchTestInvocation,
   buildTestInvocation,
+  filterDefaultProjectTestFiles,
   formatFailureSummary,
   parseJUnitFailures,
   parseJUnitFailuresByFile,
   partitionProjectTestFiles,
   prepareFullSuiteRustEnv,
-  prepareRustBinariesEnv,
   requiredRustBinariesForArgs,
   resolveTestWorkerCount,
 } from "../scripts/run_tests";
@@ -273,23 +273,27 @@ describe("project test runner", () => {
       "cowork-server",
     ]);
     expect(requiredRustBinariesForArgs(["test\\shared"])).toEqual(["cowork-server"]);
+  });
 
-    const calls: string[][] = [];
-    const env = prepareRustBinariesEnv(
-      repoRoot,
-      ["cowork-protocol-manifest"],
-      {},
-      {
-        existsSyncImpl: () => false,
-        cargoAvailableImpl: () => true,
-        buildBinariesImpl: (_root, names) => {
-          calls.push([...names]);
-          return { "cowork-protocol-manifest": "/built/cowork-protocol-manifest" };
-        },
-      },
-    );
-    expect(calls).toEqual([["cowork-protocol-manifest"]]);
-    expect(env).toEqual({ COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest" });
+  test("excludes the 8 server/CLI test files by default unless includeRust is true", () => {
+    const serverFiles = [
+      path.join(repoRoot, "test", "cli-entrypoint.test.ts"),
+      path.join(repoRoot, "test", "run_raw_agent_loops.test.ts"),
+      path.join(repoRoot, "test", "rust-server.extensions-and-office.integration.test.ts"),
+      path.join(repoRoot, "test", "rust-server.http-and-rpc.integration.test.ts"),
+      path.join(repoRoot, "test", "rust-server.jsonrpc-turns-and-tools.integration.test.ts"),
+      path.join(repoRoot, "test", "rust-server.mobile-h3.integration.test.ts"),
+      path.join(repoRoot, "test", "setup-cowork-runtime.test.ts"),
+      path.join(repoRoot, "test", "shared", "agent-spawn-context.test.ts"),
+    ];
+    const unitFiles = [
+      path.join(repoRoot, "test", "docs.check.test.ts"),
+      path.join(repoRoot, "test", "paths.test.ts"),
+    ];
+    const allFiles = [...unitFiles, ...serverFiles];
+
+    expect(filterDefaultProjectTestFiles(allFiles, false)).toEqual(unitFiles);
+    expect(filterDefaultProjectTestFiles(allFiles, true)).toEqual(allFiles);
   });
 
   test("resolves worker count safely with bounded parallel default", () => {

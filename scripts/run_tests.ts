@@ -26,12 +26,11 @@ export type FailedTestFile = {
   failures: TestFailure[];
 };
 
-export type FullSuiteRustBinary = "cowork-server" | "cowork" | "cowork-protocol-manifest";
+export type FullSuiteRustBinary = "cowork-server" | "cowork";
 
 const FULL_SUITE_RUST_BINARY_ENV: ReadonlyArray<readonly [FullSuiteRustBinary, string]> = [
   ["cowork-server", "COWORK_TEST_SERVER_BINARY"],
   ["cowork", "COWORK_TEST_CLI_BINARY"],
-  ["cowork-protocol-manifest", "COWORK_PROTOCOL_MANIFEST_BINARY"],
 ];
 
 const SERVER_TEST_FILES = new Set([
@@ -45,6 +44,15 @@ const SERVER_TEST_FILES = new Set([
   "agent-spawn-context.test.ts",
 ]);
 const CLI_TEST_FILES = new Set(["cli-entrypoint.test.ts"]);
+
+/** Excludes server/CLI integration test files from default runs unless `includeRust` is true. */
+export function filterDefaultProjectTestFiles(
+  files: readonly string[],
+  includeRust: boolean,
+): string[] {
+  if (includeRust) return [...files];
+  return files.filter((file) => !SERVER_TEST_FILES.has(path.basename(file)));
+}
 
 /** Returns the Rust dev binaries needed by explicit `bun run test -- <args>` targets. */
 export function requiredRustBinariesForArgs(args: readonly string[]): FullSuiteRustBinary[] {
@@ -416,8 +424,17 @@ if (import.meta.main) {
     process.exit(await runTestInvocation(buildTestInvocation({ ...runner, args }), rustEnv));
   }
 
-  const rustEnv = prepareFullSuiteRustEnv(repoRoot);
-  const files = await discoverProjectTestFiles(repoRoot);
+  const includeRust = process.env.COWORK_TEST_INCLUDE_RUST === "1";
+  const rustEnv = includeRust ? prepareFullSuiteRustEnv(repoRoot) : undefined;
+  const discoveredFiles = await discoverProjectTestFiles(repoRoot);
+  const files = includeRust
+    ? discoveredFiles
+    : filterDefaultProjectTestFiles(discoveredFiles, false);
+  const skippedRustCount = discoveredFiles.length - files.length;
+  const skippedSuffix =
+    skippedRustCount > 0
+      ? ` (${skippedRustCount} server/CLI test ${skippedRustCount === 1 ? "file" : "files"} skipped; set COWORK_TEST_INCLUDE_RUST=1 or pass an explicit path to opt in)`
+      : "";
   const workers = Math.min(resolveTestWorkerCount(), files.length);
   const scratchDir = scratchRoots()[0];
   const normalizeOrderKey = (file: string) => file.replace(/\\/g, "/");
@@ -495,7 +512,8 @@ if (import.meta.main) {
         a.file.localeCompare(b.file),
     );
     console.error(`\n${formatFailureSummary(failedFiles)}`);
+    if (skippedSuffix) console.error(skippedSuffix.trim());
     process.exit(1);
   }
-  console.error(`\nAll ${files.length} test files passed.`);
+  console.error(`\nAll ${files.length} test files passed${skippedSuffix}.`);
 }

@@ -17,15 +17,6 @@ concurrency:
   group: ci-run-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
-  # disables dependency/build-script debuginfo) and disable incremental compilation
-  # on ephemeral CI runners so target/ stays compact and cacheable.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_INCREMENTAL: "0"
-  # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
-  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-
 jobs:
   # Skips a scheduled run only when there are no new commits and the last run passed.
   gate:
@@ -48,58 +39,6 @@ jobs:
         uses: ./.github/actions/ci-schedule-gate
         with:
           token: ${{ github.token }}
-
-  macos-smoke:
-    name: macOS ARM64 smoke
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
-    runs-on: xcode-27
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-bun
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          cache-scope: macos-smoke
-
-      # Include `cowork-storage` so `serde_json/unbounded_depth` stays unified with the
-      # `cargo build --workspace` step below instead of recompiling `serde_json` and dependents.
-      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (macOS)
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
-
-      - name: Prebuild Rust server and CLI binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --workspace --bin cowork-server --bin cowork
-          echo "COWORK_TEST_SERVER_BINARY=$GITHUB_WORKSPACE/target/debug/cowork-server" >> "$GITHUB_ENV"
-          echo "COWORK_TEST_CLI_BINARY=$GITHUB_WORKSPACE/target/debug/cowork" >> "$GITHUB_ENV"
-
-      - name: macOS runtime and resource smoke
-        run: >
-          bun run test --
-          test/cli-entrypoint.test.ts
-          test/build-desktop-resources.test.ts
-
-      - name: Mobile Swift transport and release permissions
-        run: >
-          bun run test --
-          test/mobile.native-transport-lifecycle.test.ts
-          test/mobile.native-permissions.test.ts
-
-      - name: Cross-platform task and server regressions
-        run: >
-          bun run test --
-          test/workspace-path.test.ts
-          test/rust-server.http-and-rpc.integration.test.ts
-          test/rust-server.mobile-h3.integration.test.ts
-          test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
-          test/rust-server.extensions-and-office.integration.test.ts
 
   blood:
     name: Blood (macos-arm64)

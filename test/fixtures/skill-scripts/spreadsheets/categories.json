@@ -1,0 +1,13 @@
+{
+ "operations": [
+  {
+   "op": "set",
+   "sheet": "Costs",
+   "cells": {
+    "D2": "Travel",
+    "D3": "Software",
+    "D6": "Travel"
+   }
+  }
+ ]
+}

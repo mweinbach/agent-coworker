@@ -65,6 +65,7 @@ pdf_forms {"file": "form-filled.pdf", "op": "flatten", "output": "form-final.pdf
 
 - To make a new form, start from the finished one in the `templates` folder of this skill. Its script works out the place of every field. [references/templates.md](references/templates.md) has the steps, a whole example, and what makes a form easy to fill in.
 - `add` takes one `field`, or many at once in `fields` or in a `json_file`.
+- For the same form for many people, a form from a list of questions, invoices into a workbook, two versions compared, or certificates, start from the scripts in [references/scripting.md](references/scripting.md).
 - List the fields first and use their exact names and choices. Leave a field empty and tell the user when you do not know its value.
 - Flatten only when the user wants a final copy, since the fields can no longer be changed.
 

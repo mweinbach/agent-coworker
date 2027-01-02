@@ -1,0 +1,542 @@
+{
+ "sheets": [
+  {
+   "name": "Summary",
+   "values": [
+    [
+     "Sales by month and region"
+    ],
+    [
+     "From 3 files. All numbers here are formulas over the sheet Data."
+    ],
+    [],
+    [
+     "Month",
+     "North",
+     "South",
+     "West",
+     "Total"
+    ],
+    [
+     "2027-01-01",
+     "=SUMIFS(Sales[Amount],Sales[Region],B$4,Sales[Date],\">=\"&$A5,Sales[Date],\"<\"&EDATE($A5,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],C$4,Sales[Date],\">=\"&$A5,Sales[Date],\"<\"&EDATE($A5,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],D$4,Sales[Date],\">=\"&$A5,Sales[Date],\"<\"&EDATE($A5,1))",
+     "=SUM(B5:D5)"
+    ],
+    [
+     "2027-02-01",
+     "=SUMIFS(Sales[Amount],Sales[Region],B$4,Sales[Date],\">=\"&$A6,Sales[Date],\"<\"&EDATE($A6,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],C$4,Sales[Date],\">=\"&$A6,Sales[Date],\"<\"&EDATE($A6,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],D$4,Sales[Date],\">=\"&$A6,Sales[Date],\"<\"&EDATE($A6,1))",
+     "=SUM(B6:D6)"
+    ],
+    [
+     "2027-03-01",
+     "=SUMIFS(Sales[Amount],Sales[Region],B$4,Sales[Date],\">=\"&$A7,Sales[Date],\"<\"&EDATE($A7,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],C$4,Sales[Date],\">=\"&$A7,Sales[Date],\"<\"&EDATE($A7,1))",
+     "=SUMIFS(Sales[Amount],Sales[Region],D$4,Sales[Date],\">=\"&$A7,Sales[Date],\"<\"&EDATE($A7,1))",
+     "=SUM(B7:D7)"
+    ],
+    [
+     "Total",
+     "=SUM(B5:B7)",
+     "=SUM(C5:C7)",
+     "=SUM(D5:D7)",
+     "=SUM(E5:E7)"
+    ],
+    [],
+    [],
+    [
+     "Product",
+     "Units",
+     "Amount",
+     "Average price"
+    ],
+    [
+     "Chair",
+     "=SUMIFS(Sales[Units],Sales[Product],A12)",
+     "=SUMIFS(Sales[Amount],Sales[Product],A12)",
+     "=IF(B12=0,0,C12/B12)"
+    ],
+    [
+     "Desk",
+     "=SUMIFS(Sales[Units],Sales[Product],A13)",
+     "=SUMIFS(Sales[Amount],Sales[Product],A13)",
+     "=IF(B13=0,0,C13/B13)"
+    ],
+    [
+     "Lamp",
+     "=SUMIFS(Sales[Units],Sales[Product],A14)",
+     "=SUMIFS(Sales[Amount],Sales[Product],A14)",
+     "=IF(B14=0,0,C14/B14)"
+    ],
+    [],
+    [
+     "Check: should be 0",
+     "",
+     "=E8-SUM(C12:C14)"
+    ]
+   ]
+  },
+  {
+   "name": "Data",
+   "values": [
+    [
+     "Date",
+     "Region",
+     "Product",
+     "Units",
+     "Price",
+     "File",
+     "Amount"
+    ],
+    [
+     "2027-01-04",
+     "North",
+     "Lamp",
+     12.0,
+     40.0,
+     "january.csv",
+     "=D2*E2"
+    ],
+    [
+     "2027-01-11",
+     "South",
+     "Lamp",
+     7.0,
+     40.0,
+     "january.csv",
+     "=D3*E3"
+    ],
+    [
+     "2027-01-18",
+     "North",
+     "Desk",
+     3.0,
+     260.0,
+     "january.csv",
+     "=D4*E4"
+    ],
+    [
+     "2027-01-25",
+     "West",
+     "Chair",
+     9.0,
+     110.0,
+     "january.csv",
+     "=D5*E5"
+    ],
+    [
+     "2027-02-01",
+     "North",
+     "Chair",
+     14.0,
+     110.0,
+     "february.csv",
+     "=D6*E6"
+    ],
+    [
+     "2027-02-08",
+     "South",
+     "Desk",
+     2.0,
+     260.0,
+     "february.csv",
+     "=D7*E7"
+    ],
+    [
+     "2027-02-15",
+     "West",
+     "Lamp",
+     20.0,
+     38.0,
+     "february.csv",
+     "=D8*E8"
+    ],
+    [
+     "2027-02-22",
+     "South",
+     "Chair",
+     5.0,
+     110.0,
+     "february.csv",
+     "=D9*E9"
+    ],
+    [
+     "2027-03-01",
+     "West",
+     "Desk",
+     4.0,
+     260.0,
+     "march.csv",
+     "=D10*E10"
+    ],
+    [
+     "2027-03-08",
+     "North",
+     "Lamp",
+     16.0,
+     38.0,
+     "march.csv",
+     "=D11*E11"
+    ],
+    [
+     "2027-03-15",
+     "South",
+     "Chair",
+     11.0,
+     105.0,
+     "march.csv",
+     "=D12*E12"
+    ],
+    [
+     "2027-03-22",
+     "North",
+     "Desk",
+     5.0,
+     255.0,
+     "march.csv",
+     "=D13*E13"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Summary'!A1:E16",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!A:A",
+   "width": 16
+  },
+  {
+   "op": "columns",
+   "columns": "'Summary'!B:E",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "gridlines": false,
+   "tab_color": "#0F5C63"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#0F5C63"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A4:E4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#0F5C63",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B4:E4",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A5:A7",
+   "number_format": "mmm yyyy",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B5:E8",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A5:E7",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A8:E8",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #0F5C63"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A11:D11",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#0F5C63",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!B11:D11",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!C12:C16",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!D12:D14",
+   "number_format": "$#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Summary'!A12:D14",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "type": "column",
+   "title": "Sales by month",
+   "categories": "'Summary'!A5:A7",
+   "at": "G4",
+   "width": 460,
+   "height": 250,
+   "series": [
+    {
+     "name": "North",
+     "values": "'Summary'!B5:B7",
+     "color": "#0F5C63"
+    },
+    {
+     "name": "South",
+     "values": "'Summary'!C5:C7",
+     "color": "#A9B4C2"
+    },
+    {
+     "name": "West",
+     "values": "'Summary'!D5:D7",
+     "color": "#D9822B"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By month",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Summary",
+   "name": "By product",
+   "type": "bar",
+   "title": "Sales by product",
+   "categories": "'Summary'!A12:A14",
+   "at": "G24",
+   "width": 460,
+   "height": 200,
+   "series": [
+    {
+     "name": "Amount",
+     "values": "'Summary'!C12:C14",
+     "color": "#0F5C63"
+    }
+   ],
+   "legend": "none",
+   "labels": true,
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By product",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By product",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By product",
+   "part": "y_axis",
+   "hidden": true,
+   "gridlines": false
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Summary",
+   "name": "By product",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Summary",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!A1:G13",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!A:C",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!D:E",
+   "width": 10
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!F:F",
+   "width": 16
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!G:G",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Data",
+   "gridlines": false
+  },
+  {
+   "op": "add_table",
+   "range": "'Data'!A1:G13",
+   "name": "Sales",
+   "style": "TableStyleLight9"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!A1:G1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#0F5C63",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Data'!A2:A13",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!E2:E13",
+   "number_format": "$#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!G2:G13",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "freeze",
+   "sheet": "Data",
+   "rows": 1
+  },
+  {
+   "op": "document_properties",
+   "title": "Sales by month and region"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Summary",
+   "active": true
+  }
+ ]
+}

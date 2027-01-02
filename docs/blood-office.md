@@ -129,6 +129,7 @@ Each of the four skills also has finished files to start from, in `templates/`. 
 
 - After a change to a script, a content file, or what a tool draws, run `scripts/build_skill_templates.sh`, with names of templates or for all. It stops at text that does not fit and at cells with errors. It uses only the fonts that come with Cowork. Their lines are taller than those of Arial, so what fits with them fits elsewhere too. Look at the pages, then run `blood/builtin_files/embed.sh`.
 - `test/skill-templates.test.ts` runs the scripts and compares what they write with the files here. `office_tools/src/skill_templates_tests.blood` makes each file from its input and runs every step and recipe of the guides.
+- Each skill has a guide to scripts, `references/scripting.md`, with example scripts and made-up data in `examples/`. `scripts/run_skill_scripts.py` runs a guide from top to bottom: its Python blocks, its scripts, and its tool calls. After a change, run it with `--fixtures`, which renews the JSON files in `test/fixtures/skill-scripts`. `test/skill-scripts.test.ts` checks that the scripts still write these files, and `skill_scripts_tests.blood` in `office_tools` and `pdf_tools` runs the calls with them. Scripts called `with_*.py` need a library, and run only when `LIBRARY_PYTHON` names a Python that has it.
 - All content is made up. Never put real names or numbers of a user into a template.
 
 ## Rules

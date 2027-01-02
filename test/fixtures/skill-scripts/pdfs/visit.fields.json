@@ -1,0 +1,153 @@
+[
+ {
+  "name": "name",
+  "label": "Name",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   164,
+   303.0,
+   184
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "site",
+  "label": "Site",
+  "page": 1,
+  "kind": "combo",
+  "rect": [
+   309.0,
+   164,
+   555.0,
+   184
+  ],
+  "required": true,
+  "options": [
+   "Northgate",
+   "Harbor",
+   "Westfield"
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "date",
+  "label": "Date of the visit",
+  "page": 1,
+  "kind": "text",
+  "rect": [
+   57.0,
+   234,
+   555.0,
+   254
+  ],
+  "required": true,
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "way",
+  "label": "How did you book?",
+  "page": 1,
+  "kind": "radio",
+  "radio_options": [
+   {
+    "value": "Online",
+    "page": 1,
+    "rect": [
+     60.0,
+     275,
+     72.0,
+     287
+    ]
+   },
+   {
+    "value": "Phone",
+    "page": 1,
+    "rect": [
+     228.0,
+     275,
+     240.0,
+     287
+    ]
+   },
+   {
+    "value": "In person",
+    "page": 1,
+    "rect": [
+     396.0,
+     275,
+     408.0,
+     287
+    ]
+   }
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  }
+ },
+ {
+  "name": "waited",
+  "label": "I waited longer than 15 minutes",
+  "page": 1,
+  "kind": "checkbox",
+  "rect": [
+   56,
+   298,
+   68,
+   310
+  ],
+  "look": {
+   "border": "#4B5563",
+   "border_width": 1
+  }
+ },
+ {
+  "name": "good",
+  "label": "What went well?",
+  "page": 1,
+  "kind": "multiline",
+  "rect": [
+   57.0,
+   362,
+   555.0,
+   436
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ },
+ {
+  "name": "better",
+  "label": "What should we do better?",
+  "page": 1,
+  "kind": "multiline",
+  "rect": [
+   57.0,
+   452,
+   555.0,
+   526
+  ],
+  "look": {
+   "font_size": 11,
+   "fill": "#F7FAFB",
+   "border": "none"
+  }
+ }
+]

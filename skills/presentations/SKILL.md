@@ -94,6 +94,8 @@ Read the page you need before the first `slides_edit` call of that kind:
 
 ## Long decks and scripts
 
+For data from a file, the same change in many places, or anything that has to be worked out, read [references/scripting.md](references/scripting.md). It shows what the data looks like in both directions, and has tested scripts to start from: a chart for each group of a CSV file, slides from an outline, one slide for each row, new numbers in the charts of an old deck, an org chart, a timeline, and a check of a finished deck.
+
 Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
 
 - `json_file` in `slides_edit` and `slides_create` is the path of a JSON file with the operations or slides. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.

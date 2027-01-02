@@ -1,0 +1,13 @@
+{
+  "fields": {
+    "customer": "Lakeside Clinics",
+    "project": "Online booking",
+    "date": "18 February 2027",
+    "total": "$86,400"
+  },
+  "rows": [
+    ["Appointment list", "12", "$14,400"],
+    ["Booking page", "44", "$52,800"],
+    ["Start and training", "16", "$19,200"]
+  ]
+}

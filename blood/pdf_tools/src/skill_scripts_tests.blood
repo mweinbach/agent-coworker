@@ -1,0 +1,66 @@
+/// Runs the calls in the guide to scripts for PDFs. What the scripts themselves write is kept as test data, and
+/// `test/skill-scripts.test.ts` checks that they still write the same.
+namespace pdf_tools
+
+const KEPT: str = "../test/fixtures/skill-scripts/pdfs"
+
+test "every call in the guide to scripts works with what the scripts write, and the data for them is as kept" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, TestRecognition } {
+        let tmp = std.r#test.TempDir.with_prefix("pdf-scripts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sandbox = tool_core.Context.local(std.path.join(tmp.path(), "ws"), std.path.join(tmp.path(), "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, supports_images: true, ..sandbox }
+        std.sys.Fs.make_dir_all(std.path.join(ctx.cwd, "filled"))?
+        for name in ["ada-again.json", "visit.fields.json", "filled/example.values.json", "filled/sample.values.json", "filled/muster.values.json"] {
+            std.sys.Fs.write(std.path.join(ctx.cwd, name), std.sys.Fs.read("$KEPT/$name")?)?
+        }
+        std.sys.Fs.write(std.path.join(ctx.cwd, "form.pdf"), std.sys.Fs.read("../skills/pdfs/templates/form.pdf")?)?
+        // Files that other tools and libraries make.
+        for name in ["visit-page.pdf", "certificates.pdf", "together.pdf"] { std.sys.Fs.write(std.path.join(ctx.cwd, name), letter_paper(["Page"])?)? }
+        let problems = ""
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("../skills/pdfs/references/scripting.md")?.split("\n") {
+            let space = line.find(" {") ?? continue
+            let name = line[..space].clone()
+            for d in definitions() {
+                if d.name != name { continue }
+                count += 1
+                let done = try { run(ctx, name, tool_core.validate(d.parameters, example_args("${line[space + 1..]}"))?)? }
+                if done is .Err(wrong) { problems.push("$line\n  $wrong\n") }
+            }
+        }
+        for name in ["ada.data.json", "form.data.json"] {
+            let now = std.sys.Fs.read_text(std.path.join(ctx.cwd, name))?
+            if std.json.Value.parse(now)?.encode() != std.json.Value.parse(std.sys.Fs.read_text("$KEPT/$name")?)?.encode() { problems.push("$name has other data than the kept one\n") }
+        }
+        if !problems.is_empty() { std.sys.Stdio.eprintln(problems) }
+        assert problems.is_empty() && count > 10
+    }
+}
+
+test "the list of fields goes into a new JSON file, and into nothing else" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, TestRecognition } {
+        let tmp = std.r#test.TempDir.with_prefix("pdf-fields")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sandbox = tool_core.Context.local(std.path.join(tmp.path(), "ws"), std.path.join(tmp.path(), "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..sandbox }
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.write(std.path.join(ctx.cwd, "form.pdf"), std.sys.Fs.read("../skills/pdfs/templates/form.pdf")?)?
+        let args = example_args(r#"{"file":"form.pdf","op":"list","save_to":"fields.json"}"#)
+        assert !read_only("pdf_forms", args) && read_only("pdf_forms", example_args(r#"{"file":"form.pdf","op":"list"}"#))
+        let _ = run(ctx, "pdf_forms", args)?
+        assert many(std.json.Value.parse(std.sys.Fs.read_text(std.path.join(ctx.cwd, "fields.json"))?)?, "fields").len() == 15
+        let wrong = [
+            ("pdf_forms", r#"{"file":"form.pdf","op":"list","save_to":"fields.json"}"#, "already exists"),
+            ("pdf_forms", r#"{"file":"form.pdf","op":"list","save_to":"fields.txt"}"#, "must end in .json"),
+            ("pdf_annotations", r#"{"file":"form.pdf","op":"list","save_to":"marks.json"}"#, "goes with op list of pdf_forms"),
+        ]
+        for (name, call, message) in wrong {
+            let done = try run(ctx, name, example_args(call))
+            assert done is .Err(e) && e.message.contains(message)
+        }
+        let watching = tool_core.Context { read_only: true, ..ctx }
+        let refused = try run(watching, "pdf_forms", example_args(r#"{"file":"form.pdf","op":"list","save_to":"other.json"}"#))
+        assert refused is .Err(e) && e.message.contains("read-only role")
+    }
+}

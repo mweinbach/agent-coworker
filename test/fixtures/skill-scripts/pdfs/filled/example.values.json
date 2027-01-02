@@ -1,0 +1,11 @@
+{
+ "values": {
+  "first_name": "Ada",
+  "last_name": "Example",
+  "email": "ada@example.com",
+  "country": "Canada",
+  "week": "7 to 11 June",
+  "level": "Some",
+  "vegetarian": true
+ }
+}

@@ -1,0 +1,14 @@
+{
+ "operations": [
+  {
+   "op": "set_notes",
+   "slide": "s258",
+   "text": "Numbers\nQ4 25: Plan 7.4, Actual 7.1\nQ1 26: Plan 7.9, Actual 7.8\nQ2 26: Plan 8.3, Actual 8.6\nQ3 26: Plan 8.9, Actual 9.4"
+  },
+  {
+   "op": "set_notes",
+   "slide": "s259",
+   "text": "Numbers\nServices: Change in revenue -0.1\nDirect sales: Change in revenue 0.1\nRenewals: Change in revenue 0.2\nPartners: Change in revenue 0.6"
+  }
+ ]
+}

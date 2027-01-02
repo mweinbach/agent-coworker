@@ -1,0 +1,104 @@
+{
+ "sheets": [
+  {
+   "name": "Lines",
+   "values": [
+    [
+     "File",
+     "Item",
+     "Quantity",
+     "Price",
+     "Amount",
+     "Difference"
+    ],
+    [
+     "invoice",
+     "Lamp, standing",
+     12,
+     40.0,
+     480.0,
+     "=ROUND(C2*D2-E2,2)"
+    ],
+    [
+     "invoice",
+     "Desk, oak, 160 cm",
+     3,
+     260.0,
+     780.0,
+     "=ROUND(C3*D3-E3,2)"
+    ],
+    [
+     "invoice",
+     "Chair with arms",
+     9,
+     110.0,
+     990.0,
+     "=ROUND(C4*D4-E4,2)"
+    ],
+    [
+     "invoice",
+     "Delivery",
+     1,
+     55.5,
+     55.5,
+     "=ROUND(C5*D5-E5,2)"
+    ]
+   ]
+  },
+  {
+   "name": "Check",
+   "values": [
+    [
+     "File",
+     "Sum of the lines",
+     "Total on the invoice",
+     "Difference"
+    ],
+    [
+     "invoice",
+     "=SUMIFS(Lines!$E$2:$E$5,Lines!$A$2:$A$5,A2)",
+     2305.5,
+     "=ROUND(B2-C2,2)"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "add_table",
+   "range": "Lines!A1:F5",
+   "name": "Lines",
+   "style": "TableStyleMedium2"
+  },
+  {
+   "op": "format",
+   "range": "Lines!D2:F5",
+   "number_format": "$#,##0.00"
+  },
+  {
+   "op": "columns",
+   "columns": "Lines!A:F",
+   "width": "auto"
+  },
+  {
+   "op": "freeze",
+   "sheet": "Lines",
+   "rows": 1
+  },
+  {
+   "op": "format",
+   "range": "Check!A1:D1",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "Check!B2:D2",
+   "number_format": "$#,##0.00"
+  },
+  {
+   "op": "columns",
+   "columns": "Check!A:D",
+   "width": 20
+  }
+ ]
+}

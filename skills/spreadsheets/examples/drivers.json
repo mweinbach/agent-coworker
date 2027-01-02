@@ -1,0 +1,16 @@
+{
+  "title": "Subscription plan",
+  "first_year": 2027,
+  "years": 5,
+  "scenarios": ["Careful", "Expected", "Strong"],
+  "chosen": "Expected",
+  "drivers": [
+    {"name": "Customers at the start", "values": [400, 400, 400], "format": "#,##0"},
+    {"name": "New customers, first year", "values": [90, 140, 200], "format": "#,##0"},
+    {"name": "Growth of new customers", "values": [0.05, 0.15, 0.25], "format": "0%"},
+    {"name": "Customers who leave", "values": [0.14, 0.1, 0.07], "format": "0%"},
+    {"name": "Price a year", "values": [1100, 1200, 1250], "format": "$#,##0"},
+    {"name": "Cost for each customer", "values": [420, 400, 380], "format": "$#,##0"},
+    {"name": "Fixed cost a year", "values": [260000, 260000, 280000], "format": "$#,##0"}
+  ]
+}

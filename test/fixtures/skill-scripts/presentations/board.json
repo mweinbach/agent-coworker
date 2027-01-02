@@ -1,0 +1,41 @@
+{
+ "operations": [
+  {
+   "op": "set_chart_data",
+   "slide": "s258",
+   "shape": "3",
+   "categories": [
+    "Q1 26",
+    "Q2 26",
+    "Q3 26",
+    "Q4 26"
+   ],
+   "series": [
+    {
+     "name": "Plan",
+     "values": [
+      7.9,
+      8.3,
+      8.9,
+      9.5
+     ]
+    },
+    {
+     "name": "Actual",
+     "values": [
+      7.8,
+      8.6,
+      9.4,
+      10.1
+     ]
+    }
+   ]
+  },
+  {
+   "op": "set_alt_text",
+   "slide": "s258",
+   "shape": "3",
+   "text": "Revenue from Q1 26 to Q4 26. At the end: Plan 9.5, Actual 10.1."
+  }
+ ]
+}

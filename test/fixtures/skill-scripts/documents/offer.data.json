@@ -1,0 +1,55 @@
+{
+ "total": 6,
+ "blocks": [
+  {
+   "number": 1,
+   "id": "35E4C880",
+   "type": "paragraph",
+   "style": "Title",
+   "text": "Offer for {{customer}}"
+  },
+  {
+   "number": 2,
+   "id": "38E4CD39",
+   "type": "paragraph",
+   "text": "{{date}}"
+  },
+  {
+   "number": 3,
+   "id": "37E4CBA6",
+   "type": "paragraph",
+   "text": "We are happy to offer our work on {{project}}."
+  },
+  {
+   "number": 4,
+   "id": "t3AE4D05F",
+   "type": "table",
+   "style": "Clean Table",
+   "header_rows": 1,
+   "rows": [
+    [
+     "Part",
+     "Days",
+     "Price"
+    ],
+    [
+     "{{part}}",
+     "{{days}}",
+     "{{price}}"
+    ]
+   ]
+  },
+  {
+   "number": 5,
+   "id": "0727ED10",
+   "type": "paragraph",
+   "text": ""
+  },
+  {
+   "number": 6,
+   "id": "0827EEA3",
+   "type": "paragraph",
+   "text": "The total is {{total}}."
+  }
+ ]
+}

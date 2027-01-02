@@ -1,0 +1,135 @@
+{
+ "sheets": [
+  {
+   "name": "Changes",
+   "values": [
+    [
+     "Text",
+     "What",
+     "Column",
+     "Before",
+     "After",
+     "Difference"
+    ],
+    [
+     "Hosting January",
+     "Changed",
+     "Amount",
+     120,
+     130,
+     "=E2-D2"
+    ],
+    [
+     "Hotel Westfield",
+     "New",
+     "",
+     "",
+     "2027-01-15, 180, Travel",
+     ""
+    ],
+    [
+     "Hotel Northgate",
+     "Gone",
+     "",
+     "2027-01-15, 180, Travel",
+     "",
+     ""
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Changes'!A1:F4",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Changes'!A:A",
+   "width": 22
+  },
+  {
+   "op": "columns",
+   "columns": "'Changes'!B:B",
+   "width": 11
+  },
+  {
+   "op": "columns",
+   "columns": "'Changes'!C:C",
+   "width": 16
+  },
+  {
+   "op": "columns",
+   "columns": "'Changes'!D:E",
+   "width": 30
+  },
+  {
+   "op": "columns",
+   "columns": "'Changes'!F:F",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Changes",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Changes'!A1:F1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#4A3B6B",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Changes'!A2:F4",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Changes'!D2:F4",
+   "align": "left",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Changes'!F2:F4",
+   "number_format": "+#,##0.00;-#,##0.00;0"
+  },
+  {
+   "op": "auto_filter",
+   "range": "Changes!A1:F4"
+  },
+  {
+   "op": "freeze",
+   "sheet": "Changes",
+   "rows": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Changes",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "document_properties",
+   "title": "Changes"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Changes",
+   "active": true
+  }
+ ]
+}

@@ -1,0 +1,404 @@
+{
+ "look": "classic",
+ "page": {
+  "size": "letter"
+ },
+ "blocks": [
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Example Studio, 1 Main Street, Springfield"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Ada Example",
+     "bold": true
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Lakeside Clinics"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "12 Lake Road"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Northgate"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Your invoice of $4200"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dear Ada Example,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Thank you for working with us. The invoice for "
+    },
+    {
+     "text": "Lakeside Clinics",
+     "bold": true
+    },
+    {
+     "text": " comes to $4200. Please pay it by "
+    },
+    {
+     "text": "12 March 2027",
+     "bold": true
+    },
+    {
+     "text": "."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "If something is not right, write to us within two weeks, and we will look at it at once."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Kind regards,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dana Probe"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "page_break"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Example Studio, 1 Main Street, Springfield"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Bo Sample",
+     "bold": true
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Harbor Tools"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "3 Dock Street"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Harbor"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Your invoice of $1850"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dear Bo Sample,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Thank you for working with us. The invoice for "
+    },
+    {
+     "text": "Harbor Tools",
+     "bold": true
+    },
+    {
+     "text": " comes to $1850. Please pay it by "
+    },
+    {
+     "text": "15 March 2027",
+     "bold": true
+    },
+    {
+     "text": "."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "If something is not right, write to us within two weeks, and we will look at it at once."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Kind regards,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dana Probe"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "page_break"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Example Studio, 1 Main Street, Springfield"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Cem Muster",
+     "bold": true
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Northwind Studio"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "44 Hill Lane"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 0
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Westfield"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Your invoice of $960"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dear Cem Muster,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Thank you for working with us. The invoice for "
+    },
+    {
+     "text": "Northwind Studio",
+     "bold": true
+    },
+    {
+     "text": " comes to $960. Please pay it by "
+    },
+    {
+     "text": "15 March 2027",
+     "bold": true
+    },
+    {
+     "text": "."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "If something is not right, write to us within two weeks, and we will look at it at once."
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Kind regards,"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "Dana Probe"
+    }
+   ],
+   "paragraph_format": {
+    "space_after": 12
+   }
+  }
+ ]
+}

@@ -75,7 +75,7 @@ Only for models that need it, such as interest on an average balance. Otherwise,
 
 **Join two lists.** `=IFERROR(INDEX(Prices!B:B, MATCH(A2, Prices!A:A, 0)), "missing")`, filled down. Then count the missing ones and tell the user.
 
-**Hundreds of changes.** Let a script write a JSON list of operations to a file, and pass it as `json_file`.
+**Hundreds of changes.** Let a script write a JSON list of operations to a file, and pass it as `json_file`. [scripting.md](scripting.md) has whole examples, also for messy exports.
 
 **A file made with openpyxl.** Open it with `sheet_edit`, `"operations": []`, and an `output`, so that every formula gets its value. Then `"check": true`, and `sheet_render`.
 

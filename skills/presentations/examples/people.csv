@@ -1,0 +1,10 @@
+name,role,manager
+Ada Example,Managing director,
+Bo Sample,Product,Ada Example
+Cem Muster,Sales,Ada Example
+Dana Probe,Operations,Ada Example
+Eli Demo,Design,Bo Sample
+Fay Trial,Engineering,Bo Sample
+Gus Model,Partners,Cem Muster
+Hana Test,Support,Dana Probe
+Ivo Pattern,Finance,Dana Probe

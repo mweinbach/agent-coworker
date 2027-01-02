@@ -185,6 +185,8 @@ doc_edit {"file": "report.docx", "output": "report-reviewed.docx", "track_change
 
 ## Long documents and scripts
 
+For data from a file, the same change in many places, or anything that has to be worked out, read [references/scripting.md](references/scripting.md). It shows what the data looks like in both directions, and has tested scripts to start from: a letter for each person, a report from survey data, a template filled in with rows, a list of changes as redlines, two versions compared, and a check of a finished document.
+
 Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
 
 - `json_file` in `doc_edit` and `doc_create` is the path of a JSON file with the operations or blocks. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.

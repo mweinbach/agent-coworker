@@ -1,0 +1,109 @@
+{
+ "operations": [
+  {
+   "op": "duplicate_slide",
+   "slide": "s256",
+   "ref": "row3"
+  },
+  {
+   "op": "replace_text",
+   "slide": "row3",
+   "find": "{{name}}",
+   "replace": "Cem Muster",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row3",
+   "find": "{{company}}",
+   "replace": "Northwind Studio",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row3",
+   "find": "{{result}}",
+   "replace": "Answered half of all calls with the new page",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row3",
+   "find": "{{owner}}",
+   "replace": "Dana Probe",
+   "notes": true
+  },
+  {
+   "op": "duplicate_slide",
+   "slide": "s256",
+   "ref": "row2"
+  },
+  {
+   "op": "replace_text",
+   "slide": "row2",
+   "find": "{{name}}",
+   "replace": "Bo Sample",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row2",
+   "find": "{{company}}",
+   "replace": "Harbor Tools",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row2",
+   "find": "{{result}}",
+   "replace": "Cut setup from nine days to one",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row2",
+   "find": "{{owner}}",
+   "replace": "Eli Demo",
+   "notes": true
+  },
+  {
+   "op": "duplicate_slide",
+   "slide": "s256",
+   "ref": "row1"
+  },
+  {
+   "op": "replace_text",
+   "slide": "row1",
+   "find": "{{name}}",
+   "replace": "Ada Example",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row1",
+   "find": "{{company}}",
+   "replace": "Lakeside Clinics",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row1",
+   "find": "{{result}}",
+   "replace": "Booked 4200 visits online",
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "slide": "row1",
+   "find": "{{owner}}",
+   "replace": "Dana Probe",
+   "notes": true
+  },
+  {
+   "op": "delete_slide",
+   "slides": [
+    "s256"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "operations": [
+  {
+   "op": "insert",
+   "at": "end",
+   "blocks": [
+    {
+     "type": "heading",
+     "level": 1,
+     "text": "Terms"
+    },
+    {
+     "type": "table",
+     "rows": [
+      [
+       "Term",
+       "Meaning"
+      ],
+      [
+       "Charger",
+       "The device that loads the battery of a van"
+      ],
+      [
+       "Depot",
+       "The place where vans are loaded and charged"
+      ],
+      [
+       "Tour",
+       "All stops of one van on one day"
+      ]
+     ],
+     "widths": [
+      1,
+      3
+     ]
+    }
+   ]
+  }
+ ]
+}

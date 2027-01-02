@@ -1,0 +1,78 @@
+/// Runs the guides to scripts from top to bottom. What the scripts themselves write is kept as test data, and
+/// `test/skill-scripts.test.ts` checks that they still write the same.
+namespace office_tools
+
+const KEPT: str = "../test/fixtures/skill-scripts"
+
+/// The files below a folder, as paths from there.
+priv fn files_in(folder: str, below: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder)? {
+        if e.kind == .Dir { out.append_move(files_in("$folder/${e.name}", "$below${e.name}/")?) } else { out.push("$below${e.name}") }
+    }
+    out
+}
+
+/// A file that one of the steps copies out of the skill, or that a script with a library would make.
+priv fn lay_out_step(root: str, skill: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = line.split(" ")
+    if line.starts_with("cp SKILL/") {
+        let target = std.path.join(root, words[2])
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? root)?
+        std.sys.Fs.write(target, std.sys.Fs.read("../skills/$skill/${words[1][6..]}")?)?
+        return
+    }
+    if skill == "pdfs" || !line.starts_with("python3 SKILL/examples/with_") { return }
+    let (finished, made) = match skill { "presentations" => ("results_update.pptx", "library.pptx"), "documents" => ("memo.docx", "letters/harbor-tools.docx"), _ => ("budget.xlsx", "library.xlsx") }
+    let target = std.path.join(root, made)
+    std.sys.Fs.make_dir_all(std.path.parent(target) ?? root)?
+    std.sys.Fs.write(target, std.sys.Fs.read("../skills/$skill/templates/$finished")?)?
+}
+
+/// Gives what went wrong, and how many calls ran.
+priv fn run_guide(ctx: tool_core.Context, skill: str) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let kept = files_in("$KEPT/$skill", "")?
+    for name in kept {
+        if name.ends_with(".data.json") { continue }
+        let target = std.path.join(ctx.cwd, name)
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? ctx.cwd)?
+        std.sys.Fs.write(target, std.sys.Fs.read("$KEPT/$skill/$name")?)?
+    }
+    let problems = ""
+    let count: u64 = 0
+    for line in std.sys.Fs.read_text("../skills/$skill/references/scripting.md")?.split("\n") {
+        if line.starts_with("cp SKILL/") || line.starts_with("python3 ") { lay_out_step(ctx.cwd, skill, line)?; continue }
+        let space = line.find(" {") ?? continue
+        let name = line[..space].clone()
+        if !(definitions().any { d => d.name == name }) { continue }
+        let (said, wrong) = result_of(ctx, name, "${line[space + 1..]}")
+        if !wrong.is_empty() || said.contains("\"issues\":[{") || said.contains("should be fixed") || said.contains("\"ok\":false") { problems.push("$skill: $line\n  $wrong$said\n") }
+        count += 1
+    }
+    // The scripts got this data, so it has to be what the tools say today.
+    for name in kept {
+        if !name.ends_with(".data.json") || skill == "pdfs" { continue }
+        let today = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(ctx.cwd, name))?)?.encode()
+        let before = std.json.Value.parse(std.sys.Fs.read_text("$KEPT/$skill/$name")?)?.encode()
+        if today != before {
+            problems.push("$skill: $name has other data than the kept one\n")
+        }
+    }
+    (problems, count)
+}
+
+test "every call in the guides to scripts works with what the scripts write" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, NoAccess } {
+        let problems = ""
+        let guides: Vec<(str, u64)> = [("presentations", 15), ("documents", 15), ("spreadsheets", 18), ("pdfs", 2)]
+        for (skill, least) in guides {
+            let tmp = std.r#test.TempDir.with_prefix("skill-scripts")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (wrong, count) = run_guide(local_tools(tmp.path())?, skill)?
+            problems.push(wrong)
+            if count < least { problems.push("$skill: only $count calls\n") }
+        }
+        if !problems.is_empty() { std.sys.Stdio.eprintln(problems) }
+        assert problems.is_empty()
+    }
+}

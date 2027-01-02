@@ -1,0 +1,342 @@
+{
+ "fields": [
+  {
+   "name": "agree",
+   "kind": "check",
+   "value": false,
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      56,
+      620,
+      68,
+      632
+     ],
+     "on": "Yes"
+    }
+   ],
+   "required": true,
+   "label": "I agree that Example Studio keeps these details until the workshop is over"
+  },
+  {
+   "name": "allergies_yes",
+   "kind": "check",
+   "value": false,
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      56,
+      510,
+      68,
+      522
+     ],
+     "on": "Yes"
+    }
+   ],
+   "label": "I have allergies (please tell us below)"
+  },
+  {
+   "name": "company",
+   "kind": "text",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      236,
+      345,
+      256
+     ]
+    }
+   ],
+   "label": "Company or school"
+  },
+  {
+   "name": "country",
+   "kind": "combo",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      351,
+      236,
+      555,
+      256
+     ]
+    }
+   ],
+   "options": [
+    {
+     "value": "Canada",
+     "text": "Canada"
+    },
+    {
+     "value": "Germany",
+     "text": "Germany"
+    },
+    {
+     "value": "Japan",
+     "text": "Japan"
+    },
+    {
+     "value": "Norway",
+     "text": "Norway"
+    },
+    {
+     "value": "United Kingdom",
+     "text": "United Kingdom"
+    },
+    {
+     "value": "United States",
+     "text": "United States"
+    },
+    {
+     "value": "Other",
+     "text": "Other"
+    }
+   ],
+   "label": "Country"
+  },
+  {
+   "name": "date",
+   "kind": "text",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      393,
+      650,
+      555,
+      670
+     ]
+    }
+   ],
+   "required": true,
+   "label": "Date (YYYY-MM-DD)"
+  },
+  {
+   "name": "email",
+   "kind": "text",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      200,
+      345,
+      220
+     ]
+    }
+   ],
+   "required": true,
+   "label": "Email"
+  },
+  {
+   "name": "first_name",
+   "kind": "text",
+   "value": "Ada",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      164,
+      303,
+      184
+     ]
+    }
+   ],
+   "required": true,
+   "label": "First name"
+  },
+  {
+   "name": "goals",
+   "kind": "text (multiline)",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      382,
+      555,
+      450
+     ]
+    }
+   ],
+   "label": "What would you like to learn?"
+  },
+  {
+   "name": "last_name",
+   "kind": "text",
+   "value": "Example",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      309,
+      164,
+      555,
+      184
+     ]
+    }
+   ],
+   "required": true,
+   "label": "Last name"
+  },
+  {
+   "name": "level",
+   "kind": "radio",
+   "value": "Some",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      60,
+      349,
+      72,
+      361
+     ],
+     "on": "None"
+    },
+    {
+     "page": 1,
+     "rect": [
+      228,
+      349,
+      240,
+      361
+     ],
+     "on": "Some"
+    },
+    {
+     "page": 1,
+     "rect": [
+      396,
+      349,
+      408,
+      361
+     ],
+     "on": "A lot"
+    }
+   ],
+   "required": true,
+   "label": "How much experience do you have?"
+  },
+  {
+   "name": "needs",
+   "kind": "text (multiline)",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      540,
+      555,
+      580
+     ]
+    }
+   ],
+   "label": "Allergies, or anything that you need from us"
+  },
+  {
+   "name": "phone",
+   "kind": "text",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      351,
+      200,
+      555,
+      220
+     ]
+    }
+   ],
+   "label": "Phone"
+  },
+  {
+   "name": "signature",
+   "kind": "text",
+   "value": "Ada Example",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      57,
+      650,
+      387,
+      670
+     ]
+    }
+   ],
+   "required": true,
+   "label": "Name, as a signature"
+  },
+  {
+   "name": "vegetarian",
+   "kind": "check",
+   "value": true,
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      56,
+      490,
+      68,
+      502
+     ],
+     "on": "Yes"
+    }
+   ],
+   "label": "I eat vegetarian food"
+  },
+  {
+   "name": "week",
+   "kind": "radio",
+   "value": "",
+   "widgets": [
+    {
+     "page": 1,
+     "rect": [
+      60,
+      311,
+      72,
+      323
+     ],
+     "on": "7 to 11 June"
+    },
+    {
+     "page": 1,
+     "rect": [
+      228,
+      311,
+      240,
+      323
+     ],
+     "on": "14 to 18 June"
+    },
+    {
+     "page": 1,
+     "rect": [
+      396,
+      311,
+      408,
+      323
+     ],
+     "on": "Both are fine"
+    }
+   ],
+   "required": true,
+   "label": "Which week suits you?"
+  }
+ ]
+}

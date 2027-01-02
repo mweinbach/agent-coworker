@@ -1,0 +1,34 @@
+{
+ "operations": [
+  {
+   "op": "format",
+   "range": "Summary!A7:F7",
+   "fill": "#FDECEA"
+  },
+  {
+   "op": "note",
+   "range": "Summary!D7",
+   "text": "815 over the plan"
+  },
+  {
+   "op": "format",
+   "range": "Summary!A8:F8",
+   "fill": "#FDECEA"
+  },
+  {
+   "op": "note",
+   "range": "Summary!D8",
+   "text": "1,111 over the plan"
+  },
+  {
+   "op": "format",
+   "range": "Summary!A9:F9",
+   "fill": "#FDECEA"
+  },
+  {
+   "op": "note",
+   "range": "Summary!D9",
+   "text": "372 over the plan"
+  }
+ ]
+}

@@ -1,0 +1,51 @@
+{
+ "theme": "forest",
+ "title": "A faster start for new customers",
+ "slides": [
+  {
+   "layout": "title",
+   "title": "A faster start for new customers",
+   "subtitle": "Plan for the second quarter"
+  },
+  {
+   "layout": "content",
+   "title": "Setup takes nine days, and the plan was seven",
+   "body": [
+    "Most of the time goes into waiting for data",
+    "14 signed customers cannot start yet",
+    "Each day costs about $3,000 in late revenue"
+   ],
+   "notes": "Say the number first. Then pause."
+  },
+  {
+   "layout": "section",
+   "title": "What we want to change"
+  },
+  {
+   "layout": "content",
+   "title": "Three steps bring setup down to one day",
+   "body": [
+    "Ask for the data before the contract is signed",
+    {
+     "text": "A form of nine questions",
+     "level": 2
+    },
+    {
+     "text": "A file that customers can export themselves",
+     "level": 2
+    },
+    "Check the data by machine",
+    "Call only when something is missing"
+   ]
+  },
+  {
+   "layout": "content",
+   "title": "We need two decisions",
+   "body": [
+    "Two people from sales for four weeks",
+    "A budget of $18,000 for the import"
+   ],
+   "notes": "Both are needed by 12 March."
+  }
+ ]
+}

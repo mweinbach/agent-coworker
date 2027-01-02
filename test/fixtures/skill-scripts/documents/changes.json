@@ -1,0 +1,166 @@
+{
+ "look": "minimal",
+ "title": "What changed",
+ "page": {
+  "orientation": "landscape"
+ },
+ "blocks": [
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "4",
+     "bold": true
+    },
+    {
+     "text": " passages changed, "
+    },
+    {
+     "text": "0",
+     "bold": true
+    },
+    {
+     "text": " are new, and "
+    },
+    {
+     "text": "0",
+     "bold": true
+    },
+    {
+     "text": " are gone."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Section"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Before"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "After"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Summary"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Depots that moved to electric vans in 2026 paid 18% less for each parcel by the end of the year. Most of the saving comes from energy and from shorter tours, and nearly all of the trouble came from charging."
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Sites that moved to electric vans in 2026 paid 17% less for each parcel by the end of the year. Most of the saving comes from energy and from shorter tours, and nearly all of the trouble came from charging."
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Costs fell, but not at once"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "The cost of drivers fell because tours became shorter, not because of the vans. Depots that kept their old tours saved only 6% in total."
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "The cost of drivers fell because tours became shorter, not because of the vans. Sites that kept their old tours saved only 6% in total."
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "What prevented it"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Check first\nAsk the power company about the connection before ordering vans. At 17 depots the upgrade took longer than the delivery of the vehicles."
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Check first\nAsk the grid operator about the connection before ordering vans. At 17 depots the upgrade took longer than the delivery of the vehicles."
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "How we did it"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "We followed 48 depots of six companies from January to December 2026. Each sent us its costs every month, and we visited twelve of them. Depots with fewer than ten vans and those outside of cities are not part of this report, so the results may not apply to them."
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "We followed 48 depots of six companies from January to December 2026. Each sent us its costs every month, and we visited twelve of them. Sites with fewer than ten vans and those outside of cities are not part of this report, so the results may not apply to them."
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    1,
+    2,
+    2
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left"
+   ],
+   "keep_together": false
+  }
+ ]
+}

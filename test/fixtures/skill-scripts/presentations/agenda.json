@@ -1,0 +1,119 @@
+{
+ "operations": [
+  {
+   "op": "add_slide",
+   "layout": "Title Only",
+   "title": "Agenda",
+   "position": 2,
+   "ref": "agenda"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 126,
+   "width": 838,
+   "height": 40,
+   "text": "1.  Revenue beat plan, and setup time is now the limit",
+   "size": 20,
+   "ref": "line0"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line0",
+   "find": "Revenue beat plan, and setup time is now the limit",
+   "link": "slide:3"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 178,
+   "width": 838,
+   "height": 40,
+   "text": "2.  Revenue passed the plan for the second quarter in a row",
+   "size": 20,
+   "ref": "line1"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line1",
+   "find": "Revenue passed the plan for the second quarter in a row",
+   "link": "slide:4"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 230,
+   "width": 838,
+   "height": 40,
+   "text": "3.  Partners explain almost all of the growth",
+   "size": 20,
+   "ref": "line2"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line2",
+   "find": "Partners explain almost all of the growth",
+   "link": "slide:5"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 282,
+   "width": 838,
+   "height": 40,
+   "text": "4.  Four of six areas are on plan",
+   "size": 20,
+   "ref": "line3"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line3",
+   "find": "Four of six areas are on plan",
+   "link": "slide:6"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 334,
+   "width": 838,
+   "height": 40,
+   "text": "5.  Three risks could cost us the fourth quarter",
+   "size": 20,
+   "ref": "line4"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line4",
+   "find": "Three risks could cost us the fourth quarter",
+   "link": "slide:7"
+  },
+  {
+   "op": "add_text_box",
+   "slide": "agenda",
+   "x": 61,
+   "y": 386,
+   "width": 838,
+   "height": 40,
+   "text": "6.  We need three decisions today",
+   "size": 20,
+   "ref": "line5"
+  },
+  {
+   "op": "format_text",
+   "slide": "agenda",
+   "shape": "line5",
+   "find": "We need three decisions today",
+   "link": "slide:8"
+  }
+ ]
+}

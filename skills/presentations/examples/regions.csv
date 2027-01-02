@@ -1,0 +1,10 @@
+region,month,plan,actual
+North,Jan,120,118
+North,Feb,125,131
+North,Mar,130,142
+South,Jan,90,84
+South,Feb,92,80
+South,Mar,95,79
+West,Jan,60,66
+West,Feb,62,70
+West,Mar,65,75

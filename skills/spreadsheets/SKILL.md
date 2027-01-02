@@ -127,6 +127,8 @@ sheet_render {"file": "budget-may.xlsx", "pages": "1-2"}
 
 ## Long work and checks
 
+For data from a file, the same change in many places, or anything that has to be worked out, read [references/scripting.md](references/scripting.md). It shows what the data looks like in both directions, and has tested scripts to start from: a messy export cleaned up, several files in one summary, a model with scenarios, a schedule with bars, a column filled in by rules, two versions compared, and a look at somebody's formulas.
+
 Your tools may have more fields than the examples on this page. Look at their input, and use these when they are there:
 
 - `json_file` in `sheet_edit` and `sheet_create` is the path of a JSON file with the operations or sheets. For long or repetitive changes, let a script write it and pass its path, in place of writing everything out.

@@ -1,0 +1,538 @@
+{
+ "look": "minimal",
+ "page": {
+  "size": "letter",
+  "margin_top": 54,
+  "margin_bottom": 40,
+  "margin_left": 54,
+  "margin_right": 54
+ },
+ "footer": {
+  "left": "Your visit",
+  "right": "{PAGE} / {NUMPAGES}"
+ },
+ "blocks": [
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "rows": [
+    [
+     {
+      "column_span": 12,
+      "text": "Your visit",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": 0,
+      "vertical_align": "top",
+      "text_format": {
+       "size": 20,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "Please fill in this form on your screen, save it, and send it back.",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": 0,
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "1. About you",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 6,
+      "runs": [
+       {
+        "text": "Name"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     },
+     {
+      "column_span": 6,
+      "runs": [
+       {
+        "text": "Site"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "2. Your visit",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "Date of the visit"
+       },
+       {
+        "text": " *",
+        "color": "B42318",
+        "bold": true
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "How did you book?"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 4,
+      "text": "Online",
+      "border": {
+       "sides": [
+        "bottom",
+        "left"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "Phone",
+      "border": {
+       "sides": [
+        "bottom"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     },
+     {
+      "column_span": 4,
+      "text": "In person",
+      "border": {
+       "sides": [
+        "bottom",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       24
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "I waited longer than 15 minutes",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       4,
+       4,
+       0,
+       20
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 10,
+       "color": "1F2937"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "text_format": {
+       "size": 2
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "text": "3. Your opinion",
+      "fill": "EEF3F5",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "center",
+      "text_format": {
+       "size": 11,
+       "bold": true,
+       "color": "1F4E5F"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "What went well?"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ],
+    [
+     {
+      "column_span": 12,
+      "runs": [
+       {
+        "text": "What should we do better?"
+       }
+      ],
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "single",
+       "color": "9AA5B1",
+       "width": 0.75
+      },
+      "padding": [
+       3,
+       4,
+       0,
+       5
+      ],
+      "vertical_align": "top",
+      "text_format": {
+       "size": 8,
+       "color": "4B5563"
+      }
+     }
+    ]
+   ],
+   "heights": [
+    30,
+    32,
+    12,
+    22,
+    36,
+    12,
+    22,
+    36,
+    15,
+    23,
+    20,
+    12,
+    22,
+    90,
+    90
+   ],
+   "widths": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ]
+  }
+ ]
+}

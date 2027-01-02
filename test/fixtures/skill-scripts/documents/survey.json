@@ -1,0 +1,893 @@
+{
+ "look": "modern",
+ "title": "How patients book",
+ "footer": {
+  "left": "How patients book",
+  "right": "Page {PAGE} of {NUMPAGES}"
+ },
+ "blocks": [
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "This report sums up the answers from 3 sites. Each section gives the result first, and the numbers of each site below."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "10",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     },
+     {
+      "text": "3",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     },
+     {
+      "text": "2",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       10,
+       12,
+       0,
+       12
+      ],
+      "text_format": {
+       "size": 22,
+       "bold": true,
+       "color": "1F5F8B"
+      }
+     }
+    ],
+    [
+     {
+      "text": "people answered",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     },
+     {
+      "text": "sites",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     },
+     {
+      "text": "questions",
+      "fill": "EEF4F8",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "padding": [
+       0,
+       12,
+       10,
+       12
+      ],
+      "text_format": {
+       "size": 9.5
+      }
+     }
+    ]
+   ],
+   "widths": [
+    1,
+    1,
+    1
+   ],
+   "column_align": [
+    "left",
+    "left",
+    "left"
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "How easy was the booking?"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "40%",
+     "bold": true
+    },
+    {
+     "text": " said “Easy”. That was most common in Harbor (67%) and least common in Northgate (25%)."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "Easy",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 30
+     },
+     {
+      "text": "4",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 6
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 37,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Very easy",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 22
+     },
+     {
+      "text": "3",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 14
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 37,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Hard",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 22
+     },
+     {
+      "text": "3",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 14
+     }
+    ]
+   ],
+   "widths": [
+    14,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ],
+   "caption": "Figure 1. Number of answers"
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Site"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Easy"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Very easy"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Hard"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Total"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Northgate"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "4"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Harbor"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "0"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "3"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Westfield"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "0"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "3"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    2,
+    1.2,
+    1.2,
+    1.2,
+    1
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right",
+    "right",
+    "right"
+   ],
+   "keep_together": true,
+   "caption": "Table 1. Answers by site"
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "How did you book?"
+  },
+  {
+   "type": "paragraph",
+   "runs": [
+    {
+     "text": "60%",
+     "bold": true
+    },
+    {
+     "text": " said “Online”. That was most common in Harbor (100%) and least common in Westfield (33%)."
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "header": false,
+   "banded": false,
+   "keep_together": true,
+   "rows": [
+    [
+     {
+      "text": "Online",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 30
+     },
+     {
+      "text": "6",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 6
+     }
+    ],
+    [
+     {
+      "text": "",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 37,
+      "padding": 0,
+      "text_format": {
+       "size": 3
+      }
+     }
+    ],
+    [
+     {
+      "text": "Phone",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center"
+     },
+     {
+      "text": "",
+      "fill": "1F5F8B",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "column_span": 20
+     },
+     {
+      "text": "4",
+      "border": {
+       "sides": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+       ],
+       "style": "none"
+      },
+      "vertical_align": "center",
+      "column_span": 16
+     }
+    ]
+   ],
+   "widths": [
+    14,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ],
+   "caption": "Figure 2. Number of answers"
+  },
+  {
+   "type": "table",
+   "rows": [
+    [
+     {
+      "runs": [
+       {
+        "text": "Site"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Online"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Phone"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "Total"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Northgate"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "4"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Harbor"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "3"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "0"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "3"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "runs": [
+       {
+        "text": "Westfield"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "1"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "2"
+       }
+      ]
+     },
+     {
+      "runs": [
+       {
+        "text": "3"
+       }
+      ]
+     }
+    ]
+   ],
+   "widths": [
+    2,
+    1.2,
+    1.2,
+    1
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right",
+    "right"
+   ],
+   "keep_together": true,
+   "caption": "Table 2. Answers by site"
+  },
+  {
+   "type": "callout",
+   "title": "Read with care",
+   "text": "Only 10 people answered. One more answer changes a share by 10%."
+  }
+ ]
+}

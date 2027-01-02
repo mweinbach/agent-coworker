@@ -1,0 +1,248 @@
+{
+ "sheets": [
+  {
+   "name": "Data",
+   "values": [
+    [
+     "Date",
+     "Customer",
+     "Region",
+     "Amount",
+     "Status",
+     "Month"
+    ],
+    [
+     "2027-01-03",
+     "Lakeside Clinics",
+     "North",
+     1200.5,
+     "Paid",
+     "=IF(A2=\"\",\"\",DATE(YEAR(A2),MONTH(A2),1))"
+    ],
+    [
+     "2027-01-05",
+     "Harbor Tools",
+     "South",
+     980.0,
+     "Open",
+     "=IF(A3=\"\",\"\",DATE(YEAR(A3),MONTH(A3),1))"
+    ],
+    [
+     "2027-01-07",
+     "Northwind Studio",
+     "West",
+     -45.0,
+     "Paid",
+     "=IF(A4=\"\",\"\",DATE(YEAR(A4),MONTH(A4),1))"
+    ],
+    [
+     "2027-01-19",
+     "Harbor Tools",
+     "South",
+     1150.75,
+     "Paid",
+     "=IF(A5=\"\",\"\",DATE(YEAR(A5),MONTH(A5),1))"
+    ],
+    [
+     "2027-01-22",
+     "Northwind Studio",
+     "West",
+     null,
+     "Open",
+     "=IF(A6=\"\",\"\",DATE(YEAR(A6),MONTH(A6),1))"
+    ],
+    [
+     null,
+     "Lakeside Clinics",
+     "North",
+     300.0,
+     "Open",
+     "=IF(A7=\"\",\"\",DATE(YEAR(A7),MONTH(A7),1))"
+    ]
+   ]
+  },
+  {
+   "name": "Questions",
+   "values": [
+    [
+     "Line",
+     "What happened",
+     "In the file"
+    ],
+    [
+     6,
+     "The same as line 4, left out",
+     "2027-01-05;Harbor Tools;South;980;Open"
+    ],
+    [
+     7,
+     "The date is not clear, left empty",
+     "soon"
+    ],
+    [
+     9,
+     "The amount is not clear, left empty",
+     "n/a"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Data'!A1:F7",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!A:A",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!B:B",
+   "width": 26
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!C:C",
+   "width": 10
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!D:D",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!E:E",
+   "width": 10
+  },
+  {
+   "op": "columns",
+   "columns": "'Data'!F:F",
+   "width": 11
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Data",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Data'!A2:A7",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!D2:D7",
+   "number_format": "#,##0.00;[Red]-#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!F2:F7",
+   "number_format": "mmm yyyy",
+   "align": "left"
+  },
+  {
+   "op": "add_table",
+   "range": "'Data'!A1:F7",
+   "name": "Payments",
+   "style": "TableStyleLight9"
+  },
+  {
+   "op": "format",
+   "range": "'Data'!A1:F1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Data",
+   "orientation": "portrait",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "freeze",
+   "sheet": "Data",
+   "rows": 1
+  },
+  {
+   "op": "validation",
+   "range": "'Data'!E2:E7",
+   "type": "list",
+   "list": [
+    "Open",
+    "Paid"
+   ]
+  },
+  {
+   "op": "format",
+   "range": "'Questions'!A1:C4",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Questions'!A:A",
+   "width": 8
+  },
+  {
+   "op": "columns",
+   "columns": "'Questions'!B:B",
+   "width": 44
+  },
+  {
+   "op": "columns",
+   "columns": "'Questions'!C:C",
+   "width": 60
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Questions",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Questions'!A1:C1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Questions'!A1:A99",
+   "align": "left"
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Questions",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "document_properties",
+   "title": "Payments"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Data",
+   "active": true
+  }
+ ]
+}

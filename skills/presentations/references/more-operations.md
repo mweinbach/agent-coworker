@@ -102,7 +102,7 @@ A new diagram cannot be made here. Build it from shapes and lines, which people 
 
 **A company template.** Copy it with `slides_edit`, `"operations": []`, and an `output`. `slides_read` lists its layouts. Add slides with them, fill their placeholders, and then delete the sample slides. Use its theme colors, and do not set fonts.
 
-**One slide for each row of a list.** Let a script write the operations to a file, and pass it as `json_file`.
+**One slide for each row of a list.** Let a script write the operations to a file, and pass it as `json_file`. [scripting.md](scripting.md) has this one and others.
 
 **Too much text.** Split the slide, or move detail into the notes. Shrinking the text is the last choice.
 

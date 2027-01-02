@@ -1,0 +1,18 @@
+{
+ "operations": [
+  {
+   "op": "replace_text",
+   "find": "customers",
+   "replace": "clients",
+   "match_case": true,
+   "notes": true
+  },
+  {
+   "op": "replace_text",
+   "find": "Partners",
+   "replace": "Resellers",
+   "match_case": true,
+   "notes": true
+  }
+ ]
+}

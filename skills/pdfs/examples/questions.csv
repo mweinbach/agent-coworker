@@ -1,0 +1,8 @@
+section,name,label,kind,options,required
+About you,name,Name,text,,yes
+About you,site,Site,combo,Northgate|Harbor|Westfield,yes
+Your visit,date,Date of the visit,text,,yes
+Your visit,way,How did you book?,radio,Online|Phone|In person,
+Your visit,waited,I waited longer than 15 minutes,checkbox,,
+Your opinion,good,What went well?,multiline,,
+Your opinion,better,What should we do better?,multiline,,

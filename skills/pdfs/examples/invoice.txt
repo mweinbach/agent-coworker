@@ -1,0 +1,10 @@
+Harbor Tools                                        Invoice 2027-014
+3 Dock Street                                       12 February 2027
+
+Item                         Quantity      Price       Amount
+Lamp, standing                     12     $40.00      $480.00
+Desk, oak, 160 cm                   3    $260.00      $780.00
+Chair with arms                     9    $110.00      $990.00
+Delivery                            1     $55.50       $55.50
+
+Total                                               $2,305.50

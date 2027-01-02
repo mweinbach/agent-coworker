@@ -13,7 +13,7 @@ fn operation(name: str, args: std.json.Value) -> str {
 /// Scheduling policy. Do not grant write permission here: only the checked file layer can.
 pub fn read_only(name: str, args: std.json.Value) -> bool {
     let op = operation(name,args)
-    if op.is_empty() || one_of(op, ["convert","extract_attachment"]) { return false }
+    if op.is_empty() || one_of(op, ["convert","extract_attachment"]) || args_present(args, "save_to") { return false }
     if flag(args,"dry_run",false) { return true }
     match name {
         "pdf_text" | "pdf_render" | "pdf_find" => true,
@@ -343,7 +343,21 @@ pub fn run(ctx: tool_core.Context, name: str, call: std.json.Value) -> tool_core
     if edit { return d.apply_to(ctx,name,op,args,source,dest)? }
     let result = d.call(name,op,args,Inputs {})?
     tool_core.check_cancelled()?
+    if args_present(args, "save_to") { return save_list(ctx, source, name, op, args, result)? }
     answer(result)?
+}
+
+/// The fields of a form as a new JSON file, for a script that goes on with them.
+fn save_list(ctx: tool_core.Context, source: tool_files.Snapshot, name: str, op: str, args: std.json.Value, result: std.json.Value) -> tool_core.Output
+needs { tool_core.Host, tool_files.FileSys, std.sys.Fs, std.sys.Clock } fails { tool_core.Error } {
+    if name != "pdf_forms" || op != "list" { fail tool_core.error("'save_to' goes with op list of pdf_forms.") }
+    if ctx.read_only { fail tool_core.error("$name with 'save_to' writes a file and is not allowed in a read-only role.") }
+    let wanted = string(args, "save_to").trim()
+    if !wanted.ends_with(".json") { fail tool_core.error("'save_to' must end in .json.") }
+    let dest = tool_files.write_path(ctx, wanted)?
+    if exists(dest)? { fail tool_core.error("$dest already exists. Pick a new path.") }
+    let _ = tool_files.create_copy(ctx, source, dest, std.bytes.of_str(result.encode()), "Save the list of form fields")?
+    answer(loose.object([("written", jt(dest)), ("fields", jn(many(result, "fields").len()))]))?
 }
 
 

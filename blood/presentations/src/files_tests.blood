@@ -373,5 +373,8 @@ test "a text is found on slides, in tables and in notes, and a whole deck is rea
         let all = read(bytes, ReadRequest { whole: true })?
         assert field(all, "slides").len() == 14 && told(all, "slides.13.shapes.0.text") == "Slide 11" && told(all, "note") == "-"
         assert told(all, "size.unit") == "points"
+        // Strict readers refuse an object that has a name twice.
+        let text = all.encode()
+        assert text.split("\"slides\":").len() == 2 && text.split("\"slide_count\":").len() == 2
     }
 }

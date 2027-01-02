@@ -1,0 +1,55 @@
+{
+ "operations": [
+  {
+   "op": "replace_text",
+   "block": "35E4C880",
+   "find": "{{customer}}",
+   "replace": "Lakeside Clinics"
+  },
+  {
+   "op": "replace_text",
+   "block": "38E4CD39",
+   "find": "{{date}}",
+   "replace": "18 February 2027"
+  },
+  {
+   "op": "replace_text",
+   "block": "37E4CBA6",
+   "find": "{{project}}",
+   "replace": "Online booking"
+  },
+  {
+   "op": "insert_rows",
+   "table": "t3AE4D05F",
+   "after_row": 2,
+   "rows": [
+    [
+     "Appointment list",
+     "12",
+     "$14,400"
+    ],
+    [
+     "Booking page",
+     "44",
+     "$52,800"
+    ],
+    [
+     "Start and training",
+     "16",
+     "$19,200"
+    ]
+   ]
+  },
+  {
+   "op": "delete_rows",
+   "table": "t3AE4D05F",
+   "row": 2
+  },
+  {
+   "op": "replace_text",
+   "block": "0827EEA3",
+   "find": "{{total}}",
+   "replace": "$86,400"
+  }
+ ]
+}

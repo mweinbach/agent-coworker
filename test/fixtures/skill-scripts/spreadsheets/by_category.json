@@ -1,0 +1,360 @@
+{
+ "sheets": [
+  {
+   "name": "Equipment",
+   "values": [
+    [
+     "Date",
+     "Text",
+     "Amount"
+    ],
+    [
+     "2027-01-12",
+     "New printer",
+     210
+    ],
+    [
+     "Total",
+     null,
+     "=SUM(C2:C2)"
+    ]
+   ]
+  },
+  {
+   "name": "Other",
+   "values": [
+    [
+     "Date",
+     "Text",
+     "Amount"
+    ],
+    [
+     "2027-01-09",
+     "Flowers",
+     35
+    ],
+    [
+     "Total",
+     null,
+     "=SUM(C2:C2)"
+    ]
+   ]
+  },
+  {
+   "name": "Software",
+   "values": [
+    [
+     "Date",
+     "Text",
+     "Amount"
+    ],
+    [
+     "2027-01-06",
+     "Hosting January",
+     120
+    ],
+    [
+     "Total",
+     null,
+     "=SUM(C2:C2)"
+    ]
+   ]
+  },
+  {
+   "name": "Travel",
+   "values": [
+    [
+     "Date",
+     "Text",
+     "Amount"
+    ],
+    [
+     "2027-01-04",
+     "Train to Harbor",
+     48
+    ],
+    [
+     "2027-01-15",
+     "Hotel Northgate",
+     180
+    ],
+    [
+     "Total",
+     null,
+     "=SUM(C2:C3)"
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Equipment'!A1:C3",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Equipment'!A:A",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Equipment'!B:B",
+   "width": 28
+  },
+  {
+   "op": "columns",
+   "columns": "'Equipment'!C:C",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Equipment",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Equipment'!A1:C1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Equipment'!A2:C2",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Equipment'!A3:C3",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Equipment'!A2:A2",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Equipment'!C2:C3",
+   "number_format": "#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Other'!A1:C3",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Other'!A:A",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Other'!B:B",
+   "width": 28
+  },
+  {
+   "op": "columns",
+   "columns": "'Other'!C:C",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Other",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Other'!A1:C1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Other'!A2:C2",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Other'!A3:C3",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Other'!A2:A2",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Other'!C2:C3",
+   "number_format": "#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Software'!A1:C3",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Software'!A:A",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Software'!B:B",
+   "width": 28
+  },
+  {
+   "op": "columns",
+   "columns": "'Software'!C:C",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Software",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Software'!A1:C1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Software'!A2:C2",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Software'!A3:C3",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Software'!A2:A2",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Software'!C2:C3",
+   "number_format": "#,##0.00"
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!A1:C4",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Travel'!A:A",
+   "width": 13
+  },
+  {
+   "op": "columns",
+   "columns": "'Travel'!B:B",
+   "width": 28
+  },
+  {
+   "op": "columns",
+   "columns": "'Travel'!C:C",
+   "width": 12
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Travel",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!A1:C1",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!A2:C3",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!A4:C4",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #1F4E5F"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!A2:A3",
+   "number_format": "yyyy-mm-dd",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Travel'!C2:C4",
+   "number_format": "#,##0.00"
+  },
+  {
+   "op": "document_properties",
+   "title": "Costs by category"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Equipment",
+   "active": true
+  }
+ ]
+}

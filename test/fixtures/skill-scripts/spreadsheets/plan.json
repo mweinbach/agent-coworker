@@ -1,0 +1,503 @@
+{
+ "sheets": [
+  {
+   "name": "Model",
+   "values": [
+    [
+     "Subscription plan"
+    ],
+    [
+     "=\"Scenario: \"&Drivers!B2"
+    ],
+    [],
+    [
+     "",
+     2027,
+     2028,
+     2029,
+     2030,
+     2031
+    ],
+    [
+     "Customers at the start",
+     "=Drivers!$B$5",
+     "=B8",
+     "=C8",
+     "=D8",
+     "=E8"
+    ],
+    [
+     "New customers",
+     "=Drivers!$B$6",
+     "=B6*(1+Drivers!$B$7)",
+     "=C6*(1+Drivers!$B$7)",
+     "=D6*(1+Drivers!$B$7)",
+     "=E6*(1+Drivers!$B$7)"
+    ],
+    [
+     "Customers who leave",
+     "=-B5*Drivers!$B$8",
+     "=-C5*Drivers!$B$8",
+     "=-D5*Drivers!$B$8",
+     "=-E5*Drivers!$B$8",
+     "=-F5*Drivers!$B$8"
+    ],
+    [
+     "Customers at the end",
+     "=SUM(B5:B7)",
+     "=SUM(C5:C7)",
+     "=SUM(D5:D7)",
+     "=SUM(E5:E7)",
+     "=SUM(F5:F7)"
+    ],
+    [
+     "Revenue",
+     "=AVERAGE(B5,B8)*Drivers!$B$9",
+     "=AVERAGE(C5,C8)*Drivers!$B$9",
+     "=AVERAGE(D5,D8)*Drivers!$B$9",
+     "=AVERAGE(E5,E8)*Drivers!$B$9",
+     "=AVERAGE(F5,F8)*Drivers!$B$9"
+    ],
+    [
+     "Cost for customers",
+     "=-AVERAGE(B5,B8)*Drivers!$B$10",
+     "=-AVERAGE(C5,C8)*Drivers!$B$10",
+     "=-AVERAGE(D5,D8)*Drivers!$B$10",
+     "=-AVERAGE(E5,E8)*Drivers!$B$10",
+     "=-AVERAGE(F5,F8)*Drivers!$B$10"
+    ],
+    [
+     "Fixed cost",
+     "=-Drivers!$B$11",
+     "=-Drivers!$B$11",
+     "=-Drivers!$B$11",
+     "=-Drivers!$B$11",
+     "=-Drivers!$B$11"
+    ],
+    [
+     "Profit",
+     "=SUM(B9:B11)",
+     "=SUM(C9:C11)",
+     "=SUM(D9:D11)",
+     "=SUM(E9:E11)",
+     "=SUM(F9:F11)"
+    ],
+    [
+     "Profit of revenue",
+     "=IF(B9=0,0,B12/B9)",
+     "=IF(C9=0,0,C12/C9)",
+     "=IF(D9=0,0,D12/D9)",
+     "=IF(E9=0,0,E12/E9)",
+     "=IF(F9=0,0,F12/F9)"
+    ]
+   ]
+  },
+  {
+   "name": "Drivers",
+   "values": [
+    [
+     "Drivers"
+    ],
+    [
+     "Scenario",
+     "Expected",
+     "Choose one here. The yellow cells are assumptions."
+    ],
+    [],
+    [
+     "",
+     "In use",
+     "Careful",
+     "Expected",
+     "Strong"
+    ],
+    [
+     "Customers at the start",
+     "=INDEX(C5:E5,MATCH($B$2,$C$4:$E$4,0))",
+     400,
+     400,
+     400
+    ],
+    [
+     "New customers, first year",
+     "=INDEX(C6:E6,MATCH($B$2,$C$4:$E$4,0))",
+     90,
+     140,
+     200
+    ],
+    [
+     "Growth of new customers",
+     "=INDEX(C7:E7,MATCH($B$2,$C$4:$E$4,0))",
+     0.05,
+     0.15,
+     0.25
+    ],
+    [
+     "Customers who leave",
+     "=INDEX(C8:E8,MATCH($B$2,$C$4:$E$4,0))",
+     0.14,
+     0.1,
+     0.07
+    ],
+    [
+     "Price a year",
+     "=INDEX(C9:E9,MATCH($B$2,$C$4:$E$4,0))",
+     1100,
+     1200,
+     1250
+    ],
+    [
+     "Cost for each customer",
+     "=INDEX(C10:E10,MATCH($B$2,$C$4:$E$4,0))",
+     420,
+     400,
+     380
+    ],
+    [
+     "Fixed cost a year",
+     "=INDEX(C11:E11,MATCH($B$2,$C$4:$E$4,0))",
+     260000,
+     260000,
+     280000
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Model'!A1:F13",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Model'!A:A",
+   "width": 26
+  },
+  {
+   "op": "columns",
+   "columns": "'Model'!B:F",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Model",
+   "gridlines": false,
+   "tab_color": "#3B3486"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#3B3486"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A4:F4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#3B3486",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B4:F4",
+   "number_format": "0",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B5:F5",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B6:F6",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B7:F7",
+   "number_format": "#,##0;-#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B8:F8",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B9:F9",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B10:F10",
+   "number_format": "$#,##0;-$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B11:F11",
+   "number_format": "$#,##0;-$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B12:F12",
+   "number_format": "$#,##0;[Red]-$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!B13:F13",
+   "number_format": "0%;[Red]-0%"
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A5:F13",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A8:F8",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #3B3486"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Model'!A12:F12",
+   "bold": true,
+   "fill": "#F3F5F8",
+   "borders": {
+    "top": "thin #3B3486"
+   }
+  },
+  {
+   "op": "add_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "type": "column",
+   "title": "Revenue and profit",
+   "categories": "'Model'!B4:F4",
+   "at": "A16",
+   "width": 620,
+   "height": 250,
+   "series": [
+    {
+     "name": "Revenue",
+     "values": "'Model'!B9:F9",
+     "color": "#A9B4C2"
+    },
+    {
+     "name": "Profit",
+     "values": "'Model'!B12:F12",
+     "color": "#3B3486"
+    }
+   ],
+   "legend": "top",
+   "labels": false,
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "part": "title",
+   "font": {
+    "size": 12,
+    "bold": true,
+    "color": "#1F2937"
+   }
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "part": "x_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "#D5DAE1"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "part": "y_axis",
+   "font": {
+    "size": 9,
+    "color": "#5B6472"
+   },
+   "line": "none",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "part": "y_gridlines",
+   "line": "#E5E8EC",
+   "line_width": 0.5
+  },
+  {
+   "op": "format_chart",
+   "sheet": "Model",
+   "name": "Result",
+   "part": "group",
+   "gap": 60
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Model",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!A1:E11",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Drivers'!A:A",
+   "width": 30
+  },
+  {
+   "op": "columns",
+   "columns": "'Drivers'!B:E",
+   "width": 13
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Drivers",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#3B3486"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!A2:B2",
+   "bold": true
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B2",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "validation",
+   "range": "'Drivers'!B2",
+   "type": "list",
+   "list": [
+    "Careful",
+    "Expected",
+    "Strong"
+   ],
+   "message": "The whole model follows this cell."
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!A4:E4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#3B3486",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B4:E4",
+   "align": "right"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B5:E5",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B6:E6",
+   "number_format": "#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B7:E7",
+   "number_format": "0%"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B8:E8",
+   "number_format": "0%"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B9:E9",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B10:E10",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B11:E11",
+   "number_format": "$#,##0"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!A5:E11",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!C5:E11",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Drivers'!B5:B11",
+   "bold": true
+  },
+  {
+   "op": "document_properties",
+   "title": "Subscription plan"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Model",
+   "active": true
+  }
+ ]
+}

@@ -1,0 +1,65 @@
+{
+ "total": 6,
+ "blocks": [
+  {
+   "number": 1,
+   "id": "35E4C880",
+   "type": "paragraph",
+   "style": "Title",
+   "text": "Offer for Lakeside Clinics"
+  },
+  {
+   "number": 2,
+   "id": "38E4CD39",
+   "type": "paragraph",
+   "text": "18 February 2027"
+  },
+  {
+   "number": 3,
+   "id": "37E4CBA6",
+   "type": "paragraph",
+   "text": "We are happy to offer our work on Online booking."
+  },
+  {
+   "number": 4,
+   "id": "t3AE4D05F",
+   "type": "table",
+   "style": "Clean Table",
+   "header_rows": 1,
+   "rows": [
+    [
+     "Part",
+     "Days",
+     "Price"
+    ],
+    [
+     "Appointment list",
+     "12",
+     "$14,400"
+    ],
+    [
+     "Booking page",
+     "44",
+     "$52,800"
+    ],
+    [
+     "Start and training",
+     "16",
+     "$19,200"
+    ]
+   ]
+  },
+  {
+   "number": 5,
+   "id": "0727ED10",
+   "type": "paragraph",
+   "text": ""
+  },
+  {
+   "number": 6,
+   "id": "0827EEA3",
+   "type": "paragraph",
+   "text": "The total is $86,400."
+  }
+ ]
+}

@@ -1,0 +1,11 @@
+{
+ "values": {
+  "first_name": "Bo",
+  "last_name": "Sample",
+  "email": "bo@example.com",
+  "country": "Norway",
+  "week": "Both are fine",
+  "level": "None",
+  "vegetarian": false
+ }
+}

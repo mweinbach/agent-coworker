@@ -1,0 +1,64 @@
+{
+ "track_changes": true,
+ "author": "Review",
+ "operations": [
+  {
+   "op": "add_comment",
+   "block": "39E4CECC",
+   "find": "Depots",
+   "text": "The new name since January"
+  },
+  {
+   "op": "replace_text",
+   "block": "39E4CECC",
+   "find": "Depots",
+   "replace": "Sites",
+   "match_case": true,
+   "whole_word": true
+  },
+  {
+   "op": "replace_text",
+   "block": "23341B97",
+   "find": "Depots",
+   "replace": "Sites",
+   "match_case": true,
+   "whole_word": true
+  },
+  {
+   "op": "replace_text",
+   "block": "1E3B98FD",
+   "find": "Depots",
+   "replace": "Sites",
+   "match_case": true,
+   "whole_word": true
+  },
+  {
+   "op": "add_comment",
+   "block": "39E4CECC",
+   "find": "18% less",
+   "text": "Corrected with the final reports of December"
+  },
+  {
+   "op": "replace_text",
+   "block": "39E4CECC",
+   "find": "18% less",
+   "replace": "17% less",
+   "match_case": true,
+   "whole_word": true
+  },
+  {
+   "op": "add_comment",
+   "block": "0F3942C9",
+   "find": "Ask the power company",
+   "text": "Two regions have no single power company"
+  },
+  {
+   "op": "replace_text",
+   "block": "0F3942C9",
+   "find": "Ask the power company",
+   "replace": "Ask the grid operator",
+   "match_case": true,
+   "whole_word": true
+  }
+ ]
+}

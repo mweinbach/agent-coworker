@@ -34,7 +34,12 @@ test "the links between the files of a skill lead somewhere" {
         for i in 1..pieces.len() {
             let target = pieces[i].split(")")[0].split("#")[0]
             if target.is_empty() || target.contains("://") { continue }
-            assert bundled("$folder/$target").is_some() || bundled_base64("$folder/$target").is_some()
+            let (base, own) = (folder.clone(), target.clone())
+            while own.starts_with("../") {
+                base = "${base[..base.rfind("/") ?? 0]}"
+                own = "${own[3..]}"
+            }
+            assert bundled("$base/$own").is_some() || bundled_base64("$base/$own").is_some()
         }
     }
 }

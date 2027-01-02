@@ -1,0 +1,267 @@
+{
+ "sheets": [
+  {
+   "name": "Schedule",
+   "values": [
+    [
+     "Schedule"
+    ],
+    [
+     "Yellow cells are for you. End and bars follow. Weekends do not count as working days."
+    ],
+    [],
+    [
+     "Task",
+     "Owner",
+     "Start",
+     "Working days",
+     "End",
+     "Done",
+     "2027-01-11",
+     "=G4+7",
+     "=H4+7",
+     "=I4+7",
+     "=J4+7",
+     "=K4+7",
+     "=L4+7",
+     "=M4+7",
+     "=N4+7",
+     "=O4+7",
+     "=P4+7",
+     "=Q4+7",
+     "=R4+7",
+     "=S4+7"
+    ],
+    [
+     "Interviews",
+     "Ada Example",
+     "2027-01-11",
+     10,
+     "=WORKDAY(C5,D5-1)",
+     1.0
+    ],
+    [
+     "Design",
+     "Bo Sample",
+     "2027-01-25",
+     15,
+     "=WORKDAY(C6,D6-1)",
+     0.6
+    ],
+    [
+     "Link to billing",
+     "Cem Muster",
+     "2027-02-08",
+     20,
+     "=WORKDAY(C7,D7-1)",
+     0.2
+    ],
+    [
+     "Build",
+     "Dana Probe",
+     "2027-02-15",
+     25,
+     "=WORKDAY(C8,D8-1)",
+     0.0
+    ],
+    [
+     "Pilot",
+     "Ada Example",
+     "2027-03-22",
+     10,
+     "=WORKDAY(C9,D9-1)",
+     0.0
+    ],
+    [
+     "Training",
+     "Eli Demo",
+     "2027-03-29",
+     5,
+     "=WORKDAY(C10,D10-1)",
+     0.0
+    ]
+   ]
+  }
+ ],
+ "operations": [
+  {
+   "op": "format",
+   "range": "'Schedule'!A1:T10",
+   "font": "Arial",
+   "size": 10,
+   "color": "#1F2937",
+   "valign": "center"
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!A:A",
+   "width": 22
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!B:B",
+   "width": 16
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!C:C",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!D:D",
+   "width": 9
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!E:E",
+   "width": 12
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!F:F",
+   "width": 8
+  },
+  {
+   "op": "columns",
+   "columns": "'Schedule'!G:T",
+   "width": 5
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Schedule",
+   "gridlines": false
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!A1",
+   "bold": true,
+   "size": 16,
+   "color": "#1F4E5F"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!A2",
+   "color": "#5B6472",
+   "size": 10
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!A4:T4",
+   "bold": true,
+   "color": "#FFFFFF",
+   "fill": "#1F4E5F",
+   "valign": "center",
+   "wrap": true
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!G4:T4",
+   "number_format": "d mmm",
+   "size": 8,
+   "align": "center"
+  },
+  {
+   "op": "rows",
+   "rows": "'Schedule'!4:4",
+   "height": 30
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!C5:C10",
+   "number_format": "d mmm yyyy",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!E5:E10",
+   "number_format": "d mmm yyyy",
+   "align": "left"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!D5:D10",
+   "align": "center"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!F5:F10",
+   "number_format": "0%"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!A5:T10",
+   "borders": {
+    "inside_horizontal": "thin #D5DAE1",
+    "bottom": "thin #D5DAE1"
+   }
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!A5:D10",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "format",
+   "range": "'Schedule'!F5:F10",
+   "color": "#1D4ED8",
+   "fill": "#FFF9E5"
+  },
+  {
+   "op": "validation",
+   "range": "'Schedule'!F5:F10",
+   "type": "decimal",
+   "operator": "between",
+   "value": 0,
+   "value2": 1,
+   "error": "A share from 0% to 100%."
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Schedule'!G5:T10",
+   "rule": {
+    "type": "formula",
+    "formula": "=AND(AND(G$4+6>=$C5,G$4<=$E5),G$4+4<=$C5+($E5-$C5+1)*$F5)"
+   },
+   "format": {
+    "fill": "#1F4E5F"
+   }
+  },
+  {
+   "op": "conditional_format",
+   "range": "'Schedule'!G5:T10",
+   "rule": {
+    "type": "formula",
+    "formula": "=AND(G$4+6>=$C5,G$4<=$E5)"
+   },
+   "format": {
+    "fill": "#9DB8C1"
+   }
+  },
+  {
+   "op": "freeze",
+   "sheet": "Schedule",
+   "rows": 4,
+   "columns": 1
+  },
+  {
+   "op": "page_setup",
+   "sheet": "Schedule",
+   "orientation": "landscape",
+   "fit_width": 1,
+   "fit_height": 0,
+   "footer": "&L&A&RPage &P of &N",
+   "repeat_rows": "4:4"
+  },
+  {
+   "op": "document_properties",
+   "title": "Schedule"
+  },
+  {
+   "op": "sheet_view",
+   "sheet": "Schedule",
+   "active": true
+  }
+ ]
+}

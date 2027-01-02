@@ -1,0 +1,8 @@
+{
+ "values": {
+  "first_name": "Ada",
+  "last_name": "Example",
+  "level": "Some",
+  "vegetarian": true
+ }
+}

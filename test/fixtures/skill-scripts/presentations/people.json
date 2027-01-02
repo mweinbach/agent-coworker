@@ -1,0 +1,363 @@
+{
+ "theme": "clean",
+ "title": "Who leads what",
+ "slides": [
+  {
+   "layout": "title_only",
+   "title": "Who leads what",
+   "add": [
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 403.2,
+     "y": 124,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Ada Example",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Managing director",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "accent1",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "background1",
+     "size": 16,
+     "ref": "s1_shape1"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 151.8,
+     "y": 244,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Bo Sample",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Product",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape2"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 403.2,
+     "y": 244,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Cem Muster",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Sales",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape3"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 654.6,
+     "y": 244,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Dana Probe",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Operations",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape4"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 68.0,
+     "y": 364,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Eli Demo",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Design",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape5"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 235.6,
+     "y": 364,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Fay Trial",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Engineering",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape6"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 403.2,
+     "y": 364,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Gus Model",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Partners",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape7"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 570.8,
+     "y": 364,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Hana Test",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Support",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape8"
+    },
+    {
+     "op": "add_shape",
+     "geometry": "rounded_rectangle",
+     "x": 738.4,
+     "y": 364,
+     "width": 153.6,
+     "height": 64,
+     "text": [
+      {
+       "text": "Ivo Pattern",
+       "bullet": false,
+       "bold": true,
+       "size": 14,
+       "space_after": 2
+      },
+      {
+       "text": "Finance",
+       "bullet": false,
+       "size": 12
+      }
+     ],
+     "fill": "background2",
+     "corner_radius": 8,
+     "line": "none",
+     "vertical_align": "middle",
+     "align": "center",
+     "margins": 6,
+     "color": "text1",
+     "size": 16,
+     "ref": "s1_shape9"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape1",
+     "to_shape": "s1_shape2",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line10"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape1",
+     "to_shape": "s1_shape3",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line11"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape1",
+     "to_shape": "s1_shape4",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line12"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape2",
+     "to_shape": "s1_shape5",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line13"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape2",
+     "to_shape": "s1_shape6",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line14"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape3",
+     "to_shape": "s1_shape7",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line15"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape4",
+     "to_shape": "s1_shape8",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line16"
+    },
+    {
+     "op": "add_line",
+     "from_shape": "s1_shape4",
+     "to_shape": "s1_shape9",
+     "style": "elbow",
+     "color": "accent6",
+     "thickness": 1.5,
+     "ref": "s1_line17"
+    }
+   ]
+  }
+ ]
+}

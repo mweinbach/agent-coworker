@@ -216,7 +216,7 @@ Fields that you leave out stay as they are. `true` and `false` both count: `"bol
 
 **Contract with redlines.** `"track_changes": true`, `replace_text` or `set_text` with small differences, and a comment with the reason for each change. Then `doc_render` with `"changes": true`.
 
-**A long report from data.** Let a script write the blocks to a file, and pass it as `json_file`.
+**A long report from data.** Let a script write the blocks to a file, and pass it as `json_file`. [scripting.md](scripting.md) has whole examples.
 
 **A page that runs over.** Cut words first. Then reduce `space_after` in the styles, then the margins. Do not go below 10 points for text.
 

@@ -1,0 +1,45 @@
+{
+ "operations": [
+  {
+   "op": "insert",
+   "at": "end",
+   "blocks": [
+    {
+     "type": "heading",
+     "level": 1,
+     "text": "Tables and figures"
+    },
+    {
+     "type": "table",
+     "rows": [
+      [
+       "Name",
+       "What it shows",
+       "Section"
+      ],
+      [
+       "Table 1",
+       "Average of 48 depots. Parcels of up to 30 kg.",
+       "Costs fell, but not at once"
+      ],
+      [
+       "Figure 1",
+       "Main cause of trouble with charging, number of depots",
+       "Charging was the weak point"
+      ],
+      [
+       "Table 2",
+       "Results by size of the depot, December 2026",
+       "Large depots gain more"
+      ]
+     ],
+     "widths": [
+      1,
+      3,
+      2
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,498 @@
+{
+ "theme": "clean",
+ "title": "Sales by region",
+ "colors": {
+  "accent1": "#0F766E",
+  "accent2": "#B4501E",
+  "background2": "#F0F5F4"
+ },
+ "footer": "Sales by region",
+ "slides": [
+  {
+   "layout": "title",
+   "subtitle": "Jan to Mar, in thousands of dollars",
+   "title": "Sales by region"
+  },
+  {
+   "layout": "title_only",
+   "title": "South is behind the plan",
+   "add": [
+    {
+     "op": "add_table",
+     "x": 61,
+     "y": 126,
+     "width": 838,
+     "height": 184,
+     "rows": [
+      [
+       {
+        "text": "Region",
+        "align": "left"
+       },
+       {
+        "text": "Plan",
+        "align": "right"
+       },
+       {
+        "text": "Actual",
+        "align": "right"
+       },
+       {
+        "text": "Difference",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "West",
+        "align": "left"
+       },
+       {
+        "text": "187",
+        "align": "right"
+       },
+       {
+        "text": "211",
+        "align": "right"
+       },
+       {
+        "text": "+13%",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "North",
+        "align": "left"
+       },
+       {
+        "text": "375",
+        "align": "right"
+       },
+       {
+        "text": "391",
+        "align": "right"
+       },
+       {
+        "text": "+4%",
+        "align": "right"
+       }
+      ],
+      [
+       {
+        "text": "South",
+        "align": "left"
+       },
+       {
+        "text": "277",
+        "align": "right"
+       },
+       {
+        "text": "243",
+        "align": "right"
+       },
+       {
+        "text": "-12%",
+        "align": "right",
+        "bold": true,
+        "color": "accent2"
+       }
+      ]
+     ],
+     "size": 18,
+     "vertical_align": "middle",
+     "column_widths": [
+      419.0,
+      139.7,
+      139.7,
+      139.7
+     ],
+     "style": "minimal",
+     "total_row": false,
+     "ref": "s2_table1"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "West is 13% above the plan",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "column",
+     "series": [
+      {
+       "name": "Plan",
+       "values": [
+        60.0,
+        62.0,
+        65.0
+       ]
+      },
+      {
+       "name": "Actual",
+       "values": [
+        66.0,
+        70.0,
+        75.0
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 838,
+     "height": 344,
+     "alt_text": "West, actual and plan: Jan 66 of 60, Feb 70 of 62, Mar 75 of 65.",
+     "categories": [
+      "Jan",
+      "Feb",
+      "Mar"
+     ],
+     "legend": "top",
+     "ref": "s3_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "series",
+     "series": 2,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "labels",
+     "series": 2,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 86.25
+    },
+    {
+     "op": "format_chart",
+     "shape": "s3_chart1",
+     "part": "legend",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: regions.csv, thousands of dollars.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s3_text_box2"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "North is 4% above the plan",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "column",
+     "series": [
+      {
+       "name": "Plan",
+       "values": [
+        120.0,
+        125.0,
+        130.0
+       ]
+      },
+      {
+       "name": "Actual",
+       "values": [
+        118.0,
+        131.0,
+        142.0
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 838,
+     "height": 344,
+     "alt_text": "North, actual and plan: Jan 118 of 120, Feb 131 of 125, Mar 142 of 130.",
+     "categories": [
+      "Jan",
+      "Feb",
+      "Mar"
+     ],
+     "legend": "top",
+     "ref": "s4_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "series",
+     "series": 2,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "labels",
+     "series": 2,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 163.3
+    },
+    {
+     "op": "format_chart",
+     "shape": "s4_chart1",
+     "part": "legend",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: regions.csv, thousands of dollars.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s4_text_box2"
+    }
+   ]
+  },
+  {
+   "layout": "title_only",
+   "title": "South is 12% below the plan",
+   "add": [
+    {
+     "op": "add_chart",
+     "type": "column",
+     "series": [
+      {
+       "name": "Plan",
+       "values": [
+        90.0,
+        92.0,
+        95.0
+       ]
+      },
+      {
+       "name": "Actual",
+       "values": [
+        84.0,
+        80.0,
+        79.0
+       ]
+      }
+     ],
+     "x": 61,
+     "y": 118,
+     "width": 838,
+     "height": 344,
+     "alt_text": "South, actual and plan: Jan 84 of 90, Feb 80 of 92, Mar 79 of 95.",
+     "categories": [
+      "Jan",
+      "Feb",
+      "Mar"
+     ],
+     "legend": "top",
+     "ref": "s5_chart1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 1,
+     "fill": "accent6 lighter 40%"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "labels",
+     "series": 1,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "series",
+     "series": 2,
+     "fill": "accent1"
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "labels",
+     "series": 2,
+     "show": [
+      "value"
+     ],
+     "position": "outside_end",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "group",
+     "gap": 60
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "x_axis",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "y_axis",
+     "hidden": true,
+     "gridlines": false,
+     "max": 109.25
+    },
+    {
+     "op": "format_chart",
+     "shape": "s5_chart1",
+     "part": "legend",
+     "font": {
+      "size": 12,
+      "color": "text1"
+     }
+    },
+    {
+     "op": "add_text_box",
+     "x": 61,
+     "y": 470,
+     "width": 720,
+     "text": "Source: regions.csv, thousands of dollars.",
+     "size": 12,
+     "margins": 0,
+     "color": "accent6 darker 25%",
+     "height": 18,
+     "autofit": "none",
+     "ref": "s5_text_box2"
+    }
+   ]
+  }
+ ]
+}

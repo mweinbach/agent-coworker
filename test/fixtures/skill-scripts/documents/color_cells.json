@@ -1,0 +1,14 @@
+[
+ {
+  "op": "format_cells",
+  "table": "t0E27F815",
+  "row": 4,
+  "column": 4,
+  "cell_format": {
+   "text_format": {
+    "color": "B42318",
+    "bold": true
+   }
+  }
+ }
+]

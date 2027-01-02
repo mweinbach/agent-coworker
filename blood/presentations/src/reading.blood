@@ -18,7 +18,14 @@ pub struct ReadOptions {
 /// The fields of an object in the order in which they come.
 struct Fields { names: Vec<str> = [], values: Vec<std.json.Value> = [] }
 
+/// Sets a field. One that is there already gets the new value, since a name may stand in an object only once.
 fn Fields.put(mut f: Fields, name: str, move value: std.json.Value) {
+    for i in 0..f.names.len() {
+        if f.names[i] == name {
+            f.values[i] = value
+            return
+        }
+    }
     f.names.push(name.clone())
     f.values.push(value)
 }

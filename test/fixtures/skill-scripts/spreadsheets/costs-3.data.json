@@ -1,0 +1,46 @@
+{
+ "ranges": [
+  {
+   "sheet": "Costs",
+   "range": "A1:D6",
+   "values": [
+    [
+     "Date",
+     "Text",
+     "Amount",
+     "Category"
+    ],
+    [
+     "2027-01-04",
+     "Train to Harbor",
+     48,
+     "Travel"
+    ],
+    [
+     "2027-01-06",
+     "Hosting January",
+     130,
+     "Software"
+    ],
+    [
+     "2027-01-09",
+     "Flowers",
+     35,
+     null
+    ],
+    [
+     "2027-01-12",
+     "New printer",
+     210,
+     "Equipment"
+    ],
+    [
+     "2027-01-15",
+     "Hotel Westfield",
+     180,
+     "Travel"
+    ]
+   ]
+  }
+ ]
+}

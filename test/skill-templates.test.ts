@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
+import { which } from "../src/platform/exec";
+import { scratchRoots } from "../src/platform/scratchRoots";
 
 // The skills ship finished files, the scripts that make them, and the arguments that a script writes for the tool.
 // `scripts/build_skill_templates.sh` makes all of them anew.
 const skills = path.join(import.meta.dir, "..", "skills");
-const python = Bun.which("python3") ?? Bun.which("python");
+const python = which("python3") ?? which("python");
 const extensions: Record<string, string> = {
   documents: "docx",
   pdfs: "pdf",
@@ -40,7 +41,7 @@ describe("skill templates", () => {
   test.skipIf(!python)(
     "each script writes what is checked in, and names a field that is missing",
     () => {
-      const folder = mkdtempSync(path.join(tmpdir(), "skill-templates-"));
+      const folder = mkdtempSync(path.join(scratchRoots()[0], "skill-templates-"));
       try {
         for (const { skill, name } of templates) {
           const output = path.join(folder, `${name}.tool.json`);
@@ -69,7 +70,7 @@ describe("skill templates", () => {
   );
 
   test.skipIf(!python)("the script in each guide runs with the parts of its skill", () => {
-    const folder = mkdtempSync(path.join(tmpdir(), "skill-guides-"));
+    const folder = mkdtempSync(path.join(scratchRoots()[0], "skill-guides-"));
     const contents: Record<string, object> = {
       presentations: {
         title: "Pilot",

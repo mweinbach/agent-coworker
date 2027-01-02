@@ -1,0 +1,137 @@
+{
+ "ranges": [
+  {
+   "sheet": "Summary",
+   "range": "A4:F13",
+   "values": [
+    [
+     "Category",
+     "Plan to date",
+     "Spent",
+     "Left",
+     "Used",
+     "Plan for the year"
+    ],
+    [
+     "Rent",
+     37800,
+     37800,
+     0,
+     1,
+     50400
+    ],
+    [
+     "Salaries",
+     193500,
+     193500,
+     0,
+     1,
+     258000
+    ],
+    [
+     "Software",
+     12150,
+     12965.28,
+     -815.2800000000007,
+     1.0671012345679012,
+     16200
+    ],
+    [
+     "Travel",
+     8700,
+     9811.289999999999,
+     -1111.289999999999,
+     1.1277344827586206,
+     11100
+    ],
+    [
+     "Marketing",
+     16000,
+     16371.65,
+     -371.64999999999964,
+     1.023228125,
+     22000
+    ],
+    [
+     "Office supplies",
+     2880,
+     2301.09,
+     578.9099999999999,
+     0.7989895833333334,
+     3840
+    ],
+    [
+     "Training",
+     3600,
+     3240,
+     360,
+     0.9,
+     4800
+    ],
+    [
+     "Insurance",
+     4800,
+     4800,
+     0,
+     1,
+     4800
+    ],
+    [
+     "Total",
+     279430,
+     280789.31,
+     -1359.3099999999995,
+     1.00486458146942,
+     371140
+    ]
+   ],
+   "formulas": {
+    "B5": "=SUMIFS(Plan!$B5:$M5,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C5": "=SUMIFS(Spending[Amount],Spending[Category],$A5,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D5": "=B5-C5",
+    "E5": "=IF(B5=0,0,C5/B5)",
+    "F5": "=Plan!N5",
+    "B6": "=SUMIFS(Plan!$B6:$M6,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C6": "=SUMIFS(Spending[Amount],Spending[Category],$A6,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D6": "=B6-C6",
+    "E6": "=IF(B6=0,0,C6/B6)",
+    "F6": "=Plan!N6",
+    "B7": "=SUMIFS(Plan!$B7:$M7,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C7": "=SUMIFS(Spending[Amount],Spending[Category],$A7,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D7": "=B7-C7",
+    "E7": "=IF(B7=0,0,C7/B7)",
+    "F7": "=Plan!N7",
+    "B8": "=SUMIFS(Plan!$B8:$M8,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C8": "=SUMIFS(Spending[Amount],Spending[Category],$A8,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D8": "=B8-C8",
+    "E8": "=IF(B8=0,0,C8/B8)",
+    "F8": "=Plan!N8",
+    "B9": "=SUMIFS(Plan!$B9:$M9,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C9": "=SUMIFS(Spending[Amount],Spending[Category],$A9,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D9": "=B9-C9",
+    "E9": "=IF(B9=0,0,C9/B9)",
+    "F9": "=Plan!N9",
+    "B10": "=SUMIFS(Plan!$B10:$M10,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C10": "=SUMIFS(Spending[Amount],Spending[Category],$A10,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D10": "=B10-C10",
+    "E10": "=IF(B10=0,0,C10/B10)",
+    "F10": "=Plan!N10",
+    "B11": "=SUMIFS(Plan!$B11:$M11,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C11": "=SUMIFS(Spending[Amount],Spending[Category],$A11,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D11": "=B11-C11",
+    "E11": "=IF(B11=0,0,C11/B11)",
+    "F11": "=Plan!N11",
+    "B12": "=SUMIFS(Plan!$B12:$M12,Plan!$B$4:$M$4,\"<=\"&DATE($B$2,$D$2,1))",
+    "C12": "=SUMIFS(Spending[Amount],Spending[Category],$A12,Spending[Date],\">=\"&DATE($B$2,1,1),Spending[Date],\"<\"&DATE($B$2,$D$2+1,1))",
+    "D12": "=B12-C12",
+    "E12": "=IF(B12=0,0,C12/B12)",
+    "F12": "=Plan!N12",
+    "B13": "=SUM(B5:B12)",
+    "C13": "=SUM(C5:C12)",
+    "D13": "=SUM(D5:D12)",
+    "E13": "=IF(B13=0,0,C13/B13)",
+    "F13": "=SUM(F5:F12)"
+   }
+  }
+ ]
+}

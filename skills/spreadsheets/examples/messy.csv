@@ -1,0 +1,10 @@
+Date ; Customer;Region;Amount;Status
+
+03/01/2027; Lakeside  Clinics ;north;"$1,200.50";paid
+2027-01-05;Harbor Tools;South;980;Open
+7 Jan 2027;northwind studio;West;(45.00);Paid
+2027-01-05;Harbor Tools;South;980;Open
+soon;Lakeside Clinics;North;300;open
+2027-01-19;Harbor Tools;S.;1.150,75;PAID
+2027-01-22;Northwind Studio;west;n/a;open
+Total;;;3566.25;

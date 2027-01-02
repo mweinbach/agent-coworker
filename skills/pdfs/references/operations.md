@@ -116,6 +116,7 @@ pdf_forms {"file": "form2.pdf", "op": "delete", "names": ["comment"], "in_place"
 - A form without real fields is a picture of a form. Look at it with `pdf_render`, and write on it with `pdf_content` and `add_text`.
 - Kinds of new fields: `text`, `multiline`, `password`, `comb` (one box for each letter, with `max_len`), `checkbox`, `radio`, `combo`, `list`, `button`, and `signature`. The label beside a field is not drawn: put it there with `add_text`.
 - `add` takes one `field`, or up to 1000 in `fields`, which all come in or none. `json_file` is the path of a JSON file with the list of fields, or with the `values` for `fill`.
+- With `save_to`, `list` puts all fields and their values into a new JSON file, when your tool lists that field. [scripting.md](scripting.md) shows how a script fills the form for many people from it.
 - `look` of a new field has `fill`, `color`, `font_size`, `border` (a color, or `none`), and `border_width`. Colors are `#RRGGBB`.
 - `add_widget` shows a field in another place too, with the same value.
 - Flatten last, and only for a final copy: after it nobody can change the fields.

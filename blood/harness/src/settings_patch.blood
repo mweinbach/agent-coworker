@@ -30,7 +30,7 @@ priv fn validate_defaults(p: protocol.SessionDefaults) fails { protocol.Fault } 
     if p.feature_flags is .Some(flags) && flags.workspace is .Some(flags_map) {
         if flags_map.len() > 64 { fail invalid("Too many feature flags.") }
         for (key,v) in flags_map.entries() {
-            if key is "remoteAccess" | "openAiNativeConnectors" | "tasks" {
+            if key is "remoteAccess" | "openAiNativeConnectors" | "tasks" | "leads" {
                 fail invalid("Only the host controls this feature.")
             }
             if key.len() > 64 || key.trim().is_empty() || !(v is .Bool { .. }) {

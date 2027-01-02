@@ -209,6 +209,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     if spelling != workspace { home.launch_path = .Some(spelling.clone()) }
     home.local_tools = args.local_tools
     home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
+    home.leads = config.env_flag(env, "COWORK_ENABLE_LEADS") ?? false
     home.user_env = user_env
     home.search_keys = search_keys(env)
     home.memory = args.memory
@@ -263,7 +264,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }
     if unclosed != 0 { std.sys.Stdio.eprintln("Could not close the last turn of ${unclosed} saved chats.") }
-    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone(), greeting: news })
+    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone(), roots: .Some(roots.clone()), greeting: news })
     defer std.sync.Shared.release_mutex(move peers)
     let server = model_http.Loopback.open_on(args.host,args.port) catch {
         e => {

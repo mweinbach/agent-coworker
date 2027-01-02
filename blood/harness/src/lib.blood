@@ -59,6 +59,8 @@ pub struct Home {
     pub local_tools: bool = false,
     /// Whether a chat with tools can run workflows. `COWORK_ENABLE_WORKFLOWS` says so.
     pub workflows: bool = true,
+    /// Whether the off-by-default Leads (alpha) feature is enabled. `COWORK_ENABLE_LEADS` says so.
+    pub leads: bool = false,
     pub memory: MemoryPolicy = .Off,
     /// The user's own environment for commands and local MCP servers, without logins. See [[runtime_core.user_env]].
     pub user_env: std.sys.EnvMap = std.sys.EnvMap.empty(),

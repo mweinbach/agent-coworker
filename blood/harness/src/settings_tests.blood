@@ -55,6 +55,7 @@ test "workspace defaults persist across reopen, merge nested controls and refuse
         let before = config.read_text_bounded(settings_path(h),SETTINGS_BYTES)?
         for bad in [
             r#"{"config":{"featureFlags":{"workspace":{"remoteAccess":true}}}}"#,
+            r#"{"config":{"featureFlags":{"workspace":{"leads":true}}}}"#,
             r#"{"cwd":"/different"}"#, r#"{"provider":"openai"}"#, r#"{"model":"local"}"#,
             r#"{"provider":"anthropic","model":"not-enabled"}"#,r#"{"provider":"openai","model":"google:foreign"}"#,
             r#"{"config":{"memoryGenerationModel":"next","clearMemoryGenerationModel":true}}"#,

@@ -47,7 +47,7 @@ priv fn Neighbors.drop_link(mut n: Neighbors, root: str) { n.joined = [j.clone()
 
 /// Whether the project in `path` opens next to the ones that are open, instead of in their place.
 fn State.opens_beside(s: State, path: str) -> bool {
-    !s.chrome.joined.is_empty() && (s.at_work() || s.chrome.joined.contains(path))
+    !s.chrome.joined.is_empty() && (s.at_work() || s.flag("leads") || s.chrome.joined.contains(path))
 }
 
 /// What goes on following this project when the main window goes to another one.
@@ -83,7 +83,7 @@ fn State.join_project(mut s: State) {
 
 /// Connects again. The server itself starts again only if that stops nobody.
 fn State.connect_again(mut s: State) {
-    if s.chrome.others_work && !s.chrome.joined.is_empty() { s.join_project() } else { s.reconnect = true }
+    if (s.chrome.others_work || s.flag("leads")) && !s.chrome.joined.is_empty() { s.join_project() } else { s.reconnect = true }
 }
 
 /// The main window comes back to a project that was followed.

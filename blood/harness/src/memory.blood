@@ -18,6 +18,12 @@ fn advanced_memory_store(home: Home) -> memory_tools.AdvancedMemoryStore {
     memory_tools.AdvancedMemoryStore.new(home.root,home.cwd,config.join(home.root,"chats"))
 }
 
+fn advanced_memory_store_for(ctx: tool_core.Context) -> memory_tools.AdvancedMemoryStore {
+    let store = memory_tools.AdvancedMemoryStore.for_context(ctx)
+    store.default_chats_dir = config.join(ctx.cowork_home,"chats")
+    store
+}
+
 priv fn store_scope(scope: protocol.InstallScope) -> storage.MemoryScope {
     match scope { .User => .User, .Workspace => .Workspace }
 }

@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.55`
+- Current protocol version: `7.56`
 - WebSocket protocol mode: `jsonrpc`
 
 Every client sends the access token of the server on `/ws`, `/rpc`, and `/cowork/*`, also on loopback
@@ -637,6 +637,18 @@ Currently implemented `cowork/*` methods include:
     explicit-folder delete route.
   - `cowork/memory/advanced/folder/generate` — params `{ cwd?, folder, threadId }`; administrative
     explicit-folder history-generation route.
+- leads controls (alpha, off by default; gated by `COWORK_ENABLE_LEADS=1` / `Leads (Alpha)` desktop
+  setting; returns an invalid-request error when disabled). Each `LeadRecord` includes `id`, `name`,
+  `instructions`, `rootSessionId`, optional `statusText`, `provider`, `model`, `reasoningEffort`,
+  `sandboxMode`, `enabled`, `folders` (`{ path, projectId?, accessMode, createdAt }[]` where
+  `accessMode` is `"read_only"` or `"read_write"`), `createdAt`, and `updatedAt`.
+  - `cowork/lead/list` — no params; returns `{ leads }`.
+  - `cowork/lead/get` — params `{ leadId }`; returns `{ lead }`.
+  - `cowork/lead/create` — params `{ name, instructions?, provider?, model?, reasoningEffort?, sandboxMode?, folders? }`, where each folder entry is `{ path, accessMode? }`; creates a private lead directory under `<home.root>/leads/<id>` and its persisted root session, validates and canonicalizes initial folders before persisting, and returns `{ lead }`.
+  - `cowork/lead/update` — params `{ leadId, name?, instructions?, provider?, model?, reasoningEffort?, sandboxMode?, enabled? }`; returns `{ lead }`.
+  - `cowork/lead/delete` — params `{ leadId }`; removes the lead, its child rows, its root session tree, and its private lead and dedicated memory folders (`<home.root>/leads/<id>` and `<home.root>/memories/lead-<id>`) without touching linked project folders or their memories; returns `{ deleted }`.
+  - `cowork/lead/folder/add` — params `{ leadId, path, accessMode? }`; returns `{ lead }`.
+  - `cowork/lead/folder/remove` — params `{ leadId, path }`; canonicalizes `path` before removing and returns `{ lead }`.
 - skill improvement controls (beta; uses recent skill usage to update eligible local skills and
   keeps restore backups before edits). Each result returns a `skill_improvement_status` event with
   `{ enabled, model?, scope, excludedSkills, busy, blockReason, pendingJobs, runHistory, backups, skills }`.
@@ -959,6 +971,8 @@ Artifact comparisons cap detailed changes at 10,000 while preserving aggregate c
 Notifications:
 
 - `cowork/workspace/fileChanged` — params `{ cwd, kind, path, version }`; invalidates versioned file resources after workspace mutations
+- `cowork/lead/updated` — params `{ lead }`; emitted after a lead is created, updated, or has a linked folder added/removed
+- `cowork/lead/deleted` — params `{ leadId }`; emitted after a lead is deleted
 - `task/created` — params `{ cwd, task, sourceSessionId, takeover, workspaceDisposition }`; `workspaceDisposition` is `existing_project` or `promote_one_off`
 - `task/updated` — params `{ cwd, task }`
 - `task/activity` — params `{ cwd, taskId, activity }`
@@ -1041,6 +1055,8 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - `cowork/todos`
 - `workspace/listChanged`
 - `cowork/workspace/fileChanged`
+- `cowork/lead/updated`
+- `cowork/lead/deleted`
 - `error`
 - `task/created`
 - `task/updated`
@@ -1174,6 +1190,10 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.56`:
+
+- Added the off-by-default **Leads (Alpha)** protocol methods: `cowork/lead/list`, `cowork/lead/get`, `cowork/lead/create`, `cowork/lead/update`, `cowork/lead/delete`, `cowork/lead/folder/add`, and `cowork/lead/folder/remove`, plus broadcast notifications `cowork/lead/updated` (`{ lead }`) and `cowork/lead/deleted` (`{ leadId }`). Existing `Thread`, `Workspace`, `SessionConfig`, and `ProviderId` wire structs are unchanged.
 
 Changes in `7.55`:
 

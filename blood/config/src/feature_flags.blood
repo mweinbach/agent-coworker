@@ -8,6 +8,7 @@ pub struct FeatureFlags {
     pub workspace_lifecycle: bool = true,
     pub open_ai_native_connectors: bool = false,
     pub canvas: bool = false,
+    pub leads: bool = false,
     /// Task mode is on its way out.
     pub tasks: bool = false,
     pub workflows: bool = false,
@@ -23,11 +24,12 @@ pub struct FlagOverrides {
     @wire.Json(optional) pub workspace_lifecycle: Option<bool> = .None,
     @wire.Json(optional) pub open_ai_native_connectors: Option<bool> = .None,
     @wire.Json(optional) pub canvas: Option<bool> = .None,
+    @wire.Json(optional) pub leads: Option<bool> = .None,
     @wire.Json(optional) pub tasks: Option<bool> = .None,
     @wire.Json(optional) pub workflows: Option<bool> = .None,
 }
 
-/// The flags in effect. For remote access, canvas and tasks the environment beats the saved choice.
+/// The flags in effect. For remote access, canvas, leads and tasks the environment beats the saved choice.
 /// The other saved choices count only in development builds, where they beat the environment.
 pub fn resolve_feature_flags(env: std.sys.EnvMap, saved: FlagOverrides, packaged: bool) -> FeatureFlags {
     let d = FeatureFlags {}
@@ -40,6 +42,7 @@ pub fn resolve_feature_flags(env: std.sys.EnvMap, saved: FlagOverrides, packaged
         workflows: dev.workflows ?? env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? d.workflows,
         remote_access: env_flag(env, "COWORK_ENABLE_REMOTE_ACCESS") ?? saved.remote_access ?? d.remote_access,
         canvas: env_flag(env, "COWORK_ENABLE_CANVAS") ?? saved.canvas ?? d.canvas,
+        leads: env_flag(env, "COWORK_ENABLE_LEADS") ?? saved.leads ?? d.leads,
         tasks: env_flag(env, "COWORK_ENABLE_TASKS") ?? saved.tasks ?? d.tasks,
     }
 }

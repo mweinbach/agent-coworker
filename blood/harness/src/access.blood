@@ -31,6 +31,7 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
     ctx.can_ask = !j.no_tools
     ctx.asks_outside = !j.no_tools
     with_memory(home,j.no_tools,mut ctx)?
+    with_lead_memory(home,j.record.session_id,mut ctx)?
     ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.local_tools { .None } else {
         let allowed: Vec<str> = ["read","write","edit","grep","glob","AskUserQuestion","showFile"]
         if ctx.enable_memory {

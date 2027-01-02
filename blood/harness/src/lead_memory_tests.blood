@@ -1,0 +1,72 @@
+namespace harness
+
+test "tool_access and turn_memory_prompt attach dedicated and linked memory for leads only when enabled" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-lead-memory")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize_physical(tmp.path())
+        let root = config.join(base, ".cowork")
+        let lead_dir = config.join(config.join(root, "leads"), "l1")
+        let linked = config.join(base, "linked")
+        let unlinked = config.join(base, "unlinked")
+        for dir in [root.clone(), lead_dir.clone(), linked.clone(), unlinked.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+
+        {
+            let db = storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() })?
+            defer storage.SessionDb.close(move db)
+            let _ = db.create_lead(storage.NewLead {
+                id: "l1",
+                name: "Memory Lead",
+                root_session_id: "lead-sess-1",
+                folders: [storage.NewLeadFolder { path: linked.clone() }],
+            })?
+        }
+
+        let chats = config.join(root, "chats")
+        let lead_store = memory_tools.AdvancedMemoryStore.new(root, lead_dir, chats)
+        let _ = lead_store.upsert_entry("workspace", .Some("lead-l1"), "own", memory_tools.AdvancedMemoryInput {
+            name: "Own", description: "Lead-only fact", memory_type: "note", body: "own",
+        })?
+        let linked_store = memory_tools.AdvancedMemoryStore.new(root, linked, chats)
+        let _ = linked_store.upsert_entry("workspace", .None, "proj", memory_tools.AdvancedMemoryInput {
+            name: "Proj", description: "Linked project fact", memory_type: "project", body: "proj",
+        })?
+        let unlinked_store = memory_tools.AdvancedMemoryStore.new(root, unlinked, chats)
+        let _ = unlinked_store.upsert_entry("workspace", .None, "other", memory_tools.AdvancedMemoryInput {
+            name: "Other", description: "Unlinked secret fact", memory_type: "project", body: "other",
+        })?
+
+        let home = Home { cwd: lead_dir.clone(), root: root.clone(), provider: .Openai, model: "gpt-5.4", leads: true, memory: .Automatic }
+        let ctx_on = tool_core.Context.local(lead_dir, root)
+        ctx_on.cowork_home = root.clone()
+        ctx_on.session_id = "lead-sess-1"
+        with_memory(home, false, mut ctx_on)?
+        with_lead_memory(home, "lead-sess-1", mut ctx_on)?
+        assert ctx_on.enable_memory && ctx_on.advanced_memory
+        assert ctx_on.memory_folder_override == .Some("lead-l1")
+        assert ctx_on.extra_read_memory_folders == [memory_tools.folder_key_for_workspace(linked, chats)]
+
+        let prompt = turn_memory_prompt(ctx_on)
+        assert prompt.contains("Lead-only fact") && prompt.contains("Linked project fact") && !prompt.contains("Unlinked secret fact")
+
+        // MemoryPolicy.Off keeps memory disabled even for a Lead.
+        let home_off = home.clone()
+        home_off.memory = .Off
+        let ctx_off = tool_core.Context.local(lead_dir, root)
+        ctx_off.cowork_home = root.clone()
+        with_memory(home_off, false, mut ctx_off)?
+        with_lead_memory(home_off, "lead-sess-1", mut ctx_off)?
+        assert !ctx_off.enable_memory && !ctx_off.advanced_memory
+
+        // leads flag disabled skips Lead override.
+        let home_no_leads = home.clone()
+        home_no_leads.leads = false
+        let ctx_plain = tool_core.Context.local(lead_dir, root)
+        ctx_plain.cowork_home = root.clone()
+        with_memory(home_no_leads, false, mut ctx_plain)?
+        with_lead_memory(home_no_leads, "lead-sess-1", mut ctx_plain)?
+        assert ctx_plain.memory_folder_override.is_none() && ctx_plain.extra_read_memory_folders.is_empty() && !ctx_plain.advanced_memory
+    }
+}

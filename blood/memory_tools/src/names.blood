@@ -3,6 +3,7 @@ namespace memory_tools
 pub const CHATS_FOLDER: str = "(chats)"
 pub const MEMORY_INDEX_FILE: str = "MEMORY.md"
 pub const WORKSPACE_SCOPE_LABEL: str = "workspace"
+pub const LINKED_SCOPE_LABEL: str = "linked"
 pub const CHATS_SCOPE_LABEL: str = "chats"
 pub const GLOBAL_SCOPE_LABEL: str = "global"
 pub const DEFAULT_MEMORY_TYPE: str = "note"
@@ -10,6 +11,7 @@ pub const DEFAULT_MEMORY_TYPE: str = "note"
 pub fn scope_display_label(scope: str) -> str {
     match scope {
         "chats" => "Shared (chats)"
+        "linked" => "Linked folder"
         "global" => "Global"
         _ => "Workspace"
     }
@@ -54,6 +56,9 @@ pub fn folder_key_for_workspace(cwd: str, default_chats_dir: str) -> str needs {
 }
 
 pub fn AdvancedMemoryStore.workspace_folder_key(store: AdvancedMemoryStore) -> str needs { std.sys.Fs } {
+    if store.ctx.memory_folder_override is .Some(folder) {
+        if (try clean_folder(folder)) is .Ok(clean) { return clean }
+    }
     folder_key_for_workspace(store.working_directory, store.default_chats_dir)
 }
 
@@ -80,7 +85,7 @@ pub fn AdvancedMemoryStore.resolve_scope_dir(store: AdvancedMemoryStore, scope: 
         match scope {
             "global" => "_global"
             "general" => CHATS_FOLDER
-            _ => store.workspace_folder_key()
+            _ => if store.ctx.memory_folder_override is .Some(raw) { clean_folder(raw)? } else { store.workspace_folder_key() }
         }
     }
     config.join(store.memories_base_dir(), folder)
@@ -90,8 +95,18 @@ pub fn AdvancedMemoryStore.resolve_scope_dir(store: AdvancedMemoryStore, scope: 
 pub fn AdvancedMemoryStore.readable_scope_dirs(store: AdvancedMemoryStore) -> Vec<(str, str)> needs { std.sys.Fs } {
     let base = store.memories_base_dir()
     let active = store.workspace_folder_key()
+    let seen: Vec<str> = [active.clone()]
     let out: Vec<(str, str)> = [(WORKSPACE_SCOPE_LABEL, config.join(base, active))]
-    if active != CHATS_FOLDER { out.push((CHATS_SCOPE_LABEL, config.join(base, CHATS_FOLDER))) }
+    if store.ctx.memory_folder_override.is_none() && active != CHATS_FOLDER {
+        seen.push(CHATS_FOLDER.clone())
+        out.push((CHATS_SCOPE_LABEL, config.join(base, CHATS_FOLDER)))
+    }
+    for raw in store.ctx.extra_read_memory_folders {
+        let .Ok(folder) = try clean_folder(raw) else { continue }
+        if folder == "_global" || folder == CHATS_FOLDER || seen.contains(folder) { continue }
+        seen.push(folder.clone())
+        out.push((LINKED_SCOPE_LABEL, config.join(base, folder)))
+    }
     out.push((GLOBAL_SCOPE_LABEL, config.join(base, "_global")))
     out
 }

@@ -196,6 +196,7 @@ struct Clients {
     generation: u64 = 0,
     files: FileNews = FileNews {},
     workspaces: Vec<protocol.Workspace> = [],
+    roots: Option<Roots> = .None,
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
     /// Counts the messages over HTTP, see [[Peer.used]].
@@ -284,6 +285,7 @@ fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sh
 fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clients: Clients) -> Option<protocol.Reply>
     needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
     if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
+    if lead_route(home,typed,clients)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
     if typed is .CommandList(p) { return .Some(harness.command_list(home,p.thread_id,skill_commands(home))?) }
     if extensions_route(home,typed)? is .Some(v) {

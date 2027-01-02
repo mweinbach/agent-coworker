@@ -37,6 +37,11 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         meta: if shared { "Stop the current session in Remote access before hiding this page." } else { "" } }) { mut v =>
         limited_switch(mut v,p,"remote","Remote access",Flip { on: s.flag("remoteAccess") || shared, can: !shared },.Set(.Flag("remoteAccess")))
     }
+    setting(mut v,p,"leads",Setting { title: "Leads (Alpha)", about: "Create persistent coordinators linked to folders. Restarts the server when idle; turning this off keeps existing Lead data.",
+        meta: if s.restart_due { "A chat is still working. The server restarts with your changes once it finishes." } else { "" },
+        badge: if s.flag("leads") { "Alpha" } else { "" } }) { mut v =>
+        switch(mut v,p,"leads","Leads (Alpha)",s.flag("leads"),.Set(.Flag("leads")))
+    }
 
     section_header(mut v,p,"start","Projects","Cowork keeps the folder paths and unsent messages on this computer only.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"reopen",Setting { title: "Reopen the last project", about: "Otherwise the project picker shows at launch.", first: true }) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }

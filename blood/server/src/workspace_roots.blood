@@ -46,10 +46,25 @@ fn is_chat_folder(path: str, base: str) -> bool {
     id.len() == 32 && std.bytes.of_str(id).all({ c => c >= 48 && c <= 57 || c >= 97 && c <= 102 })
 }
 
+/// Where the server keeps a Lead's private home folder: `<base>/.cowork/leads/<id>`.
+fn is_valid_lead_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    let bytes = std.bytes.of_str(id)
+    if !std.text.is_ascii_alnum(bytes[0]) { return false }
+    bytes.all({ c => std.text.is_ascii_alnum(c) || c == 45 || c == 95 })
+}
+
+fn is_lead_folder(path: str, base: str) -> bool {
+    let leads_dir = config.join(config.CoworkPaths.of_home(base).root, "leads")
+    if (try host_path.parent(path)) != .Ok(leads_dir) { return false }
+    let name = host_path.file_name(path) ?? return false
+    is_valid_lead_id(name)
+}
+
 fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {
     if base == host_path.root(base) || base.is_empty() { return .None }
     let .Some(cwd) = workspace_folder(args.cwd) else { return .None }
-    if overlaps(cwd,base) && !is_chat_folder(cwd,base) { return .None }
+    if overlaps(cwd,base) && !is_chat_folder(cwd,base) && !is_lead_folder(cwd,base) { return .None }
     let primary = project(cwd)
     let projects: Vec<protocol.Workspace> = [primary.clone()]
     let aliases: Vec<(str,str)> = []

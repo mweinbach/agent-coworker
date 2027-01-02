@@ -202,3 +202,20 @@ test "the mark of a question goes when it is answered after coming back" {
     d.receive_from(NOTES_PROJECT,r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"q"}}"#)
     assert d.main.prompt.is_none() && d.main.asks() == 0
 }
+
+test "with leads enabled idle project switches keep the server alive and respect the sidecar cap" {
+    let d = at_work_in_notes()
+    d.main.running = ""
+    d.main.pages.options.flags.insert("leads",true)
+    d.main.act(.Workspace(PLANS))
+    assert d.main.root == PLANS && !d.main.reconnect && d.main.link is .Starting
+    arrive(mut d,PLANS)
+    assert d.near.held.len() == 1 && !d.main.chrome.others_work
+
+    for i in 0..7 { d.near.joined.push(Joined { root: "/Example/$i" }) }
+    let _ = d.tend_neighbors(1)
+    d.main.act(.Workspace("/Example/Extra"))
+    let _ = d.tend_neighbors(1)
+    assert d.near.orders.len() == 2 && d.near.orders[0] is .Shut(gone) && gone == PLANS && d.near.orders[1] is .Open("/Example/Extra")
+    assert d.near.has(NOTES_PROJECT)
+}

@@ -47,6 +47,10 @@ pub struct Context {
     pub advanced_memory: bool = false,
     pub enable_memory: bool = true,
     pub memory_require_approval: bool = false,
+    /// When set (e.g. for a Lead session), workspace-scoped advanced memory writes go to this folder.
+    pub memory_folder_override: Option<str> = .None,
+    /// Additional read-only advanced memory folders (e.g. a Lead's linked project folders).
+    pub extra_read_memory_folders: Vec<str> = [],
     pub sessions_root: Option<str> = .None,
     pub workflows_enabled: bool = false,
 }

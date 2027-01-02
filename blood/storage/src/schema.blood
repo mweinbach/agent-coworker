@@ -457,3 +457,85 @@ priv const TASK_REVIEWS_SQL: str = """
     CREATE INDEX IF NOT EXISTS idx_task_reviews_task_round ON task_reviews(task_id, round);
     CREATE INDEX IF NOT EXISTS idx_task_reviews_task_fingerprint ON task_reviews(task_id, material_fingerprint);
     """
+
+priv const LEADS_SQL: str = """
+    CREATE TABLE IF NOT EXISTS leads (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      instructions TEXT NOT NULL DEFAULT '',
+      root_session_id TEXT NOT NULL UNIQUE,
+      status_text TEXT NULL,
+      provider TEXT NULL,
+      model TEXT NULL,
+      reasoning_effort TEXT NULL,
+      sandbox_mode TEXT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS lead_folders (
+      lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+      path TEXT NOT NULL,
+      project_id TEXT NULL,
+      access_mode TEXT NOT NULL DEFAULT 'read_write',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(lead_id, path)
+    );
+    CREATE TABLE IF NOT EXISTS lead_threads (
+      lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL,
+      folder_path TEXT NOT NULL,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(lead_id, session_id)
+    );
+    CREATE TABLE IF NOT EXISTS lead_schedules (
+      id TEXT PRIMARY KEY,
+      lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      spec TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      target_mode TEXT NOT NULL,
+      send_mode TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      next_run_at TEXT NULL,
+      last_run_at TEXT NULL,
+      last_error TEXT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS lead_watchers (
+      id TEXT PRIMARY KEY,
+      lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      folder_path TEXT NOT NULL,
+      pattern TEXT NULL,
+      debounce_ms INTEGER NOT NULL DEFAULT 1000,
+      prompt TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_event_at TEXT NULL,
+      last_error TEXT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS lead_wake_events (
+      id TEXT PRIMARY KEY,
+      lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      source_id TEXT NULL,
+      payload_json TEXT NOT NULL,
+      state TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      delivered_at TEXT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_leads_updated_at ON leads(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_lead_folders_lead ON lead_folders(lead_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_lead_threads_lead_updated ON lead_threads(lead_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_lead_schedules_lead ON lead_schedules(lead_id, enabled, next_run_at);
+    CREATE INDEX IF NOT EXISTS idx_lead_watchers_lead ON lead_watchers(lead_id, enabled);
+    CREATE INDEX IF NOT EXISTS idx_lead_wake_events_lead_state_created ON lead_wake_events(lead_id, state, created_at);
+    """

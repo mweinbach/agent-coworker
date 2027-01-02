@@ -32,6 +32,11 @@ fn reply_news(home: harness.Home, req: protocol.Request, reply: protocol.Reply) 
         .SkillsEnable(_) | .SkillsDisable(_) | .SkillsDelete(_) | .SkillsInstall(_) | .SkillsInstallationEnable(_) | .SkillsInstallationDisable(_)
         | .SkillsInstallationDelete(_) | .SkillsInstallationUpdate(_) | .SkillsInstallationCopy(_) | .ImportSkill(_)
         | .PluginsInstall(_) | .PluginsEnable(_) | .PluginsDisable(_) | .PluginsDelete(_) | .PluginsUpdate(_) | .ImportPlugin(_) => out = extension_news(home)
+        .LeadCreate(r) | .LeadUpdate(r) | .LeadFolderAdd(r) | .LeadFolderRemove(r) =>
+            out.push(ReplyNews { thread: "", notice: .LeadUpdated(protocol.LeadUpdatedNotice { lead: r.lead.clone() }) })
+        .LeadDelete(r) => if r.deleted && req is .LeadDelete(p) {
+            out.push(ReplyNews { thread: "", notice: .LeadDeleted(protocol.LeadDeletedNotice { lead_id: p.lead_id.trim() }) })
+        }
         _ => {}
     }
     out

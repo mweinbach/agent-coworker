@@ -124,6 +124,8 @@ pub fn apply_child_rules(job: Job, mut ctx: tool_core.Context) needs { std.sys.F
     ctx.workflows_enabled = false
     ctx.enable_memory = false
     ctx.advanced_memory = false
+    ctx.memory_folder_override = .None
+    ctx.extra_read_memory_folders = []
     ctx.read_roots = [ctx.cwd.clone()]
     ctx.project = .Some(ctx.cwd.clone())
     ctx.allowed_skills = if profile is .Some(p) { .Some(under_parent(p.skill_names,ctx.allowed_skills)) } else { .Some([]) }

@@ -27,6 +27,7 @@ priv struct LiveServer {
 priv struct Launch {
     project: protocol.Workspace,
     home: harness.Home,
+    roots: Roots,
     watches_files: bool,
     stop: std.sync.Channel<()>,
 }
@@ -155,7 +156,7 @@ priv fn supervise(state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients
                 bind_program_workspace(mut child)
                 child.launch_path = .None
                 child.sandboxed_writes = input.yolo ?? false
-                let request = Launch { project: entry.clone(), home: child, watches_files: state.watches_files, stop }
+                let request = Launch { project: entry.clone(), home: child, roots: roots.clone(), watches_files: state.watches_files, stop }
                 match launches.try_send(move request) {
                     .Ok(()) => {}
                     .Err(.Closed { item } | .Full { item }) => {
@@ -202,7 +203,7 @@ priv fn stop_server(move s: LiveServer) needs { std.tasks.Tasks } {
 
 priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
     queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects } {
-    let Launch { project, home, watches_files, stop } = move seed
+    let Launch { project, home, roots, watches_files, stop } = move seed
     defer std.sync.Channel.release(move stop)
     let .Some(token) = fresh_token() else { let _ = ready.try_send(""); return }
     if (try harness.recover(home)).is_err() { let _ = ready.try_send(""); return }
@@ -212,7 +213,7 @@ priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
     let info = Listener {
         home, token: token.clone(), reported: project.path.clone(), port: server.port, since: std.sys.Clock.now(), watches_files,
     }
-    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: [project] })
+    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: [project], roots: .Some(roots) })
     defer std.sync.Shared.release_mutex(move peers)
     scope {
         let serving = fork {

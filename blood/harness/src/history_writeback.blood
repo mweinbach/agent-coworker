@@ -153,7 +153,7 @@ pub fn update_turn_memory(ctx: tool_core.Context, mut data: storage.SessionData)
             if seen.len() > MAX_PENDING_NOTES { break }
             let home = memory_home(ctx)
             let ok = if ctx.advanced_memory {
-                provide { tool_core.NoHost } { save_advanced_note(home,.None,note) }
+                provide { tool_core.NoHost } { save_advanced_note(home,ctx.memory_folder_override,note) }
             } else { save_legacy_note(home,note) }
             if !ok { break }
         }

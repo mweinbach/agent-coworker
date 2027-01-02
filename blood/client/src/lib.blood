@@ -29,6 +29,8 @@ pub struct Options {
     pub yolo: bool = false,
     /// Whether chats can run workflows.
     pub workflows: bool = true,
+    /// Whether the Leads (alpha) feature is enabled on the launched server.
+    pub leads: bool = false,
     pub startup: Startup = Startup {},
     /// Per-launch desktop consent only. Empty leaves the phone listener off.
     pub mobile_host: str = "",

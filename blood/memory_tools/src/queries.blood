@@ -55,7 +55,7 @@ priv fn listing(store: AdvancedMemoryStore) -> std.json.Value needs {
     let write: Vec<std.json.Value> = []
     for (scope, dir) in store.readable_scope_dirs() {
         let summaries = [entry_summary(e) for e in store.list_entries_in_dir(dir, scope)?]
-        let writable = scope != "chats"
+        let writable = scope != CHATS_SCOPE_LABEL && scope != LINKED_SCOPE_LABEL
         let name = folder_name(dir)
         names.push(loose.text(name))
         if writable { write.push(loose.text(dir)) }
@@ -84,7 +84,7 @@ priv fn read_memory(store: AdvancedMemoryStore, target: str, source: str) -> std
         if lookup(store.list_entries_in_dir(dir, scope)?, target) is .Some(e) {
             return loose.object([
                 ("found", loose.flag(true)), ("folder", loose.text(folder)), ("scope", loose.text(scope)),
-                ("writable", loose.flag(scope != "chats")), ("memory", e.value()),
+                ("writable", loose.flag(scope != CHATS_SCOPE_LABEL && scope != LINKED_SCOPE_LABEL)), ("memory", e.value()),
             ])
         }
     }
@@ -107,6 +107,9 @@ fn manage(ctx: tool_core.Context, store: AdvancedMemoryStore, args: std.json.Val
     let scope = loose.string_at(args, "scope") ?? "workspace"
     if action == "list" { return .Json(listing(store)?) }
     if action == "read" { return .Json(read_memory(store, target_of(args)?, field(args, "source"))?) }
+    if scope != WORKSPACE_SCOPE_LABEL && scope != GLOBAL_SCOPE_LABEL {
+        fail tool_core.error("manageMemory scope must be 'workspace' or 'global'.")
+    }
     let patch = EntryPatch {
         name: not_blank(loose.string_at(args, "name")), description: loose.string_at(args, "description"),
         memory_type: loose.string_at(args, "type"), body: loose.string_at(args, "body"),

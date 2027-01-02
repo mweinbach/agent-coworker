@@ -10,6 +10,18 @@ test "a flag keeps only what differs from its default, and hides the page that n
     assert s.pages.options.flags.is_empty() && s.settings == .Models
     s.act(.Set(.Flag("somethingNew")))
     assert Options.read(s.pages.options.saved(),true).flags.get_cloned("somethingNew") == .Some(true)
+    assert !s.flag("leads")
+    s.act(.Set(.Flag("leads")))
+    assert s.flag("leads") && !s.reconnect && !s.restart_due
+    assert Options.read(s.pages.options.saved(),true).flags.get_cloned("leads") == .Some(true)
+    s.act(.Set(.Flag("leads")))
+    assert !s.flag("leads") && !s.pages.options.flags.contains("leads")
+    let open = State { screen: .Settings, root: "/Example", link: .Open }
+    open.act(.Set(.Flag("leads")))
+    assert open.flag("leads") && open.reconnect && !open.restart_due
+    let busy = State { screen: .Settings, root: "/Example", link: .Open, running: "turn-1" }
+    busy.act(.Set(.Flag("leads")))
+    assert busy.flag("leads") && !busy.reconnect && busy.restart_due
 }
 
 test "without Canvas a file opens in the whole window, and closing that leaves the chat" {

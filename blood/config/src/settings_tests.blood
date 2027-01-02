@@ -7,12 +7,16 @@ fn json_map(text: str) -> Map<str, std.json.Value> fails { std.json.Bad } {
 test "flags: the environment beats saved choices for optional features, and only there" {
     let env = env_of([("COWORK_ENABLE_CANVAS", "off"), ("COWORK_ENABLE_WORKFLOWS", " ON ")])?
     let saved = FlagOverrides {
-        canvas: .Some(true), remote_access: .Some(true), workflows: .Some(false), menu_bar: .Some(false),
+        canvas: .Some(true), remote_access: .Some(true), leads: .Some(true), workflows: .Some(false), menu_bar: .Some(false),
     }
     let dev = resolve_feature_flags(env, saved, false)
-    assert dev == FeatureFlags { menu_bar: false, remote_access: true }
+    assert dev == FeatureFlags { menu_bar: false, remote_access: true, leads: true }
     let packaged = resolve_feature_flags(env, saved, true)
-    assert packaged == FeatureFlags { remote_access: true, workflows: true }
+    assert packaged == FeatureFlags { remote_access: true, leads: true, workflows: true }
+    let env_leads_off = env_of([("COWORK_ENABLE_LEADS", "0")])?
+    assert !resolve_feature_flags(env_leads_off, saved, true).leads
+    let env_leads_on = env_of([("COWORK_ENABLE_LEADS", "1")])?
+    assert resolve_feature_flags(env_leads_on, FlagOverrides {}, true).leads
     assert resolve_feature_flags(env_of([])?, FlagOverrides {}, true) == FeatureFlags {}
 }
 

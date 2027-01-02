@@ -1,0 +1,94 @@
+namespace memory_tools
+
+test "lead memory writes go to lead folder, reads include own and linked folders only, and linked folders stay read-only" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("lead-memory")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize_physical(tmp.path())
+        let home = config.join(base, "home")
+        let cowork = config.join(home, ".cowork")
+        let chats = config.join(cowork, "chats")
+        let lead_dir = config.join(config.join(cowork, "leads"), "abc")
+        let linked_dir = config.join(base, "linked-proj")
+        let unlinked_dir = config.join(base, "unlinked-proj")
+        for dir in [cowork.clone(), lead_dir.clone(), linked_dir.clone(), unlinked_dir.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+
+        // Seed memories in linked, unlinked, and global folders.
+        let linked_store = AdvancedMemoryStore.new(cowork, linked_dir, chats)
+        let _ = linked_store.upsert_entry("workspace", .None, "linked-note", AdvancedMemoryInput {
+            name: "Linked Note",
+            description: "From linked project",
+            memory_type: "project",
+            body: "linked-secret-42",
+        })?
+        let unlinked_store = AdvancedMemoryStore.new(cowork, unlinked_dir, chats)
+        let _ = unlinked_store.upsert_entry("workspace", .None, "unlinked-note", AdvancedMemoryInput {
+            name: "Unlinked Note",
+            description: "From unlinked project",
+            memory_type: "project",
+            body: "unlinked-secret-99",
+        })?
+        let _ = linked_store.upsert_entry("global", .None, "global-note", AdvancedMemoryInput {
+            name: "Global Note",
+            description: "From global",
+            memory_type: "note",
+            body: "global-secret-7",
+        })?
+
+        let linked_key = folder_key_for_workspace(linked_dir, chats)
+        let ctx = tool_core.Context.local(lead_dir, home)
+        ctx.cowork_home = cowork.clone()
+        ctx.enable_memory = true
+        ctx.advanced_memory = true
+        ctx.memory_require_approval = false
+        ctx.memory_folder_override = .Some("lead-abc")
+        ctx.extra_read_memory_folders = [linked_key.clone()]
+
+        // (a) Writes via manageMemory go strictly to lead-abc.
+        let created = run(ctx, "manageMemory", std.json.Value.parse(
+            r#"{"action":"create","name":"Lead Plan","description":"Coordinator note","body":"lead-own-11"}"#,
+        )?)?
+        assert created.value().get("folder")? == loose.text("lead-abc")
+        assert std.sys.Fs.exists(config.join(config.join(config.join(cowork, "memories"), "lead-abc"), "lead-plan.md"))?
+        let cwd_key = folder_key_for_workspace(lead_dir, chats)
+        assert !(std.sys.Fs.exists(config.join(config.join(cowork, "memories"), cwd_key))?)
+
+        // (b) Reads include own + linked + global memories.
+        let .Text(recalled) = run(ctx, "recallMemory", std.json.Value.parse(r#"{}"#)?)? else { assert false; return }
+        assert recalled.contains("lead-own-11")
+        assert recalled.contains("linked-secret-42")
+        assert recalled.contains("global-secret-7")
+
+        let read_linked = run(ctx, "manageMemory", std.json.Value.parse(r#"{"action":"read","slug":"linked-note"}"#)?)?.value()
+        assert read_linked.get("found")? == loose.flag(true)
+        assert read_linked.get("scope")? == loose.text("linked")
+        assert read_linked.get("writable")? == loose.flag(false)
+
+        // (c) Does not read unlinked folder memories.
+        assert !recalled.contains("unlinked-secret-99")
+        let read_unlinked = run(ctx, "manageMemory", std.json.Value.parse(r#"{"action":"read","slug":"unlinked-note"}"#)?)?.value()
+        assert read_unlinked.get("found")? == loose.flag(false)
+
+        // (d) Cannot write into a linked folder's memory (edit/update/delete only target lead-abc, and scope=linked is rejected).
+        let edit_linked = run(ctx, "manageMemory", std.json.Value.parse(
+            r#"{"action":"edit","slug":"linked-note","body":"tampered"}"#,
+        )?)?.value()
+        assert edit_linked.get("ok")? == loose.flag(false)
+        assert edit_linked.get("reason")? == loose.text("not_found")
+
+        let bad_scope = try run(ctx, "manageMemory", std.json.Value.parse(
+            r#"{"action":"create","name":"Nope","body":"tampered","scope":"linked"}"#,
+        )?)
+        assert bad_scope.is_err()
+
+        let still_linked = linked_store.list_entries_in_dir(linked_store.resolve_scope_dir("workspace", .None)?, "workspace")?
+        assert still_linked.len() == 1 && still_linked[0].body == "linked-secret-42"
+
+        let listed = run(ctx, "manageMemory", std.json.Value.parse(r#"{"action":"list"}"#)?)?.value()
+        assert listed.get("writableFolder")? == loose.text("lead-abc")
+        let write_roots = listed.get("writeRoots")?.encode()
+        assert write_roots.contains("lead-abc") && !write_roots.contains(linked_key)
+    }
+}

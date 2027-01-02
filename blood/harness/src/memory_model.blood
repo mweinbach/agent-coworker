@@ -34,19 +34,21 @@ pub fn learn(home: Home, work: Learning) -> bool needs { Services } {
 priv fn learn_from(home: Home, thread: str) needs { Services } fails { protocol.Fault } {
     let row = stored_chat(home,thread)?
     let start = row.data.last_memory_generated_index ?? row.data.messages.len()
+    let lead_folder = lead_memory_folder(home,thread)?
     let current = workspace_home(home)?
-    if !(current.workspace_settings is .Some(saved) && saved.advanced_memory == .Some(true)) { return }
+    if !home.memory.enabled() || (lead_folder.is_none() && !(current.workspace_settings is .Some(saved) && saved.advanced_memory == .Some(true))) { return }
     let models = memory_models(current,row.data)?
     if models.is_empty() {
         let ctx = tool_core.Context.local(home.cwd,home.root)
         ctx.cowork_home = home.root.clone()
         with_memory(home,false,mut ctx)?
+        with_lead_memory(home,thread,mut ctx)?
         let data = row.data.clone()
         if update_turn_memory(ctx,mut data) && data.last_memory_generated_index is .Some(end) { remember_progress(home,thread,end)? }
         return
     }
-    if usage(row)?.is_over() || memory_is_full(home) { return }
-    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,.None,start)? }
+    if usage(row)?.is_over() || memory_is_full(home,lead_folder) { return }
+    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,lead_folder,start)? }
     if done.through > start { remember_progress(home,thread,done.through)? }
     if done.problem != "" { fail invalid(done.problem) }
 }
@@ -82,10 +84,10 @@ priv fn remember_progress(home: Home, thread: str, through: u64) needs { Disk } 
 }
 
 /// Nothing more fits, so asking a model would only cost.
-priv fn memory_is_full(home: Home) -> bool needs { Disk, tool_files.FileSys } {
+priv fn memory_is_full(home: Home, folder: Option<str>) -> bool needs { Disk, tool_files.FileSys } {
     let store = advanced_memory_store(home)
     provide { tool_core.NoHost } {
-        let .Ok(dir) = try store.resolve_scope_dir("workspace",.None) else { return true }
+        let .Ok(dir) = try store.resolve_scope_dir("workspace",folder) else { return true }
         let .Ok(all) = try store.list_entries_in_dir(dir,"workspace") else { return true }
         all.len() >= memory_tools.MAX_MEMORY_ENTRIES_PER_DIR
     }

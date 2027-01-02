@@ -1,0 +1,204 @@
+namespace server
+
+priv fn lead_fixture(tmp: str) -> (str, str, harness.Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = config.join(tmp, "home")
+    let work = config.join(tmp, "work")
+    std.sys.Fs.make_dir_all(base)?
+    std.sys.Fs.make_dir_all(work)?
+    let real_base = config.canonicalize_physical(base)
+    let real_work = config.canonicalize_physical(work)
+    let dirs = config.CoworkPaths.of_home(real_base)
+    dirs.create()?
+    let home = harness.Home {
+        cwd: real_work.clone(),
+        root: dirs.root.clone(),
+        provider: .Openai,
+        model: "gpt-5.4",
+        leads: true,
+    }
+    (real_base, real_work, home)
+}
+
+priv fn ready_peer(home: harness.Home, mut clients: Clients) -> Peer needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let peer = Peer {}
+    let _ = dispatch(home, mut peer, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#, mut clients)
+    let _ = dispatch(home, mut peer, r#"{"method":"initialized","params":{}}"#, mut clients)
+    peer
+}
+
+test "lead routes reject when leads flag is disabled without creating a database" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("server-leads-off")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, _, home) = lead_fixture(tmp.path())?
+        home.leads = false
+        let clients = Clients {}
+        let peer = ready_peer(home, mut clients)
+        let resp = dispatch(home, mut peer, r#"{"id":2,"method":"cowork/lead/list","params":{}}"#, mut clients)
+        assert resp.len() == 1 && resp[0].contains("-32600") && resp[0].contains("disabled")
+        assert !(std.sys.Fs.exists(config.join(home.root, "sessions.db"))?)
+    }
+}
+
+test "lead folder helper allows only valid private lead directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("server-lead-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (base, _, home) = lead_fixture(tmp.path())?
+        let valid = config.join(config.join(home.root, "leads"), "12345678-1234-4234-a234-1234567890ab")
+        std.sys.Fs.make_dir_all(valid)?
+        std.sys.Fs.make_dir_all("${valid}/nested")?
+        std.sys.Fs.make_dir_all(config.join(config.join(home.root, "leads"), ".hidden"))?
+
+        assert is_lead_folder(valid, base)
+        assert launch_roots(Args { cwd: valid.clone() }, base) is .Some(r) && r.primary.path == valid
+        for bad in [
+            config.join(home.root, "leads"),
+            "${valid}/nested",
+            config.join(config.join(home.root, "leads"), ".hidden"),
+            home.root.clone(),
+        ] {
+            assert !is_lead_folder(bad, base)
+            assert launch_roots(Args { cwd: bad.clone() }, base).is_none()
+        }
+        if !(std.os.target() is .Windows) {
+            let link = config.join(config.join(home.root, "leads"), "symlink-lead")
+            std.sys.Fs.symlink(home.root, link)?
+            assert launch_roots(Args { cwd: link }, base).is_none()
+        }
+    }
+}
+
+test "lead CRUD, folder validation, rollback, notices, and safe deletion work end to end" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("server-leads-crud")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (base, work, home) = lead_fixture(tmp.path())?
+        let proj_a = config.join(tmp.path(), "proj-a")
+        let proj_b = config.join(tmp.path(), "proj-b")
+        let proj_denied = config.join(tmp.path(), "proj-denied")
+        for dir in [proj_a.clone(), proj_b.clone(), proj_denied.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let real_a = config.canonicalize_physical(proj_a)
+        let real_b = config.canonicalize_physical(proj_b)
+        let real_denied = config.canonicalize_physical(proj_denied)
+        let marker = config.join(real_a, "keep.txt")
+        std.sys.write_text(marker, "do not touch")?
+
+        let .Some(roots) = launch_roots(Args { cwd: work.clone(), allowed: [real_a.clone(), real_b.clone()] }, base) else {
+            assert false
+            return
+        }
+        let clients = Clients { workspaces: roots.projects.clone(), roots: .Some(roots) }
+        let peer = ready_peer(home, mut clients)
+
+        // Invalid initial folder rolls back without creating any lead, session, or folder.
+        let missing = config.join(tmp.path(), "does-not-exist")
+        let bad_req = loose.object([
+            ("id", std.json.Value.from_u64(10)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([
+                ("name", loose.text("Bad Lead")),
+                ("folders", loose.list([loose.object([("path", loose.text(missing))])])),
+            ])),
+        ]).encode()
+        assert dispatch(home, mut peer, bad_req, mut clients)[0].contains("error")
+        assert !(std.sys.Fs.exists(config.join(home.root, "leads"))?)
+
+        // Unapproved folder outside --allow-workspace is rejected when grants are configured.
+        let denied_req = loose.object([
+            ("id", std.json.Value.from_u64(11)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([
+                ("name", loose.text("Denied Lead")),
+                ("folders", loose.list([loose.object([("path", loose.text(real_denied))])])),
+            ])),
+        ]).encode()
+        assert dispatch(home, mut peer, denied_req, mut clients)[0].contains("error")
+
+        // Create with valid initial folder and overlapping-home rejection.
+        let overlap_req = loose.object([
+            ("id", std.json.Value.from_u64(12)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([
+                ("name", loose.text("Overlap Lead")),
+                ("folders", loose.list([loose.object([("path", loose.text(base))])])),
+            ])),
+        ]).encode()
+        assert dispatch(home, mut peer, overlap_req, mut clients)[0].contains("error")
+
+        let create_req = loose.object([
+            ("id", std.json.Value.from_u64(13)),
+            ("method", loose.text("cowork/lead/create")),
+            ("params", loose.object([
+                ("name", loose.text("Alpha Lead")),
+                ("instructions", loose.text("Coordinate work.")),
+                ("folders", loose.list([loose.object([("path", loose.text(real_a.clone())), ("accessMode", loose.text("read_only"))])])),
+            ])),
+        ]).encode()
+        let created_raw = dispatch(home, mut peer, create_req, mut clients)[0]
+        let created_json = std.json.Value.parse(created_raw)?
+        let lead_obj = created_json.get("result")?.get("lead")?
+        let lead_id = loose.text_at(lead_obj, "id") ?? ""
+        let root_session_id = loose.text_at(lead_obj, "rootSessionId") ?? ""
+        assert lead_id != "" && root_session_id != ""
+        assert std.sys.Fs.exists(lead_home_dir(home, lead_id))?
+        assert clients.said.any({ s => s.frame.contains("cowork/lead/updated") && s.frame.contains(lead_id) })
+
+        // Get & list & update.
+        let get_res = lead_route(home, .LeadGet(protocol.LeadIdParams { lead_id: lead_id.clone() }), clients)?
+        let .Some(.LeadGet(got)) = get_res else { assert false; return }
+        assert got.lead.name == "Alpha Lead" && got.lead.folders.len() == 1 && got.lead.folders[0].path == real_a
+
+        let .Some(.LeadList(listed)) = lead_route(home, .LeadList(protocol.NoParams {}), clients)? else { assert false; return }
+        assert listed.leads.len() == 1
+
+        let .Some(.LeadUpdate(updated)) = lead_route(home, .LeadUpdate(protocol.LeadUpdateParams {
+            lead_id: lead_id.clone(),
+            name: .Some("Beta Lead"),
+            enabled: .Some(false),
+        }), clients)? else { assert false; return }
+        assert updated.lead.name == "Beta Lead" && !updated.lead.enabled
+
+        // Add & remove folder (with symlink/trailing slash canonicalization).
+        let .Some(.LeadFolderAdd(after_add)) = lead_route(home, .LeadFolderAdd(protocol.LeadFolderAddParams {
+            lead_id: lead_id.clone(),
+            path: real_b.clone(),
+            access_mode: .Some(.ReadWrite),
+        }), clients)? else { assert false; return }
+        assert after_add.lead.folders.len() == 2
+
+        let remove_path = "${real_b}/"
+        if !(std.os.target() is .Windows) {
+            let link = config.join(tmp.path(), "link-b")
+            std.sys.Fs.symlink(real_b, link)?
+            remove_path = link
+        }
+        let .Some(.LeadFolderRemove(after_rm)) = lead_route(home, .LeadFolderRemove(protocol.LeadFolderRemoveParams {
+            lead_id: lead_id.clone(),
+            path: remove_path,
+        }), clients)? else { assert false; return }
+        assert after_rm.lead.folders.len() == 1 && after_rm.lead.folders[0].path == real_a
+
+        // Seed dedicated lead memory and delete; linked folder stays intact, private folders and session go.
+        let mem_dir = lead_memory_dir(home, lead_id)
+        std.sys.Fs.make_dir_all(mem_dir)?
+        std.sys.write_text(config.join(mem_dir, "note.md"), "private")?
+
+        let del_req = loose.object([
+            ("id", std.json.Value.from_u64(14)),
+            ("method", loose.text("cowork/lead/delete")),
+            ("params", loose.object([("leadId", loose.text(lead_id))])),
+        ]).encode()
+        let del_raw = dispatch(home, mut peer, del_req, mut clients)[0]
+        assert del_raw.contains(r#""deleted":true"#)
+        assert clients.said.any({ s => s.frame.contains("cowork/lead/deleted") && s.frame.contains(lead_id) })
+        assert !(std.sys.Fs.exists(lead_home_dir(home, lead_id))?)
+        assert !(std.sys.Fs.exists(mem_dir)?)
+        assert std.sys.Fs.read_text(marker)? == "do not touch"
+
+        let db = open_leads_db(home)?
+        defer storage.SessionDb.close(move db)
+        assert db.get_lead(lead_id)?.is_none()
+        assert db.is_deleted(root_session_id)?
+    }
+}

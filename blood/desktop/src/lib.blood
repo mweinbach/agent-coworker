@@ -265,7 +265,7 @@ priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut le
             let options = client.Options {
                 bring,
                 dir: d.main.root.clone(), name: "cowork-desktop", version: version.clone(), home: d.main.home.clone(),
-                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo, workflows: d.main.flag("workflows"),
+                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo, workflows: d.main.flag("workflows"), leads: d.main.flag("leads"),
                 relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
             let inputs = std.sync.Channel.new<WorkerInput>(2)

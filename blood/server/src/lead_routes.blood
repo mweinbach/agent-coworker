@@ -1,0 +1,356 @@
+/// JSON-RPC handlers for the off-by-default Leads (alpha) feature.
+namespace server
+
+priv const MAX_LEAD_NAME: u64 = 256
+priv const MAX_LEAD_INSTRUCTIONS: u64 = 65_536
+priv const MAX_LEAD_OPTION: u64 = 256
+
+priv fn is_lead_request(request: protocol.Request) -> bool {
+    request is .LeadList(_) | .LeadGet(_) | .LeadCreate(_) | .LeadUpdate(_) | .LeadDelete(_)
+        | .LeadFolderAdd(_) | .LeadFolderRemove(_)
+}
+
+priv fn lead_home_dir(home: harness.Home, id: str) -> str {
+    config.join(config.join(home.root, "leads"), id)
+}
+
+priv fn lead_memory_dir(home: harness.Home, id: str) -> str {
+    config.join(config.join(home.root, "memories"), "lead-${id}")
+}
+
+priv fn access_mode_word(mode: Option<protocol.LeadFolderAccessMode>) -> str {
+    match mode {
+        .Some(.ReadOnly) => "read_only"
+        _ => "read_write"
+    }
+}
+
+priv fn access_mode_wire(word: str) -> protocol.LeadFolderAccessMode {
+    if word == "read_only" { .ReadOnly } else { .ReadWrite }
+}
+
+priv fn wire_lead_folder(folder: storage.LeadFolder) -> protocol.LeadFolderRecord {
+    protocol.LeadFolderRecord {
+        path: folder.path.clone(),
+        project_id: folder.project_id.clone(),
+        access_mode: access_mode_wire(folder.access_mode),
+        created_at: folder.created_at.clone(),
+    }
+}
+
+priv fn wire_lead(lead: storage.Lead, folders: [storage.LeadFolder]) -> protocol.LeadRecord {
+    protocol.LeadRecord {
+        id: lead.id.clone(),
+        name: lead.name.clone(),
+        instructions: lead.instructions.clone(),
+        root_session_id: lead.root_session_id.clone(),
+        status_text: lead.status_text.clone(),
+        provider: lead.provider.clone(),
+        model: lead.model.clone(),
+        reasoning_effort: lead.reasoning_effort.clone(),
+        sandbox_mode: lead.sandbox_mode.clone(),
+        enabled: lead.enabled,
+        folders: [wire_lead_folder(f) for f in folders],
+        created_at: lead.created_at.clone(),
+        updated_at: lead.updated_at.clone(),
+    }
+}
+
+priv fn checked_lead_id(raw: str) -> str fails { protocol.Fault } {
+    let id = raw.trim()
+    if !is_valid_lead_id(id) { fail harness.invalid("Invalid lead id.") }
+    id
+}
+
+priv fn checked_lead_name(raw: str) -> str fails { protocol.Fault } {
+    let name = raw.trim()
+    if name.is_empty() || name.len() > MAX_LEAD_NAME || name.contains("\0") {
+        fail harness.invalid("A lead name is required.")
+    }
+    name
+}
+
+priv fn checked_lead_option(raw: Option<str>, label: str) -> Option<str> fails { protocol.Fault } {
+    let .Some(value) = raw else { return .None }
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_LEAD_OPTION || trimmed.contains("\0") {
+        fail harness.invalid("Invalid ${label}.")
+    }
+    .Some(trimmed)
+}
+
+priv fn validate_lead_folder(home: harness.Home, clients: Clients, raw: str) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains("\0") || !host_path.is_abs(trimmed) || foreign_slash(trimmed) {
+        fail harness.invalid("Invalid folder path.")
+    }
+    let parts = path_parts(trimmed)
+    if parts.len() > 256 || parts.any({ s => s == ".." }) { fail harness.invalid("Invalid folder path.") }
+    let .Some(path) = workspace_folder(trimmed) else {
+        fail harness.invalid("Folder does not exist or is not a directory.")
+    }
+    if overlaps(path, home.root) {
+        fail harness.invalid("Cannot link Cowork's own data folder to a Lead.")
+    }
+    if clients.roots is .Some(roots) {
+        if overlaps(path, roots.base) {
+            fail harness.invalid("Cannot link Cowork's own data folder to a Lead.")
+        }
+        let has_grants = roots.projects.len() > 1 || roots.container.is_some()
+        if has_grants && path != roots.primary.path {
+            let granted = approved_root(roots, trimmed) catch {
+                WorkspaceError { message, .. } => fail harness.invalid(message)
+            }
+            if overlaps(granted, home.root) || overlaps(granted, roots.base) {
+                fail harness.invalid("Cannot link Cowork's own data folder to a Lead.")
+            }
+            return granted
+        }
+    }
+    path
+}
+
+priv fn normalize_remove_folder(raw: str) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains("\0") {
+        fail harness.invalid("Invalid folder path.")
+    }
+    if workspace_folder(trimmed) is .Some(path) { return path }
+    config.canonicalize_physical(trimmed)
+}
+
+priv fn open_leads_db(home: harness.Home) -> storage.SessionDb needs { harness.Disk } fails { protocol.Fault } {
+    storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail harness.busy() }
+}
+
+priv fn remove_confined_dir(root: str, dir: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    if !config.is_confined_below(root, dir) { return }
+    let .Ok(st) = try std.sys.Fs.lstat(dir) else { return }
+    if st.kind != .Dir { return }
+    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => fail harness.busy() }
+}
+
+priv fn load_lead_reply(mut db: storage.SessionDb, id: str) -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(lead) = (db.get_lead(id) catch { _ => fail harness.busy() }) else {
+        fail harness.invalid("Lead not found.")
+    }
+    let folders = db.list_lead_folders(id) catch { _ => fail harness.busy() }
+    .LeadGet(protocol.LeadResult { lead: wire_lead(lead, folders) })
+}
+
+priv fn create_lead(home: harness.Home, clients: Clients, p: protocol.LeadCreateParams) -> protocol.Reply
+    needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let name = checked_lead_name(p.name)?
+    let instructions = p.instructions.clone() ?? ""
+    if instructions.len() > MAX_LEAD_INSTRUCTIONS || instructions.contains("\0") {
+        fail harness.invalid("Lead instructions are invalid or too long.")
+    }
+    let provider = checked_lead_option(p.provider, "provider")?
+    if provider is .Some(prov) && protocol.ProviderId.parse(prov).is_none() {
+        fail harness.invalid("Unknown provider.")
+    }
+    let model = checked_lead_option(p.model, "model")?
+    let reasoning_effort = checked_lead_option(p.reasoning_effort, "reasoning effort")?
+    let sandbox_mode = checked_lead_option(p.sandbox_mode, "sandbox mode")?
+
+    let validated: Vec<storage.NewLeadFolder> = []
+    if p.folders is .Some(items) {
+        if items.len() > 64 { fail harness.invalid("Too many linked folders.") }
+        for item in items {
+            let path = validate_lead_folder(home, clients, item.path)?
+            let mode = access_mode_word(item.access_mode)
+            let updated = for i in 0..validated.len() {
+                if validated[i].path == path {
+                    let cur = validated[i].clone()
+                    cur.access_mode = mode.clone()
+                    validated[i] = move cur
+                    break true
+                }
+            } else { false }
+            if !updated {
+                validated.push(storage.NewLeadFolder {
+                    path: path.clone(),
+                    project_id: .Some(harness.project_id(path)),
+                    access_mode: mode,
+                })
+            }
+        }
+    }
+
+    let id = harness.fresh_id()?
+    let lead_dir = lead_home_dir(home, id)
+    if !config.is_confined_below(home.root, lead_dir) { fail harness.busy() }
+    config.ensure_private_dir(lead_dir) catch { _ => fail harness.busy() }
+    let created_dir = lead_dir.clone()
+
+    let lead_home = home.clone()
+    lead_home.cwd = lead_dir.clone()
+    lead_home.launch_path = .None
+    let started = harness.route(lead_home, .ThreadStart(protocol.ThreadStartParams {
+        cwd: .Some(lead_dir.clone()),
+        client_thread_id: .None,
+        provider: provider.clone(),
+        model: model.clone(),
+        creation_key: .None,
+    })) catch {
+        e => {
+            remove_confined_dir(home.root, created_dir)?
+            fail e
+        }
+    }
+    let .ThreadStart(result) = started else {
+        remove_confined_dir(home.root, created_dir)?
+        fail harness.busy()
+    }
+    let root_session_id = result.thread.id.clone()
+
+    let db = open_leads_db(home) catch {
+        e => {
+            remove_confined_dir(home.root, created_dir)?
+            fail e
+        }
+    }
+    defer storage.SessionDb.close(move db)
+    let _ = db.rename_session(root_session_id, storage.SessionTitle { title: name.clone(), source: .Manual }) catch {
+        _ => {
+            let _ = db.delete_tree(root_session_id, .None) catch { _ => fail harness.busy() }
+            remove_confined_dir(home.root, created_dir)?
+            fail harness.busy()
+        }
+    }
+    let lead = db.create_lead(storage.NewLead {
+        id: id.clone(),
+        name,
+        instructions,
+        root_session_id: root_session_id.clone(),
+        provider,
+        model,
+        reasoning_effort,
+        sandbox_mode,
+        enabled: true,
+        folders: validated,
+    }) catch {
+        _ => {
+            let _ = db.delete_tree(root_session_id, .None) catch { _ => fail harness.busy() }
+            remove_confined_dir(home.root, created_dir)?
+            fail harness.busy()
+        }
+    }
+    let folders = db.list_lead_folders(lead.id) catch { _ => fail harness.busy() }
+    .LeadCreate(protocol.LeadResult { lead: wire_lead(lead, folders) })
+}
+
+priv fn update_lead(home: harness.Home, p: protocol.LeadUpdateParams) -> protocol.Reply needs { harness.Disk } fails { protocol.Fault } {
+    let id = checked_lead_id(p.lead_id)?
+    let name: Option<str> = if p.name is .Some(raw) { .Some(checked_lead_name(raw)?) } else { .None }
+    if p.instructions is .Some(text) && (text.len() > MAX_LEAD_INSTRUCTIONS || text.contains("\0")) {
+        fail harness.invalid("Lead instructions are invalid or too long.")
+    }
+    let provider = checked_lead_option(p.provider, "provider")?
+    if provider is .Some(prov) && protocol.ProviderId.parse(prov).is_none() {
+        fail harness.invalid("Unknown provider.")
+    }
+    let model = checked_lead_option(p.model, "model")?
+    let reasoning_effort = checked_lead_option(p.reasoning_effort, "reasoning effort")?
+    let sandbox_mode = checked_lead_option(p.sandbox_mode, "sandbox mode")?
+
+    let db = open_leads_db(home)?
+    defer storage.SessionDb.close(move db)
+    let .Some(lead) = (db.update_lead(id, storage.LeadPatch {
+        name: name.clone(),
+        instructions: p.instructions.clone(),
+        provider,
+        model,
+        reasoning_effort,
+        sandbox_mode,
+        enabled: p.enabled,
+    }) catch { _ => fail harness.busy() }) else {
+        fail harness.invalid("Lead not found.")
+    }
+    if name is .Some(title) {
+        let _ = db.rename_session(lead.root_session_id, storage.SessionTitle { title, source: .Manual }) catch { _ => fail harness.busy() }
+    }
+    let folders = db.list_lead_folders(lead.id) catch { _ => fail harness.busy() }
+    .LeadUpdate(protocol.LeadResult { lead: wire_lead(lead, folders) })
+}
+
+priv fn delete_lead(home: harness.Home, clients: Clients, p: protocol.LeadIdParams) -> protocol.Reply needs { harness.Disk } fails { protocol.Fault } {
+    let id = checked_lead_id(p.lead_id)?
+    let deleted = false
+    {
+        let db = open_leads_db(home)?
+        defer storage.SessionDb.close(move db)
+        let .Some(lead) = (db.get_lead(id) catch { _ => fail harness.busy() }) else {
+            return .LeadDelete(protocol.LeadDeleteResult { deleted: false })
+        }
+        if clients.live.contains(lead.root_session_id) {
+            fail harness.invalid("End the running turn before deleting this lead.")
+        }
+        deleted = db.delete_lead(id) catch { _ => fail harness.busy() }
+        if deleted {
+            let _ = db.delete_tree(lead.root_session_id, .None) catch { _ => fail harness.busy() }
+        }
+    }
+    if deleted {
+        remove_confined_dir(home.root, lead_home_dir(home, id))?
+        remove_confined_dir(home.root, lead_memory_dir(home, id))?
+    }
+    .LeadDelete(protocol.LeadDeleteResult { deleted })
+}
+
+fn lead_route(home: harness.Home, request: protocol.Request, clients: Clients) -> Option<protocol.Reply>
+    needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if !is_lead_request(request) { return .None }
+    if !home.leads {
+        fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Leads is disabled. Enable the Leads (Alpha) feature flag to use it.")
+    }
+    match request {
+        .LeadList(_) => {
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            let rows = db.list_leads() catch { _ => fail harness.busy() }
+            let out: Vec<protocol.LeadRecord> = []
+            for lead in rows {
+                let folders = db.list_lead_folders(lead.id) catch { _ => fail harness.busy() }
+                out.push(wire_lead(lead, folders))
+            }
+            .Some(.LeadList(protocol.LeadListResult { leads: out }))
+        }
+        .LeadGet(p) => {
+            let id = checked_lead_id(p.lead_id)?
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            .Some(load_lead_reply(mut db, id)?)
+        }
+        .LeadCreate(p) => .Some(create_lead(home, clients, p)?)
+        .LeadUpdate(p) => .Some(update_lead(home, p)?)
+        .LeadDelete(p) => .Some(delete_lead(home, clients, p)?)
+        .LeadFolderAdd(p) => {
+            let id = checked_lead_id(p.lead_id)?
+            let path = validate_lead_folder(home, clients, p.path)?
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            let added = db.add_lead_folder(id, storage.NewLeadFolder {
+                path: path.clone(),
+                project_id: .Some(harness.project_id(path)),
+                access_mode: access_mode_word(p.access_mode),
+            }) catch { _ => fail harness.busy() }
+            if added.is_none() { fail harness.invalid("Lead not found.") }
+            let .LeadGet(r) = load_lead_reply(mut db, id)? else { fail harness.busy() }
+            .Some(.LeadFolderAdd(r))
+        }
+        .LeadFolderRemove(p) => {
+            let id = checked_lead_id(p.lead_id)?
+            let path = normalize_remove_folder(p.path)?
+            let db = open_leads_db(home)?
+            defer storage.SessionDb.close(move db)
+            if (db.get_lead(id) catch { _ => fail harness.busy() }).is_none() {
+                fail harness.invalid("Lead not found.")
+            }
+            let _ = db.remove_lead_folder(id, path) catch { _ => fail harness.busy() }
+            let .LeadGet(r) = load_lead_reply(mut db, id)? else { fail harness.busy() }
+            .Some(.LeadFolderRemove(r))
+        }
+        _ => .None
+    }
+}

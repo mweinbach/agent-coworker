@@ -139,6 +139,7 @@ fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys
     // attaches to a server never changes how long it lives.
     env = env.set("COWORK_DESKTOP_PARENT_MANAGED","1") catch { _ => fail problem("Could not tell cowork-server who started it.") }
     env = env.set("COWORK_ENABLE_WORKFLOWS",if o.workflows { "1" } else { "0" }) catch { _ => fail problem("Could not set up workflows.") }
+    env = env.set("COWORK_ENABLE_LEADS",if o.leads { "1" } else { "0" }) catch { _ => fail problem("Could not set up Leads.") }
     let args: Vec<str> = ["--dir", dir.clone(), "--host", "127.0.0.1", "--port", "${o.port}", "--json"]
     o.append_mobile(mut args)?
     o.startup.append_to(mut args)?

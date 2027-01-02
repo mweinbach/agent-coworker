@@ -1,0 +1,270 @@
+/// Persistent Lead coordinators and their linked project folders in `sessions.db`.
+namespace storage
+
+@derive(Eq, Show)
+pub struct Lead {
+    pub id: str,
+    pub name: str,
+    pub instructions: str,
+    pub root_session_id: str,
+    pub status_text: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub reasoning_effort: Option<str> = .None,
+    pub sandbox_mode: Option<str> = .None,
+    pub enabled: bool = true,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show)
+pub struct LeadFolder {
+    pub lead_id: str,
+    pub path: str,
+    pub project_id: Option<str> = .None,
+    pub access_mode: str = "read_write",
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct NewLeadFolder {
+    pub path: str,
+    pub project_id: Option<str> = .None,
+    pub access_mode: str = "read_write",
+}
+
+@derive(Eq, Show)
+pub struct NewLead {
+    pub id: str,
+    pub name: str,
+    pub instructions: str = "",
+    pub root_session_id: str,
+    pub status_text: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub reasoning_effort: Option<str> = .None,
+    pub sandbox_mode: Option<str> = .None,
+    pub enabled: bool = true,
+    pub folders: Vec<NewLeadFolder> = [],
+}
+
+@derive(Eq, Show)
+pub struct LeadPatch {
+    pub name: Option<str> = .None,
+    pub instructions: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub reasoning_effort: Option<str> = .None,
+    pub sandbox_mode: Option<str> = .None,
+    pub enabled: Option<bool> = .None,
+}
+
+priv fn lead_from_row(rows: bsqlite.RowSet, row: u64) -> Lead {
+    Lead {
+        id: text_in(rows, row, "id") ?? "",
+        name: text_in(rows, row, "name") ?? "",
+        instructions: text_in(rows, row, "instructions") ?? "",
+        root_session_id: text_in(rows, row, "root_session_id") ?? "",
+        status_text: text_in(rows, row, "status_text"),
+        provider: text_in(rows, row, "provider"),
+        model: text_in(rows, row, "model"),
+        reasoning_effort: text_in(rows, row, "reasoning_effort"),
+        sandbox_mode: text_in(rows, row, "sandbox_mode"),
+        enabled: flag_in(rows, row, "enabled"),
+        created_at: text_in(rows, row, "created_at") ?? "",
+        updated_at: text_in(rows, row, "updated_at") ?? "",
+    }
+}
+
+priv fn folder_from_row(rows: bsqlite.RowSet, row: u64) -> LeadFolder {
+    LeadFolder {
+        lead_id: text_in(rows, row, "lead_id") ?? "",
+        path: text_in(rows, row, "path") ?? "",
+        project_id: text_in(rows, row, "project_id"),
+        access_mode: text_in(rows, row, "access_mode") ?? "read_write",
+        created_at: text_in(rows, row, "created_at") ?? "",
+    }
+}
+
+priv fn read_lead(mut tx: bsqlite.Database, id: str) -> Option<Lead> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT * FROM leads WHERE id = ?1", [text(id)])?
+    if rows.is_empty() { return .None }
+    .Some(lead_from_row(rows, 0))
+}
+
+priv fn read_lead_folder(mut tx: bsqlite.Database, lead_id: str, path: str) -> Option<LeadFolder> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT * FROM lead_folders WHERE lead_id = ?1 AND path = ?2",
+        [text(lead_id), text(path)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(folder_from_row(rows, 0))
+}
+
+priv fn upsert_folder(mut tx: bsqlite.Database, lead_id: str, folder: NewLeadFolder, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    upsert(mut tx, "lead_folders", ["lead_id", "path"], ["created_at"], [
+        ("lead_id", text(lead_id)),
+        ("path", text(folder.path)),
+        ("project_id", maybe_text(folder.project_id)),
+        ("access_mode", text(folder.access_mode)),
+        ("created_at", text(now)),
+    ])?
+}
+
+pub fn SessionDb.list_leads(mut db: SessionDb) -> Vec<Lead> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Vec<Lead> {
+        let rows = tx.query("SELECT * FROM leads ORDER BY updated_at DESC, id ASC")?
+        let out: Vec<Lead> = []
+        for i in 0..rows.len() { out.push(lead_from_row(rows, i)) }
+        out
+    })?
+}
+
+pub fn SessionDb.get_lead(mut db: SessionDb, id: str) -> Option<Lead> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<Lead> { read_lead(mut tx, id)? })?
+}
+
+pub fn SessionDb.get_lead_by_session(mut db: SessionDb, session_id: str) -> Option<Lead> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<Lead> {
+        let rows = tx.query_params("SELECT * FROM leads WHERE root_session_id = ?1", [text(session_id)])?
+        if rows.is_empty() { return .None }
+        .Some(lead_from_row(rows, 0))
+    })?
+}
+
+pub fn SessionDb.create_lead(mut db: SessionDb, input: NewLead) -> Lead needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("create_lead", |mut tx: bsqlite.Database| -> Lead {
+        let _ = tx.exec_params(
+            "INSERT INTO leads (id, name, instructions, root_session_id, status_text, provider, model, reasoning_effort, sandbox_mode, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            [
+                text(input.id),
+                text(input.name),
+                text(input.instructions),
+                text(input.root_session_id),
+                maybe_text(input.status_text),
+                maybe_text(input.provider),
+                maybe_text(input.model),
+                maybe_text(input.reasoning_effort),
+                maybe_text(input.sandbox_mode),
+                flag(input.enabled),
+                text(now),
+                text(now),
+            ],
+        )?
+        for folder in input.folders { upsert_folder(mut tx, input.id, folder, now)? }
+        Lead {
+            id: input.id.clone(),
+            name: input.name.clone(),
+            instructions: input.instructions.clone(),
+            root_session_id: input.root_session_id.clone(),
+            status_text: input.status_text.clone(),
+            provider: input.provider.clone(),
+            model: input.model.clone(),
+            reasoning_effort: input.reasoning_effort.clone(),
+            sandbox_mode: input.sandbox_mode.clone(),
+            enabled: input.enabled,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+    })?
+}
+
+pub fn SessionDb.update_lead(mut db: SessionDb, id: str, patch: LeadPatch) -> Option<Lead> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("update_lead", |mut tx: bsqlite.Database| -> Option<Lead> {
+        let .Some(existing) = read_lead(mut tx, id)? else { return .None }
+        let updated = Lead {
+            id: existing.id.clone(),
+            name: patch.name.clone() ?? existing.name.clone(),
+            instructions: patch.instructions.clone() ?? existing.instructions.clone(),
+            root_session_id: existing.root_session_id.clone(),
+            status_text: existing.status_text.clone(),
+            provider: if patch.provider.is_some() { patch.provider.clone() } else { existing.provider.clone() },
+            model: if patch.model.is_some() { patch.model.clone() } else { existing.model.clone() },
+            reasoning_effort: if patch.reasoning_effort.is_some() { patch.reasoning_effort.clone() } else { existing.reasoning_effort.clone() },
+            sandbox_mode: if patch.sandbox_mode.is_some() { patch.sandbox_mode.clone() } else { existing.sandbox_mode.clone() },
+            enabled: patch.enabled ?? existing.enabled,
+            created_at: existing.created_at.clone(),
+            updated_at: now.clone(),
+        }
+        let _ = tx.exec_params(
+            "UPDATE leads SET name = ?2, instructions = ?3, provider = ?4, model = ?5, reasoning_effort = ?6, sandbox_mode = ?7, enabled = ?8, updated_at = ?9 WHERE id = ?1",
+            [
+                text(id),
+                text(updated.name),
+                text(updated.instructions),
+                maybe_text(updated.provider),
+                maybe_text(updated.model),
+                maybe_text(updated.reasoning_effort),
+                maybe_text(updated.sandbox_mode),
+                flag(updated.enabled),
+                text(updated.updated_at),
+            ],
+        )?
+        .Some(updated)
+    })?
+}
+
+/// Explicitly deletes rows from every child table and `leads` inside one transaction so cleanup
+/// does not rely solely on SQLite foreign-key enforcement.
+pub fn SessionDb.delete_lead(mut db: SessionDb, id: str) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    db.write("delete_lead", |mut tx: bsqlite.Database| -> bool {
+        if read_lead(mut tx, id)?.is_none() { return false }
+        let key = text(id)
+        for sql in [
+            "DELETE FROM lead_wake_events WHERE lead_id = ?1",
+            "DELETE FROM lead_watchers WHERE lead_id = ?1",
+            "DELETE FROM lead_schedules WHERE lead_id = ?1",
+            "DELETE FROM lead_threads WHERE lead_id = ?1",
+            "DELETE FROM lead_folders WHERE lead_id = ?1",
+            "DELETE FROM leads WHERE id = ?1",
+        ] {
+            let _ = tx.exec_params(sql, [key.clone()])?
+        }
+        true
+    })?
+}
+
+pub fn SessionDb.list_lead_folders(mut db: SessionDb, lead_id: str) -> Vec<LeadFolder> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Vec<LeadFolder> {
+        let rows = tx.query_params(
+            "SELECT * FROM lead_folders WHERE lead_id = ?1 ORDER BY created_at ASC, path ASC",
+            [text(lead_id)],
+        )?
+        let out: Vec<LeadFolder> = []
+        for i in 0..rows.len() { out.push(folder_from_row(rows, i)) }
+        out
+    })?
+}
+
+pub fn SessionDb.add_lead_folder(mut db: SessionDb, lead_id: str, folder: NewLeadFolder) -> Option<LeadFolder> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("add_lead_folder", |mut tx: bsqlite.Database| -> Option<LeadFolder> {
+        if read_lead(mut tx, lead_id)?.is_none() { return .None }
+        upsert_folder(mut tx, lead_id, folder, now)?
+        let _ = tx.exec_params("UPDATE leads SET updated_at = ?2 WHERE id = ?1", [text(lead_id), text(now)])?
+        read_lead_folder(mut tx, lead_id, folder.path)?
+    })?
+}
+
+pub fn SessionDb.remove_lead_folder(mut db: SessionDb, lead_id: str, path: str) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("remove_lead_folder", |mut tx: bsqlite.Database| -> bool {
+        if read_lead_folder(mut tx, lead_id, path)?.is_none() { return false }
+        let _ = tx.exec_params("DELETE FROM lead_folders WHERE lead_id = ?1 AND path = ?2", [text(lead_id), text(path)])?
+        let _ = tx.exec_params("UPDATE leads SET updated_at = ?2 WHERE id = ?1", [text(lead_id), text(now)])?
+        true
+    })?
+}

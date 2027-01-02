@@ -1,0 +1,110 @@
+namespace storage
+
+test "leads CRUD and session lookup round-trip cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-leads")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+
+        assert db.list_leads()?.is_empty()
+        assert db.get_lead("missing")?.is_none()
+        assert db.get_lead_by_session("missing-session")?.is_none()
+        assert db.update_lead("missing", LeadPatch { name: .Some("No") })?.is_none()
+        assert !db.delete_lead("missing")?
+
+        let created = db.create_lead(NewLead {
+            id: "lead-1",
+            name: "Ops Lead",
+            instructions: "Watch deployments.",
+            root_session_id: "sess-1",
+            provider: .Some("openai"),
+            model: .Some("gpt-5.4"),
+            reasoning_effort: .Some("high"),
+            sandbox_mode: .Some("workspace-write"),
+            folders: [NewLeadFolder { path: "/work/app", project_id: .Some("proj-1"), access_mode: "read_only" }],
+        })?
+        assert created.id == "lead-1" && created.enabled && created.created_at.ends_with("Z")
+        assert db.get_lead("lead-1")? == .Some(created.clone())
+        assert db.get_lead_by_session("sess-1")? == .Some(created.clone())
+        assert db.list_leads()?.len() == 1
+
+        let updated = db.update_lead("lead-1", LeadPatch {
+            name: .Some("Release Lead"),
+            instructions: .Some("Coordinate releases."),
+            enabled: .Some(false),
+        })?
+        let .Some(got) = updated else { assert false; return }
+        assert got.name == "Release Lead" && got.instructions == "Coordinate releases." && !got.enabled
+        assert got.provider == .Some("openai") && got.model == .Some("gpt-5.4") && got.root_session_id == "sess-1"
+    }
+}
+
+test "lead folders deduplicate on conflict and remove cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-lead-folders")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+
+        assert db.add_lead_folder("missing", NewLeadFolder { path: "/work/a" })?.is_none()
+        let _ = db.create_lead(NewLead {
+            id: "lead-f",
+            name: "Folder Lead",
+            root_session_id: "sess-f",
+            folders: [
+                NewLeadFolder { path: "/work/a", project_id: .Some("pa"), access_mode: "read_only" },
+                NewLeadFolder { path: "/work/a", project_id: .Some("pa"), access_mode: "read_write" },
+            ],
+        })?
+        let initial = db.list_lead_folders("lead-f")?
+        assert initial.len() == 1 && initial[0].access_mode == "read_write"
+
+        let .Some(added) = db.add_lead_folder("lead-f", NewLeadFolder { path: "/work/b", project_id: .Some("pb"), access_mode: "read_only" })? else { assert false; return }
+        assert added.path == "/work/b" && added.access_mode == "read_only"
+        assert db.list_lead_folders("lead-f")?.len() == 2
+
+        let .Some(updated) = db.add_lead_folder("lead-f", NewLeadFolder { path: "/work/b", project_id: .Some("pb"), access_mode: "read_write" })? else { assert false; return }
+        assert updated.created_at == added.created_at && updated.access_mode == "read_write"
+        assert db.list_lead_folders("lead-f")?.len() == 2
+
+        assert db.remove_lead_folder("lead-f", "/work/b")?
+        assert !db.remove_lead_folder("lead-f", "/work/b")?
+        assert db.list_lead_folders("lead-f")?.len() == 1
+    }
+}
+
+test "deleting a lead removes all five child tables even without foreign keys enforced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-lead-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+
+        let _ = db.create_lead(NewLead { id: "lead-del", name: "Delete Me", root_session_id: "sess-del" })?
+        let _ = db.create_lead(NewLead { id: "lead-keep", name: "Keep Me", root_session_id: "sess-keep" })?
+        db.write("seed_children", |mut tx: bsqlite.Database| {
+            run(mut tx, """
+                PRAGMA foreign_keys = OFF;
+                INSERT INTO lead_folders VALUES ('lead-del', '/work/a', 'pa', 'read_write', '2026-01-01T00:00:00.000Z');
+                INSERT INTO lead_threads VALUES ('lead-del', 't1', '/work/a', 'Thread', 'idle', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+                INSERT INTO lead_schedules VALUES ('sc1', 'lead-del', 'Daily', 'cron', '0 9 * * *', 'Check', 'root', 'steer', 1, NULL, NULL, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+                INSERT INTO lead_watchers VALUES ('w1', 'lead-del', 'Watch', 'fs', '/work/a', '*.md', 500, 'Summarize', 1, NULL, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+                INSERT INTO lead_wake_events VALUES ('wk1', 'lead-del', 'schedule', 'sc1', '{}', 'pending', '2026-01-01T00:00:00.000Z', NULL);
+                INSERT INTO lead_folders VALUES ('lead-keep', '/work/k', 'pk', 'read_write', '2026-01-01T00:00:00.000Z');
+                """)?
+        })?
+
+        assert db.delete_lead("lead-del")?
+        assert db.get_lead("lead-del")?.is_none()
+        for table in ["lead_folders", "lead_threads", "lead_schedules", "lead_watchers", "lead_wake_events"] {
+            let n = db.read(|mut tx: bsqlite.Database| -> i64 {
+                let rows = tx.query("SELECT count(*) FROM ${table} WHERE lead_id = 'lead-del'")?
+                int_at(rows, 0, 0) ?? -1
+            })?
+            assert n == 0
+        }
+        assert db.get_lead("lead-keep")?.is_some()
+        assert db.list_lead_folders("lead-keep")?.len() == 1
+    }
+}

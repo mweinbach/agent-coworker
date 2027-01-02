@@ -1,0 +1,115 @@
+/// Leads (off-by-default persistent coordinators, alpha).
+namespace protocol
+
+@derive(Copy, Eq, wire.Json)
+pub enum LeadFolderAccessMode {
+    @wire.Json(name: "read_only") ReadOnly,
+    @wire.Json(name: "read_write") ReadWrite,
+}
+
+@derive(Eq, wire.Json)
+pub struct LeadFolderInput {
+    @wire.Json(non_empty, max: 4096) pub path: str,
+    @wire.Json(optional) pub access_mode: Option<LeadFolderAccessMode> = .None,
+}
+
+@derive(Eq, wire.Json)
+pub struct LeadFolderRecord {
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(optional) pub project_id: Option<str> = .None,
+    pub access_mode: LeadFolderAccessMode,
+    @wire.Json(non_empty) pub created_at: str,
+}
+
+@derive(Eq, wire.Json)
+pub struct LeadRecord {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    pub instructions: str,
+    @wire.Json(non_empty) pub root_session_id: str,
+    @wire.Json(optional) pub status_text: Option<str> = .None,
+    @wire.Json(optional) pub provider: Option<str> = .None,
+    @wire.Json(optional) pub model: Option<str> = .None,
+    @wire.Json(optional) pub reasoning_effort: Option<str> = .None,
+    @wire.Json(optional) pub sandbox_mode: Option<str> = .None,
+    pub enabled: bool,
+    pub folders: Vec<LeadFolderRecord>,
+    @wire.Json(non_empty) pub created_at: str,
+    @wire.Json(non_empty) pub updated_at: str,
+}
+
+/// `cowork/lead/get`, `cowork/lead/delete`
+@derive(wire.Json)
+pub struct LeadIdParams {
+    @wire.Json(non_empty, max: 64) pub lead_id: str,
+}
+
+/// `cowork/lead/create`
+@derive(wire.Json)
+pub struct LeadCreateParams {
+    @wire.Json(non_empty, max: 256) pub name: str,
+    @wire.Json(optional, max: 65_536) pub instructions: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 256) pub provider: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 256) pub model: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 64) pub reasoning_effort: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 64) pub sandbox_mode: Option<str> = .None,
+    @wire.Json(optional, max_items: 64) pub folders: Option<Vec<LeadFolderInput>> = .None,
+}
+
+/// `cowork/lead/update`
+@derive(wire.Json)
+pub struct LeadUpdateParams {
+    @wire.Json(non_empty, max: 64) pub lead_id: str,
+    @wire.Json(optional, non_empty, max: 256) pub name: Option<str> = .None,
+    @wire.Json(optional, max: 65_536) pub instructions: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 256) pub provider: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 256) pub model: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 64) pub reasoning_effort: Option<str> = .None,
+    @wire.Json(optional, non_empty, max: 64) pub sandbox_mode: Option<str> = .None,
+    @wire.Json(optional) pub enabled: Option<bool> = .None,
+}
+
+/// `cowork/lead/folder/add`
+@derive(wire.Json)
+pub struct LeadFolderAddParams {
+    @wire.Json(non_empty, max: 64) pub lead_id: str,
+    @wire.Json(non_empty, max: 4096) pub path: str,
+    @wire.Json(optional) pub access_mode: Option<LeadFolderAccessMode> = .None,
+}
+
+/// `cowork/lead/folder/remove`
+@derive(wire.Json)
+pub struct LeadFolderRemoveParams {
+    @wire.Json(non_empty, max: 64) pub lead_id: str,
+    @wire.Json(non_empty, max: 4096) pub path: str,
+}
+
+/// `cowork/lead/list`
+@derive(wire.Json)
+pub struct LeadListResult {
+    pub leads: Vec<LeadRecord>,
+}
+
+/// `cowork/lead/get`, `cowork/lead/create`, `cowork/lead/update`, `cowork/lead/folder/add`, `cowork/lead/folder/remove`
+@derive(wire.Json)
+pub struct LeadResult {
+    pub lead: LeadRecord,
+}
+
+/// `cowork/lead/delete`
+@derive(Copy, wire.Json)
+pub struct LeadDeleteResult {
+    pub deleted: bool,
+}
+
+/// `cowork/lead/updated`
+@derive(wire.Json)
+pub struct LeadUpdatedNotice {
+    pub lead: LeadRecord,
+}
+
+/// `cowork/lead/deleted`
+@derive(wire.Json)
+pub struct LeadDeletedNotice {
+    @wire.Json(non_empty) pub lead_id: str,
+}

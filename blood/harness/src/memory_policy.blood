@@ -27,3 +27,32 @@ fn with_memory(home: Home, muted: bool, mut ctx: tool_core.Context) needs { std.
     let current = workspace_home(home)?
     if current.workspace_settings is .Some(saved) { ctx.advanced_memory = saved.advanced_memory ?? false }
 }
+
+fn lead_memory_folder(home: Home, session_id: str) -> Option<str> needs { Disk } fails { protocol.Fault } {
+    if !home.leads || home.root.trim().is_empty() || session_id.trim().is_empty() { return .None }
+    if !(std.sys.Fs.exists(config.join(home.root, "sessions.db")) ?? false) { return .None }
+    let db = open_store(home.root)?
+    defer storage.SessionDb.close(move db)
+    let .Some(lead) = (db.get_lead_by_session(session_id) catch { _ => fail busy() }) else { return .None }
+    .Some("lead-${lead.id}")
+}
+
+/// Applies dedicated writable memory and read-only linked folder memories when `session_id`
+/// is a Lead's root session. Enables advanced memory unless `MemoryPolicy` is explicitly `Off`.
+fn with_lead_memory(home: Home, session_id: str, mut ctx: tool_core.Context) needs { Disk } fails { protocol.Fault } {
+    if !home.leads || home.root.trim().is_empty() || session_id.trim().is_empty() { return }
+    if !(std.sys.Fs.exists(config.join(home.root, "sessions.db")) ?? false) { return }
+    let db = open_store(home.root)?
+    defer storage.SessionDb.close(move db)
+    let .Some(lead) = (db.get_lead_by_session(session_id) catch { _ => fail busy() }) else { return }
+    ctx.memory_folder_override = .Some("lead-${lead.id}")
+    let chats_dir = config.join(home.root, "chats")
+    let extra: Vec<str> = []
+    let folders = db.list_lead_folders(lead.id) catch { _ => fail busy() }
+    for folder in folders {
+        let key = memory_tools.folder_key_for_workspace(folder.path, chats_dir)
+        if !extra.contains(key) { extra.push(key) }
+    }
+    ctx.extra_read_memory_folders = move extra
+    if ctx.enable_memory { ctx.advanced_memory = true }
+}

@@ -152,6 +152,13 @@ pub enum Request {
     @wire.Methods(name: "thread/section/upsert") ThreadSectionUpsert(ThreadSectionUpsertParams),
     @wire.Methods(name: "thread/section/delete") ThreadSectionDelete(ThreadSectionDeleteParams),
     @wire.Methods(name: "cowork/provider/model/setCompaction") ProviderModelSetCompaction(ProviderModelSetCompactionParams),
+    @wire.Methods(name: "cowork/lead/list") LeadList(NoParams),
+    @wire.Methods(name: "cowork/lead/get") LeadGet(LeadIdParams),
+    @wire.Methods(name: "cowork/lead/create") LeadCreate(LeadCreateParams),
+    @wire.Methods(name: "cowork/lead/update") LeadUpdate(LeadUpdateParams),
+    @wire.Methods(name: "cowork/lead/delete") LeadDelete(LeadIdParams),
+    @wire.Methods(name: "cowork/lead/folder/add") LeadFolderAdd(LeadFolderAddParams),
+    @wire.Methods(name: "cowork/lead/folder/remove") LeadFolderRemove(LeadFolderRemoveParams),
 }
 
 /// What the server answers. The payload is the result.
@@ -304,6 +311,13 @@ pub enum Reply {
     @wire.Methods(name: "thread/section/upsert") ThreadSectionUpsert(ThreadSectionUpsertResult),
     @wire.Methods(name: "thread/section/delete") ThreadSectionDelete(ThreadSectionDeleteResult),
     @wire.Methods(name: "cowork/provider/model/setCompaction") ProviderModelSetCompaction(ProviderCatalogResult),
+    @wire.Methods(name: "cowork/lead/list") LeadList(LeadListResult),
+    @wire.Methods(name: "cowork/lead/get") LeadGet(LeadResult),
+    @wire.Methods(name: "cowork/lead/create") LeadCreate(LeadResult),
+    @wire.Methods(name: "cowork/lead/update") LeadUpdate(LeadResult),
+    @wire.Methods(name: "cowork/lead/delete") LeadDelete(LeadDeleteResult),
+    @wire.Methods(name: "cowork/lead/folder/add") LeadFolderAdd(LeadResult),
+    @wire.Methods(name: "cowork/lead/folder/remove") LeadFolderRemove(LeadResult),
 }
 
 /// What the server announces.
@@ -340,6 +354,8 @@ pub enum Notice {
     @wire.Methods(name: "workspace/listChanged") WorkspaceListChanged(WorkspaceListChangedNotice),
     @wire.Methods(name: "error") Error(ErrorNotice),
     @wire.Methods(name: "cowork/workspace/fileChanged") WorkspaceFileChanged(WorkspaceFileChangedNotice),
+    @wire.Methods(name: "cowork/lead/updated") LeadUpdated(LeadUpdatedNotice),
+    @wire.Methods(name: "cowork/lead/deleted") LeadDeleted(LeadDeletedNotice),
 }
 
 /// What the server asks the client.

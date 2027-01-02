@@ -8,7 +8,7 @@
 /// - Separate bundle identity and display name. The Mac update archive still uses Cowork.app and
 ///   MacOS/Cowork. Helpers keeps the CLI 'cowork' distinct on case-insensitive filesystems.
 /// - Only the three Blood programs and native metadata/resources. No Rust resource tree or runtime
-///   downloads. Windows packages the install tree without NSIS. Linux stages an AppDir and never
+///   downloads. Windows gets the install tree, and installer.nsi makes the installer out of it. Linux stages an AppDir and never
 ///   passes its development tarball off as a Debian package or AppImage.
 /// - The release fragment is unsigned. A local rehearsal creates and destroys its own throwaway
 ///   signing identity, feed and updater.Session. It never starts, replaces or registers an app.

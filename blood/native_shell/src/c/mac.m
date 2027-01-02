@@ -801,6 +801,7 @@ uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint
 }
 
 void cowork_shell_yield(void) {}
+void cowork_shell_list_version(const uint8_t *version, size_t len) { (void)version; (void)len; }
 
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) {
     @autoreleasepool {

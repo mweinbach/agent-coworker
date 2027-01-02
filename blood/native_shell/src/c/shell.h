@@ -65,6 +65,9 @@ uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap);
 // Lets another process of this app come to the front.
 void cowork_shell_yield(void);
+// The version that Windows lists for the installed app, if the copy that runs is the one that the installer put there. Only
+// Windows has such a list.
+void cowork_shell_list_version(const uint8_t *version, size_t len);
 
 // Pages of the server inside a window, above what `ui` draws. Answers 1 where there are any, which is macOS.
 uint64_t cowork_shell_pages_live(void);

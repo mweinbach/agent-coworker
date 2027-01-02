@@ -102,6 +102,9 @@ pub service System {
     fn copy_html(text: str, html: str) -> bool
     /// Lets another process of this app come to the front.
     fn yield_front()
+    /// Corrects the version in the list of installed apps, which Cowork's installer for Windows wrote before the app
+    /// updated itself. Nothing for a copy that wasn't installed that way, or on another system.
+    fn list_version(version: str)
     /// Whether pages can show inside a window. Only macOS can so far.
     fn hosts_pages() -> bool
     /// Until it is called with `false`, what `ui` draws and where the pages go waits, to reach the screen at once.
@@ -170,6 +173,8 @@ pub shareable extern service SystemSys {
     fn photo(bytes: [u8], mut out: [u8]) -> u64 = "cowork_shell_photo"
     @target(os = "macos", os = "linux", os = "windows")
     fn yield_front() = "cowork_shell_yield"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn list_version(version: [u8]) = "cowork_shell_list_version"
     @target(os = "macos", os = "linux", os = "windows")
     fn pages_live() -> u64 = "cowork_shell_pages_live"
     @target(os = "macos", os = "linux", os = "windows")
@@ -258,6 +263,7 @@ pub layer System.Live: System needs { SystemSys } {
     }
 
     fn yield_front() { SystemSys.yield_front() }
+    fn list_version(version: str) { SystemSys.list_version(std.bytes.of_str(version)) }
 
     fn hosts_pages() -> bool { SystemSys.pages_live() == 1 }
     fn hold_pages(on: bool) { SystemSys.pages_hold(if on { 1 } else { 0 }) }
@@ -303,6 +309,7 @@ pub layer System.Nothing: System {
     fn clipboard_html() -> Option<str> { .None }
     fn copy_html(_text: str, _html: str) -> bool { false }
     fn yield_front() {}
+    fn list_version(_version: str) {}
     fn hosts_pages() -> bool { false }
     fn hold_pages(_on: bool) {}
     fn open_page(_window: u64, _slot: u64, _page: WebPage) -> bool { false }

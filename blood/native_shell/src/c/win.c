@@ -499,4 +499,25 @@ uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint
 
 void cowork_shell_yield(void) { AllowSetForegroundWindow(ASFW_ANY); }
 
+// Written by blood/delivery/installer.nsi.
+#define INSTALLED_APP L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CoworkBlood"
+
+void cowork_shell_list_version(const uint8_t *version, size_t len) {
+    WCHAR program[MAX_PATH], folder[MAX_PATH], listed[64], now[64];
+    DWORD at = GetModuleFileNameW(NULL, program, MAX_PATH);
+    if (at == 0 || at >= MAX_PATH) return;
+    WCHAR *name = wcsrchr(program, L'\\');
+    if (!name) return;
+    *name = 0;
+    DWORD size = sizeof folder;
+    if (RegGetValueW(HKEY_CURRENT_USER, INSTALLED_APP, L"InstallLocation", RRF_RT_REG_SZ, NULL, folder, &size) != ERROR_SUCCESS) return;
+    if (CompareStringOrdinal(program, -1, folder, -1, TRUE) != CSTR_EQUAL) return;
+    int n = len < 64 ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)version, (int)len, now, 63) : 0;
+    if (n <= 0) return;
+    now[n] = 0;
+    size = sizeof listed;
+    if (RegGetValueW(HKEY_CURRENT_USER, INSTALLED_APP, L"DisplayVersion", RRF_RT_REG_SZ, NULL, listed, &size) == ERROR_SUCCESS && wcscmp(listed, now) == 0) return;
+    RegSetKeyValueW(HKEY_CURRENT_USER, INSTALLED_APP, L"DisplayVersion", REG_SZ, now, (DWORD)((size_t)(n + 1) * sizeof(WCHAR)));
+}
+
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) { (void)bytes; (void)len; (void)out; (void)cap; return 0; }

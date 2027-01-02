@@ -74,7 +74,7 @@ jobs:
             # The release gets the tag of today's main: GitHub refuses a workflow that tags a commit with other
             # workflow files. So nothing that goes into the packages may have changed since they were built.
             changed="$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$GITHUB_SHA" --jq '.files[].filename' |
-              grep -vxE '\.github/workflows/blood-dev-release\.yml|blood/delivery/(sign-macos\.sh|sign-feed\.mjs|try-update\.mjs|README\.md)' || true)"
+              grep -vxE '\.github/workflows/blood-dev-release\.yml|blood/delivery/(sign-macos\.sh|sign-feed\.mjs|try-update\.mjs|try-installer\.ps1|README\.md)' || true)"
             [ -z "$changed" ] || { printf 'Build again, as these changed since run %s:\n%s\n' "$FROM_RUN" "$changed" >&2; exit 1; }
           fi
           # When the packages were built. An app takes a build for newer when this number is higher.
@@ -182,7 +182,12 @@ jobs:
             # The app updates itself from the same file that people download.
             Linux) cp assets/*.AppDir.tar.zst "$OUT/upload/Cowork-Blood-dev_${VERSION}_linux_x64.tar.zst" ;;
             Windows)
-              7z a -bd "$OUT/upload/Cowork-Blood-dev_${VERSION}_windows_x64.zip" "Cowork Blood"
+              # Options with a dash, as Git Bash would take /D for a path.
+              PATH="$PATH:/c/Program Files (x86)/NSIS"
+              command -v makensis >/dev/null || choco install nsis --yes --no-progress
+              makensis -V2 -WX "-DVERSION=$VERSION" "-DTREE=$(cygpath -w "$OUT/made/Cowork Blood")" \
+                "-DOUT=$(cygpath -w "$OUT/upload")\\Cowork-Blood-dev_${VERSION}_windows_x64-setup.exe" \
+                "$(cygpath -w "$GITHUB_WORKSPACE/blood/delivery/installer.nsi")"
               cp assets/*.tar.zst "$OUT/upload/Cowork-Blood-dev_${VERSION}_windows_x64.update.tar.zst"
               ;;
           esac
@@ -205,6 +210,22 @@ jobs:
             Windows) app="$OUT/made/Cowork Blood" ;;
           esac
           node delivery/try-update.mjs "$app" "$(ls "$OUT"/made/assets/*.tar.zst)" "$TARGET" "$VERSION" "$SEQUENCE"
+
+      - name: Install it, open it and uninstall it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem "$env:OUT/upload/*-setup.exe").FullName
+          delivery/try-installer.ps1 -Setup $setup -Version $env:VERSION -Shots "$env:RUNNER_TEMP/shots"
+
+      - name: Keep the picture
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dev-windows-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Keep the packer
         if: runner.os == 'Linux'
@@ -469,7 +490,8 @@ jobs:
           A development build of Cowork's Blood port, to try. Copies on the **Dev** channel update themselves to it, from build 2026.12.29 on. The regular Cowork isn't offered it.
 
           - **Mac (Apple silicon, macOS 15 or later):** open the \`.dmg\` and drag **Cowork Blood** to Applications.
-          - **Windows (x64) and Linux (x64), if listed below:** unpack, then start \`cowork-desktop.exe\` or \`AppRun\`. These aren't signed, so Windows warns about them.
+          - **Windows (x64, Windows 10 or later), if listed below:** open the \`setup.exe\`. It needs no administrator. It isn't signed, so Windows warns about it first: choose **More info**, then **Run anyway**. If you have an unpacked copy from before, delete its folder afterwards. Your chats stay.
+          - **Linux (x64), if listed below:** unpack, then start \`AppRun\`.
 
           You only do this once. Later builds arrive by themselves, and **Settings, Updates** shows them. The files with \`update\` in their name are for that.
 

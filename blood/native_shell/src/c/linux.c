@@ -699,6 +699,7 @@ uint64_t cowork_shell_copy_html(const uint8_t *text, size_t text_len, const uint
 // The app draws its own menu here.
 uint64_t cowork_shell_menus(const uint8_t *spec, size_t len) { (void)spec; (void)len; return 0; }
 void cowork_shell_yield(void) {}
+void cowork_shell_list_version(const uint8_t *version, size_t len) { (void)version; (void)len; }
 
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) { (void)bytes; (void)len; (void)out; (void)cap; return 0; }
 

@@ -56,6 +56,16 @@ gh api -X POST repos/OWNER/REPO/actions/workflows/blood-dev-release.yml/dispatch
 
 Leave `publish` out to build, sign, start and update the packages without publishing them. There is no workflow for Blood's stable channel yet, so nobody has been offered anything on it.
 
+## The Windows installer
+
+`installer.nsi` makes a `setup.exe` out of the packaged `Cowork Blood` folder, with NSIS 3. The release workflow builds it, and it also builds on a Mac or on Linux:
+
+```sh
+makensis -DVERSION=1.4.0 "-DTREE=$scratch/trial/Cowork Blood" "-DOUT=$scratch/setup.exe" delivery/installer.nsi
+```
+
+It installs for one person in `%LOCALAPPDATA%\Programs\Cowork Blood` without an administrator, which lets the app update itself there. It adds a Start menu entry, a desktop shortcut if wanted, and an entry in the installed apps of Windows, whose version the app corrects after an update. It refuses a folder with other files in it, and waits until an open Cowork is closed. `/S` installs without questions, and `/D=FOLDER` as the last option picks the folder. `try-installer.ps1` tries all of that on a Windows computer that can be thrown away.
+
 ## Inputs and layouts
 
 The command takes the platform, a numeric `major.minor.patch` version, an input directory, a new output directory and an optional icon path. Use `aarch64` or `x86_64` for the CPU. The input names are `cowork-desktop`, `cowork-server` and `cowork`, with `.exe` on Windows. The packager checks for a local `icon.icns`, `icon.png` or `icon.ico` in the input directory when no icon argument was given. The three programs should be ordinary, nonempty files of at most 1 GiB each. Icons have a 16 MiB limit. On macOS an `Assets.car` in the folder of the icon goes along: it holds the icon that follows the light and dark icon style of macOS 26 and later, and `scripts/compile_mac_icon.sh` makes it. Reads use no-follow descriptors and bounded chunks.
@@ -85,7 +95,7 @@ A package made with `--channel`, `--sequence` and `--public-key` updates itself.
 
 `node delivery/try-update.mjs PACKAGE ARCHIVE TARGET VERSION SEQUENCE` lets an older copy of a package update itself on this computer, with a key made for it. The package `self_update` does the work, and `updater` decides what is acceptable.
 
-To uninstall, delete the package. Your data stays for the next installation. To remove that too, delete `~/.cowork-blood-desktop`. Projects keep a `.cowork` folder with their own settings. If you came from the Rust app, its `~/.cowork` isn't touched by either.
+On Windows, uninstall it in **Settings, Apps** there. Elsewhere, delete the package. Your data stays for the next installation. To remove that too, delete `~/.cowork-blood-desktop`. Projects keep a `.cowork` folder with their own settings. If you came from the Rust app, its `~/.cowork` isn't touched by either.
 
 ## What the check proves
 
